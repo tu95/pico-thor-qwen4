@@ -1,0 +1,153 @@
+#pragma once
+// Fast sm_110a dense linear (BF16 & FP8-E4M3), embedding lookup, and LM head / top-K kernels.
+
+#include "../common.cuh"
+#include "../weights.cuh"
+
+namespace pico {
+
+// Shared Blackwell sm_110a cuBLASLt handle, 32 MiB workspace, and cached tcgen05 heuristics
+// for FP8 (249 TFLOPS) and Native NVFP4 (336 TFLOPS) GEMMs!
+struct LtContext {
+    cublasLtHandle_t handle = nullptr;
+    void*  workspace        = nullptr;
+    size_t workspace_bytes  = 0;
+    float* d_one            = nullptr; // device 1.0f scalar
+    float* d_part_amax      = nullptr; // [128] FP32 partial amax scratch
+    float* d_x_scale        = nullptr; // [1]   FP32 dynamic activation scale
+};
+LtContext& lt_context();
+void lt_warmup_prefill_plans();
+
+// Blackwell tcgen05 FP8-E4M3 GEMM -> BF16 out (249 TFLOPS on Thor!):
+// Row-major: Y_bf16[M_pad, N] = (X_fp8[M_pad, K] @ W_fp8[N, K]^T) * (*d_a_scale) * (*d_b_scale)
+// Requires M_pad % 16 == 0, N % 16 == 0, K % 16 == 0.
+void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
+                         const uint8_t* X_fp8,
+                         __nv_bfloat16* Y_bf16,
+                         const float* d_a_scale,
+                         const float* d_b_scale,
+                         int M_pad, int N, int K,
+                         cudaStream_t stream);
+
+// Blackwell tcgen05 Native NVFP4 (E2M1 + 128x4 swizzled VEC16 UE4M3 scales) GEMM -> BF16 out (336 TFLOPS!):
+// Row-major: Y_bf16[M_pad, N] = X_nvfp4[M_pad, K] @ W_nvfp4[N, K]^T
+// Requires M_pad % 16 == 0, N % 16 == 0, K % 64 == 0.
+void lt_nvfp4_gemm_bf16out(const uint8_t* W_codes,
+                           const uint8_t* W_scales,
+                           const uint8_t* X_codes,
+                           const uint8_t* X_scales,
+                           __nv_bfloat16* Y_bf16,
+                           int M_pad, int N, int K,
+                           cudaStream_t stream);
+
+// Scratch buffer for FP8 prefill (M > 8): allocate >= 52 MiB once in engine workspace.
+// Returns true ONLY if skip_row_scale==true AND the Blackwell cuBLASLt FP8 path ran without applying W.row_scale
+// (in which case the caller MUST multiply output column n by W.row_scale[n] in its fused consumer kernel!).
+bool dense_linear(cublasHandle_t cublas,
+                  const DenseMat& W,
+                  const __nv_bfloat16* X,   // [M, K]
+                  __nv_bfloat16* Y,         // [M, N]
+                  int M,
+                  __nv_bfloat16* fp8_dequant_scratch, // required if W.dtype==FP8 && M > 8
+                  cudaStream_t stream,
+                  bool accumulate = false,
+                  bool skip_row_scale = false);
+
+// Fast FP8 small-M (M <= 32) linear with fused epilogue Y = silu((X @ W^T) * 0.25) for hc.down [256, 8192].
+// Returns true if executed with fused silu(x/4); false if caller should fall back to dense_linear + silu.
+bool dense_linear_silu_div4_smallm(const DenseMat& W,
+                                   const __nv_bfloat16* X,
+                                   __nv_bfloat16* Y,
+                                   int M,
+                                   __nv_bfloat16* fp8_scratch,
+                                   cudaStream_t stream);
+
+// Fast fused FP8 small-M (M <= 32) Gate+Up+SiLU: Y = silu(X @ W_gate^T) * (X @ W_up^T).
+// Reads X ONCE and eliminates the second GEMM launch + silu_mul launch + intermediate up buffer!
+bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
+                                      const DenseMat& W_up,
+                                      const __nv_bfloat16* X,
+                                      __nv_bfloat16* Y,
+                                      int M,
+                                      cudaStream_t stream);
+
+// Fast fused 3-way & 4-way FP8 small-M (M <= 32) parallel projections sharing the exact same X[M, K]!
+// Eliminates small-matrix launch & wave-tail overhead (e.g. QSA q+k+v+iqk = 1232=88*14 CTAs exact waves!).
+bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
+                              const DenseMat& W1, __nv_bfloat16* Y1,
+                              const DenseMat& W2, __nv_bfloat16* Y2,
+                              const __nv_bfloat16* X,
+                              int M,
+                              cudaStream_t stream);
+
+bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
+                              const DenseMat& W1, __nv_bfloat16* Y1,
+                              const DenseMat& W2, __nv_bfloat16* Y2,
+                              const DenseMat& W3, __nv_bfloat16* Y3,
+                              const __nv_bfloat16* X,
+                              int M,
+                              cudaStream_t stream);
+
+// Pure BF16 linear [M, K] x [N, K]^T -> [M, N] (BF16 or FP32 out).
+void bf16_linear(cublasHandle_t cublas,
+                 const __nv_bfloat16* W,    // [N, K]
+                 const __nv_bfloat16* X,    // [M, K]
+                 __nv_bfloat16* Y,          // [M, N]
+                 int M, int N, int K,
+                 cudaStream_t stream,
+                 bool accumulate = false);
+
+void bf16_linear_f32out(cublasHandle_t cublas,
+                        const __nv_bfloat16* W, // [N, K]
+                        const __nv_bfloat16* X, // [M, K]
+                        float* Y,               // [M, N]
+                        int M, int N, int K,
+                        cudaStream_t stream);
+
+// LM head: [M, 2048] -> [M, 248320] FP32 logits (supports BF16 or FP8 lm_head!).
+void lm_head_f32(cublasHandle_t cublas,
+                 const DenseMat& lm_head,
+                 const __nv_bfloat16* X,    // [M, 2048]
+                 float* logits,             // [M, 248320]
+                 int M,
+                 __nv_bfloat16* dequant_scratch, // >= 16 MiB if FP8 && M > 8
+                 cudaStream_t stream);
+
+// Exact global argmax per row over [M, V] FP32 logits.
+void argmax_rows_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);
+
+// Exact global top-K (K <= 16) per row over [M, V] FP32 logits.
+// tmp_vals / tmp_ids: scratch >= M * 256 * K floats / ints.
+void topk_rows_f32(const float* logits,
+                   int32_t* out_ids,        // [M, K]
+                   float* out_vals,         // [M, K]
+                   float* tmp_vals,
+                   int32_t* tmp_ids,
+                   int M, int V, int K,
+                   cudaStream_t stream);
+
+// Embedding lookup: token_ids [T] -> out [T, 2048] BF16 (or expanded [T, 4, 2048] for HC4).
+void embed_lookup_bf16(const __nv_bfloat16* embed_table,
+                       const int32_t* token_ids,
+                       __nv_bfloat16* out,
+                       int T,
+                       bool expand_hc4,
+                       cudaStream_t stream);
+
+// Plain RMSNorm (w, NOT 1+w!) used by DFlash2: out = x * rsqrt(mean(x^2)+eps) * w
+void rmsnorm_plain_bf16(const __nv_bfloat16* x,
+                        const __nv_bfloat16* w,
+                        __nv_bfloat16* out,
+                        int T, int D,
+                        cudaStream_t stream);
+
+// Plain fused residual add + RMSNorm: residual += x; out = rmsnorm(residual, w)
+void add_rmsnorm_plain_bf16(__nv_bfloat16* residual,
+                            const __nv_bfloat16* x,
+                            const __nv_bfloat16* w,
+                            __nv_bfloat16* out,
+                            int T, int D,
+                            cudaStream_t stream);
+
+} // namespace pico

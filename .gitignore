@@ -1,0 +1,20 @@
+# Build artifacts
+build/
+*.o
+*.so
+*.a
+
+# Third-party reference scripts & local Python dependency bundles
+ref/
+py-deps/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime & OS files
+*.sock
+*.log
+.DS_Store
+models/
+qwen4-weights/

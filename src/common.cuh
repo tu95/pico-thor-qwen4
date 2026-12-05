@@ -1,0 +1,440 @@
+#pragma once
+// pico-thor-qwen4: Pure CUDA C++ / PTX (sm_110a) direct-safetensors inference engine
+// for RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2 on NVIDIA DRIVE Thor.
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cublas_v2.h>
+#include <cublasLt.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace pico {
+
+// ============================================================================
+// Exact Qwen4-35B-A3B-NVFP4 + DFlash2 Architecture Constants
+// ============================================================================
+constexpr int kHidden        = 2048;
+constexpr int kHC            = 4;
+constexpr int kHCDim         = kHC * kHidden;      // 8192
+constexpr int kHCRank        = 256;
+constexpr int kLayers        = 40;
+constexpr int kVocab         = 248320;
+constexpr float kRmsEps      = 1e-6f;
+constexpr float kRopeTheta   = 10000000.0f;        // 1e7
+
+// Gated DeltaNet (30 layers: i % 4 != 3)
+constexpr int kGdnKHeads     = 16;
+constexpr int kGdnVHeads     = 32;
+constexpr int kGdnHeadDim    = 128;
+constexpr int kGdnQKVDim     = 2 * kGdnKHeads * kGdnHeadDim + kGdnVHeads * kGdnHeadDim; // 8192
+constexpr int kGdnVDim       = kGdnVHeads * kGdnHeadDim;                                // 4096
+constexpr int kGdnConvK      = 4;
+constexpr int kGdnLayers     = 30;
+
+// Qwen Sparse Attention + Indexer (10 layers: i % 4 == 3 -> 3,7,11,15,19,23,27,31,35,39)
+constexpr int kQsaLayers     = 10;
+constexpr int kQsaQHeads     = 16;
+constexpr int kQsaKVHeads    = 2;
+constexpr int kQsaHeadDim    = 256;
+constexpr int kQsaQDim       = kQsaQHeads * kQsaHeadDim;     // 4096
+constexpr int kQsaQGateDim   = kQsaQHeads * kQsaHeadDim * 2; // 8192
+constexpr int kQsaKVDim      = kQsaKVHeads * kQsaHeadDim;    // 512
+constexpr int kQsaRopeDim    = 64;                           // 25% of 256
+constexpr int kIdxQHeads     = 4;
+constexpr int kIdxKVHeads    = 1;
+constexpr int kIdxHeadDim    = 128;
+constexpr int kIdxProjDim    = (kIdxQHeads + kIdxKVHeads) * kIdxHeadDim; // 640
+constexpr int kIdxCompRatio  = 4;
+constexpr int kIdxBudget     = 2048;
+constexpr int kIdxTopBlocks  = kIdxBudget / kIdxCompRatio;   // 512
+
+// Sparse MoE + Shared Expert
+constexpr int kExperts       = 256;
+constexpr int kTopK          = 8;
+constexpr int kMoeFF         = 512;
+constexpr int kSharedFF      = 512;
+
+// Layer-1 PLE (Per-Layer N-gram Embedding)
+constexpr int kPleLayer      = 1;
+constexpr int kPleNgram      = 3;
+constexpr int kPleHeads      = 16;    // 8 bigram + 8 trigram
+constexpr int kPleHeadDim    = 128;
+constexpr int kPleEmbedDim   = 2048;  // 16 * 128
+constexpr int kPleConvK      = 4;
+constexpr int kPleConvDil    = 3;
+constexpr int kPleStateLen   = (kPleConvK - 1) * kPleConvDil; // 9
+constexpr int kPleNumShards  = 128;
+constexpr int kPleShardRows  = 1250028;
+constexpr int kEosTokenId    = 248044;
+constexpr int kImEndTokenId  = 248046;
+
+// DFlash2 Speculative Drafter
+constexpr int kDfLayers      = 5;
+constexpr int kDfQHeads      = 16;
+constexpr int kDfKVHeads     = 2;
+constexpr int kDfHeadDim     = 128;
+constexpr int kDfQDim        = kDfQHeads * kDfHeadDim;   // 2048
+constexpr int kDfKVDim       = kDfKVHeads * kDfHeadDim;  // 256
+constexpr int kDfFF          = 6144;
+constexpr int kDfWindow      = 2048;
+constexpr int kDfRingCap     = 2064;  // 2048 + 16 headroom
+constexpr int kDfBlock       = 8;     // 1 anchor + 7 draft tokens
+constexpr int kDfDrafts      = kDfBlock - 1; // 7
+constexpr int kDfMaskToken   = 248077;
+constexpr int kDfConvTaps    = 2;
+constexpr int kDfConvGroup   = 16;
+constexpr int kDfConvNGroups = kHidden / kDfConvGroup;   // 128
+constexpr int kDfConvProjDim = 2 * kDfConvTaps * kDfConvNGroups; // 512
+constexpr int kDfSelRank     = 256;
+constexpr int kDfSelTopK     = 16;
+constexpr int kDfNumTaps     = 5;
+constexpr int kDfTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
+
+// Runtime limits
+constexpr int kMaxSlots      = 4;
+constexpr int kMaxChunk      = 4096;
+
+// Device-side dynamic step metadata for 100% static CUDA Graph capture across all positions!
+struct StepMeta {
+    int32_t pos_start;
+    int32_t anchor_token;
+    float   temperature;
+    int32_t _pad;
+};
+
+// Optional 1-layer microsecond sub-profiler flag (enabled via env PICO_SUBPROF=1)
+inline bool& subprof_enabled() {
+    static bool en = (std::getenv("PICO_SUBPROF") != nullptr && std::getenv("PICO_SUBPROF")[0] == '1');
+    return en;
+}
+
+__host__ __device__ inline constexpr bool is_qsa_layer(int l) { return (l & 3) == 3; }
+__host__ __device__ inline constexpr int qsa_idx_of(int l) { return l >> 2; }
+__host__ __device__ inline constexpr int gdn_idx_of(int l) { return l - (l >> 2); }
+__host__ __device__ inline constexpr int df_tap_slot(int l) {
+    return (l == 19) ? 0 : (l == 23) ? 1 : (l == 27) ? 2 : (l == 31) ? 3 : (l == 35) ? 4 : -1;
+}
+
+// ============================================================================
+// CUDA & cuBLAS Error Checking
+// ============================================================================
+#define CUDA_CHECK(expr) do { \
+    cudaError_t _err = (expr); \
+    if (_err != cudaSuccess) { \
+        fprintf(stderr, "[pico-qwen4] CUDA error %s:%d (%s): %s\n", \
+                __FILE__, __LINE__, #expr, cudaGetErrorString(_err)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+#define CUBLAS_CHECK(expr) do { \
+    cublasStatus_t _st = (expr); \
+    if (_st != CUBLAS_STATUS_SUCCESS) { \
+        fprintf(stderr, "[pico-qwen4] cuBLAS error %s:%d (%s): code=%d\n", \
+                __FILE__, __LINE__, #expr, (int)_st); \
+        std::exit(1); \
+    } \
+} while (0)
+
+// Exact Blackwell sm_100/sm_110a 128x4 NVFP4 scale-factor tile swizzle (bit-exact verified vs BF16 ref!)
+// Logical (row, kb) where row in [0..R_pad-1] (R_pad % 128 == 0), kb in [0..KB-1] (KB = K/16, KB % 4 == 0).
+// Note: k_in = kb & 3 is stride-1 innermost, so even kb and kb+1 are ALWAYS contiguous uint16_t pairs!
+__host__ __device__ inline size_t nvfp4_sf_idx(int row, int kb, int KB) {
+    const int r_tile = row >> 7;
+    const int r_in   = row & 127;
+    const int r_sub  = r_in & 31;
+    const int r_grp  = r_in >> 5;
+    const int k_tile = kb >> 2;
+    const int k_in   = kb & 3;
+    return (((((size_t)r_tile * (size_t)(KB >> 2) + (size_t)k_tile) << 5) + (size_t)r_sub) << 4)
+           | ((size_t)r_grp << 2) | (size_t)k_in;
+}
+
+// ============================================================================
+// Device PTX & Math Helpers (NVIDIA Blackwell sm_110a)
+// ============================================================================
+#ifdef __CUDACC__
+
+__device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {
+    return __bfloat162float(x);
+}
+
+__device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float x) {
+    return __float2bfloat16_rn(x);
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return (x > 20.0f) ? x : __logf(1.0f + __expf(x));
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+
+// Convert FP8 E4M3 (stored as uint8_t) to float32 using hardware PTX on Blackwell sm_110a
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned short pair = (unsigned short)b;
+    unsigned int h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(pair));
+    __half h = *reinterpret_cast<__half*>(&h2);
+    return __half2float(h);
+#else
+    return float(__nv_fp8_e4m3(b));
+#endif
+}
+
+// Convert unsigned FP8 E4M3 scale byte (UE4M3, 0x7F->0) to broadcast f16x2 in uint32_t
+__device__ __forceinline__ uint32_t ue4m3_to_f16x2_u32(uint32_t u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint32_t d;
+    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
+        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(u));
+    return d;
+#else
+    float f = fp8_e4m3_to_f32((uint8_t)(u & 0x7Fu));
+    if ((u & 0x7Fu) == 0x7Fu) f = 0.0f;
+    __half2 h = __float2half2_rn(f);
+    return *reinterpret_cast<uint32_t*>(&h);
+#endif
+}
+
+// Unpack 4 packed NVFP4 code bytes (8 E2M1 nibbles) into 4 f16x2 pairs (sm_110a hardware instruction!)
+// Byte j: low nibble -> d[j].x, high nibble -> d[j].y
+__device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&d)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
+        " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        " cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
+#else
+    static constexpr float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint8_t b = (w >> (8 * j)) & 0xFFu;
+        __half2 h = __floats2half2_rn(lut[b & 0xFu], lut[b >> 4]);
+        d[j] = *reinterpret_cast<uint32_t*>(&h);
+    }
+#endif
+}
+
+__device__ __forceinline__ uint32_t hmul2_u32(uint32_t a, uint32_t b) {
+    __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+    return *reinterpret_cast<uint32_t*>(&r);
+}
+
+__device__ __forceinline__ uint32_t f16x2_to_bf16x2_u32(uint32_t h2) {
+    float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    __nv_bfloat162 b = __float22bfloat162_rn(f);
+    return *reinterpret_cast<uint32_t*>(&b);
+}
+
+__device__ __forceinline__ void fp8x4_to_bf16x2_pair(uint32_t w, uint32_t& b0, uint32_t& b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned short lo = (unsigned short)(w & 0xFFFFu);
+    unsigned short hi = (unsigned short)(w >> 16);
+    unsigned int h0, h1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi));
+    b0 = f16x2_to_bf16x2_u32(h0);
+    b1 = f16x2_to_bf16x2_u32(h1);
+#else
+    __nv_bfloat162 p0 = __floats2bfloat162_rn(fp8_e4m3_to_f32((uint8_t)(w & 0xFFu)),
+                                              fp8_e4m3_to_f32((uint8_t)((w >> 8) & 0xFFu)));
+    __nv_bfloat162 p1 = __floats2bfloat162_rn(fp8_e4m3_to_f32((uint8_t)((w >> 16) & 0xFFu)),
+                                              fp8_e4m3_to_f32((uint8_t)((w >> 24) & 0xFFu)));
+    b0 = *reinterpret_cast<uint32_t*>(&p0);
+    b1 = *reinterpret_cast<uint32_t*>(&p1);
+#endif
+}
+
+__device__ __forceinline__ void e2m1x8_scaled_to_f16x2(uint32_t w, uint32_t sc_h2, uint32_t (&h)[4]) {
+    uint32_t d[4];
+    e2m1x8_to_f16x2(w, d);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        h[j] = hmul2_u32(d[j], sc_h2);
+    }
+}
+
+__device__ __forceinline__ uint4 bf16x8_to_f16x8_clamped(uint4 xv) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    uint4 out;
+    __half2* o = reinterpret_cast<__half2*>(&out);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(p[j]);
+        f.x = fminf(fmaxf(f.x, -65000.0f), 65000.0f);
+        f.y = fminf(fmaxf(f.y, -65000.0f), 65000.0f);
+        o[j] = __float22half2_rn(f);
+    }
+    return out;
+}
+
+__device__ __forceinline__ void e2m1x8_scaled_to_bf16x2(uint32_t w, uint32_t sc_h2, uint32_t (&bf)[4]) {
+    uint32_t d[4];
+    e2m1x8_to_f16x2(w, d);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        bf[j] = f16x2_to_bf16x2_u32(hmul2_u32(d[j], sc_h2));
+    }
+}
+
+__device__ __forceinline__ void mma_f16_m16n8k16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_bf16_m16n8k16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t f32_to_tf32_u32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Blackwell sm_100a/sm_110a native 256-bit (32-byte) global loads & stores!
+// Breaks past 128-bit load issue ceiling (238 GB/s -> 263.2 GB/s on Thor LPDDR5X!).
+__device__ __forceinline__ void ld_v8_u32(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
+                   "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
+                 : "l"(ptr));
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = __ldg(p + 0), b = __ldg(p + 1);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#endif
+}
+
+// Coherent 256-bit global load/store for mutable state buffers (e.g. GDN S_state)!
+__device__ __forceinline__ void ld_v8_u32_coherent(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
+                   "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
+                 : "l"(ptr)
+                 : "memory");
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = p[0], b = p[1];
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#endif
+}
+
+__device__ __forceinline__ void st_v8_u32(void* ptr, const uint32_t (&val)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                 :: "l"(ptr),
+                    "r"(val[0]), "r"(val[1]), "r"(val[2]), "r"(val[3]),
+                    "r"(val[4]), "r"(val[5]), "r"(val[6]), "r"(val[7])
+                 : "memory");
+#else
+    uint4* p = reinterpret_cast<uint4*>(ptr);
+    p[0] = make_uint4(val[0], val[1], val[2], val[3]);
+    p[1] = make_uint4(val[4], val[5], val[6], val[7]);
+#endif
+}
+
+// Convert float32 to FP8 E4M3 (saturated finite, max 448.0 -> never emits 0x7F NaN!)
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float x) {
+    x = fminf(fmaxf(x, -448.0f), 448.0f);
+    __nv_fp8_e4m3 q(x);
+    return *reinterpret_cast<uint8_t*>(&q);
+}
+
+// Fast sm_110a hardware float2 -> 2x FP8-E4M3 (satfinite) packed into uint16_t
+__device__ __forceinline__ uint16_t f32x2_to_fp8x2_u16(float a, float b) {
+    return (uint16_t)__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+}
+
+// Exact IEEE round-to-nearest-even FP32 -> E2M1 4-bit nibble (0..7 mag, bit 3 sign)
+__device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float x) {
+    uint8_t sgn = (x < 0.0f) ? 8u : 0u;
+    float a = fabsf(x);
+    uint8_t c = (uint8_t)((a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f)
+                        + (a > 2.50f) + (a >= 3.50f) + (a > 5.00f));
+    return sgn | c;
+}
+
+#endif // __CUDACC__
+
+// ============================================================================
+// Simple GPU Buffer RAII
+// ============================================================================
+struct GpuBuf {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+
+    GpuBuf() = default;
+    ~GpuBuf() { free(); }
+    GpuBuf(const GpuBuf&) = delete;
+    GpuBuf& operator=(const GpuBuf&) = delete;
+    GpuBuf(GpuBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes) { o.ptr = nullptr; o.bytes = 0; }
+    GpuBuf& operator=(GpuBuf&& o) noexcept {
+        if (this != &o) { free(); ptr = o.ptr; bytes = o.bytes; o.ptr = nullptr; o.bytes = 0; }
+        return *this;
+    }
+
+    void alloc(size_t n) {
+        free();
+        if (n == 0) return;
+        CUDA_CHECK(cudaMalloc(&ptr, n));
+        bytes = n;
+    }
+    void zero(cudaStream_t st = nullptr) {
+        if (ptr && bytes) CUDA_CHECK(cudaMemsetAsync(ptr, 0, bytes, st));
+    }
+    void free() {
+        if (ptr) { cudaFree(ptr); ptr = nullptr; bytes = 0; }
+    }
+    template <typename T> T* as() const { return static_cast<T*>(ptr); }
+};
+
+} // namespace pico

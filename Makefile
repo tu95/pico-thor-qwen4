@@ -1,0 +1,55 @@
+NVCC     := nvcc
+CXX      := g++
+GENCODE  := -gencode arch=compute_110a,code=sm_110a
+CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread
+NVFLAGS  := -O3 -std=c++20 $(GENCODE) --use_fast_math -lineinfo \
+            -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare" \
+            -Xptxas -v
+LDFLAGS  := -lcublas -lcublasLt -lcuda -lcudart -lpthread -lgomp
+
+BUILD_DIR := build
+SRC_DIR   := src
+
+CU_SRCS := \
+	$(SRC_DIR)/weights.cu \
+	$(SRC_DIR)/kernels/dense.cu \
+	$(SRC_DIR)/kernels/hc4.cu \
+	$(SRC_DIR)/kernels/ple.cu \
+	$(SRC_DIR)/kernels/gdn.cu \
+	$(SRC_DIR)/kernels/qsa.cu \
+	$(SRC_DIR)/kernels/moe_nvfp4.cu \
+	$(SRC_DIR)/kernels/dflash2.cu \
+	$(SRC_DIR)/engine.cu \
+	$(SRC_DIR)/main.cu
+
+CPP_SRCS := \
+	$(SRC_DIR)/safetensors.cpp
+
+OBJS := $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CU_SRCS)) \
+        $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(CPP_SRCS))
+
+TARGET := $(BUILD_DIR)/pico-qwen4
+
+.PHONY: all clean dirs test-loader
+
+all: dirs $(TARGET)
+
+dirs:
+	@mkdir -p $(BUILD_DIR)/kernels
+
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cu | dirs
+	$(NVCC) $(NVFLAGS) -I$(SRC_DIR) -c $< -o $@
+
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | dirs
+	$(CXX) $(CXXFLAGS) -fopenmp -I$(SRC_DIR) -c $< -o $@
+
+$(TARGET): $(OBJS)
+	$(NVCC) $(GENCODE) $(OBJS) -o $@ $(LDFLAGS)
+
+# Host-only unit test for safetensors index + PLE n-gram disk reader (runs on Mac or Thor)
+test-loader: dirs $(SRC_DIR)/safetensors.cpp $(SRC_DIR)/test_loader.cpp
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) $(SRC_DIR)/safetensors.cpp $(SRC_DIR)/test_loader.cpp -o $(BUILD_DIR)/test_loader
+	./$(BUILD_DIR)/test_loader
+
+clean:
+	rm -rf $(BUILD_DIR)
