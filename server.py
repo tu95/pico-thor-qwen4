@@ -392,6 +392,86 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
     return msgs, tools_out
 
 
+def responses_input_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list[dict] | None]:
+    """Convert OpenAI Responses API (/v1/responses/input_tokens) body to OpenAI chat messages + tools."""
+    msgs: list[dict] = []
+    instr = body.get("instructions")
+    if isinstance(instr, str) and instr:
+        msgs.append({"role": "system", "content": instr})
+
+    inp = body.get("input")
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                msgs.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                continue
+            it = item.get("type")
+            if it == "function_call":
+                msgs.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": item.get("arguments") if isinstance(item.get("arguments"), str) else json.dumps(item.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }],
+                })
+            elif it == "function_call_output":
+                out_v = item.get("output", "")
+                if not isinstance(out_v, str):
+                    out_v = json.dumps(out_v, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id", ""),
+                    "content": out_v,
+                })
+            else:
+                role = item.get("role", "user")
+                if role == "developer":
+                    role = "system"
+                c = item.get("content", "")
+                if isinstance(c, list):
+                    parts = []
+                    for blk in c:
+                        if isinstance(blk, dict):
+                            if "text" in blk:
+                                parts.append(str(blk["text"]))
+                            elif "content" in blk and isinstance(blk["content"], str):
+                                parts.append(blk["content"])
+                        elif isinstance(blk, str):
+                            parts.append(blk)
+                    c = "".join(parts)
+                elif not isinstance(c, str):
+                    c = str(c)
+                msgs.append({"role": role, "content": c})
+
+    tools_out = None
+    if body.get("tools"):
+        tools_out = []
+        for t in body["tools"]:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") == "function" and "function" in t:
+                tools_out.append(t)
+            elif "name" in t:
+                tools_out.append({
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name", ""),
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                })
+    return msgs, tools_out
+
+
 # ============================================================================
 # Minimal Async HTTP/1.1 Server (Zero external web-framework deps!)
 # ============================================================================
@@ -480,6 +560,16 @@ class PicoHttpServer:
                 disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 sse_started = await self.handle_anthropic_messages(writer, body, cancel_event)
+            elif method == "POST" and path == "/v1/messages/count_tokens":
+                body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
+                messages, tools = anthropic_to_openai_messages(body)
+                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+                await self.send_json(writer, 200, {"input_tokens": len(prompt_ids)})
+            elif method == "POST" and path == "/v1/responses/input_tokens":
+                body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
+                messages, tools = responses_input_to_openai_messages(body)
+                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+                await self.send_json(writer, 200, {"object": "response.input_tokens", "input_tokens": len(prompt_ids)})
             else:
                 await self.send_json(writer, 404, {"error": f"not found: {method} {path}"})
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):

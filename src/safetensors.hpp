@@ -83,6 +83,14 @@ public:
                      int T,
                      uint16_t* out_bf16) const;
 
+    // Batched multi-slot PLE lookup: combines all B * blk * 16 rows into ONE deduplicated,
+    // LBA-sorted OpenMP pass across all B slots (eliminates B serial OpenMP spawns + duplicate NVMe reads!).
+    void lookup_bf16_batch(int B,
+                           const int32_t prev_tokens[][2],
+                           const int32_t* input_ids_flat,
+                           int blk,
+                           uint16_t* out_bf16_flat) const;
+
     // Helper: compute the 16 global n-gram row indices for token t (exposed for unit testing).
     void compute_ngram_rows(const int32_t prev_tokens[2],
                             const int32_t* input_ids,

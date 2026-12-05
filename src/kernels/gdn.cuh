@@ -8,15 +8,6 @@
 
 namespace pico {
 
-// Per-layer saved verify trace (for async post-verify state commit of 1..8 accepted tokens)
-struct GdnVerifyTrace {
-    __nv_bfloat16* qkv_raw = nullptr;   // [8, 8192] pre-conv QKV (for conv_state commit)
-    __nv_bfloat16* k_norm  = nullptr;   // [8, 16, 128] L2-normed K
-    __nv_bfloat16* v_val   = nullptr;   // [8, 32, 128] post-conv/SiLU V
-    float*         g_val   = nullptr;   // [8, 32] decay g
-    float*         beta    = nullptr;   // [8, 32] beta
-};
-
 // Full GDN layer forward:
 //   S_state layout: [32, Dv=128, Dk=128] FP32 (coalesced along Dk=128!)
 //   conv_state layout: [3, 8192] BF16 (chronological: [0]=t-3, [1]=t-2, [2]=t-1)
@@ -58,12 +49,47 @@ void gdn_forward_batch(cublasHandle_t cublas,
                        bool update_state,
                        cudaStream_t stream);
 
-// Async post-verify commit for a single GDN layer
+// Static-CUDA-Graph-safe 3D-grid batched GDN forward (reads per-slot pointers from d_meta on-device!).
+void gdn_forward_batch_meta(cublasHandle_t cublas,
+                            const GdnWeights& w,
+                            const __nv_bfloat16* x_in,          // [B * blk, 2048]
+                            __nv_bfloat16* out,                 // [B * blk, 2048]
+                            const BatchStepMeta* d_meta,
+                            int gdn_layer_idx,
+                            __nv_bfloat16* scratch_qkv_raw,     // [B * blk, 8192]
+                            __nv_bfloat16* scratch_qkv_act,     // [B * blk, 8192]
+                            __nv_bfloat16* scratch_z,           // [B * blk, 4096]
+                            float*         scratch_a,           // [B * blk, 32]
+                            float*         scratch_b,           // [B * blk, 32]
+                            __nv_bfloat16* scratch_out_v,       // [B * blk, 4096]
+                            __nv_bfloat16* fp8_scratch,
+                            void*          wy8_scratch,         // >= B * 392 KiB (e.g. ws_shared_big_)
+                            int B, int blk,
+                            bool update_state,
+                            cudaStream_t stream);
+
+// Async post-verify commit for a single GDN layer (256-bit v8.u32 S_state!)
 void gdn_commit_state(float* S_state,                 // [32, 128, 128] FP32
                       __nv_bfloat16* conv_state,      // [3, 8192] BF16
                       const GdnVerifyTrace& trace,
                       int n_accept,
                       cudaStream_t stream);
+
+// 3D-grid batched post-verify GDN commit across B slots (1 conv + 1 v8.u32 S_state launch per layer!)
+void gdn_commit_batch_meta(const BatchStepMeta* d_meta,
+                           int gdn_layer_idx,
+                           int B,
+                           cudaStream_t stream);
+
+// Unit-test helper: compare 256-bit v8 commit kernel vs serial FP32 recurrence!
+void gdn_test_commit_v8(float* S_ref,
+                        float* S_v8,
+                        const __nv_bfloat16* k_tr,
+                        const __nv_bfloat16* v_tr,
+                        const float* g_tr,
+                        const float* beta_tr,
+                        int n_accept,
+                        cudaStream_t stream);
 
 // Unit-test helper: compare serial recurrence vs Chunk-64 Tensor Core WY recurrence directly!
 void gdn_test_recurrence(cublasHandle_t cublas,

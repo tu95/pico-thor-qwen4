@@ -101,6 +101,47 @@ constexpr int kDfTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
 // Runtime limits
 constexpr int kMaxSlots      = 4;
 constexpr int kMaxChunk      = 4096;
+constexpr int kQsaSplits     = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
+constexpr int kDfSplits      = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
+constexpr int kMaxSampleTopK = 256;
+
+// Per-layer saved GDN verify trace (for async post-verify state commit of 1..8 accepted tokens)
+struct GdnVerifyTrace {
+    __nv_bfloat16* qkv_raw = nullptr;   // [8, 8192] pre-conv QKV (for conv_state commit)
+    __nv_bfloat16* k_norm  = nullptr;   // [8, 16, 128] L2-normed K
+    __nv_bfloat16* v_val   = nullptr;   // [8, 32, 128] post-conv/SiLU V
+    float*         g_val   = nullptr;   // [8, 32] decay g
+    float*         beta    = nullptr;   // [8, 32] beta
+};
+
+enum class KvDType : uint8_t {
+    FP8  = 0,  // F8_E4M3 [max_ctx, 2, 256] + F16 scale [max_ctx, 2] -> 10.3 KiB/tok across 10 layers
+    BF16 = 1,  // BF16    [max_ctx, 2, 256]                          -> 20.0 KiB/tok across 10 layers
+};
+
+struct QsaLayerCache {
+    KvDType kv_dtype = KvDType::FP8;
+    int max_ctx = 0;
+
+    uint8_t* k_fp8 = nullptr;
+    uint8_t* v_fp8 = nullptr;
+    __half*  k_scale = nullptr;
+    __half*  v_scale = nullptr;
+    __nv_bfloat16* k_bf16 = nullptr;
+    __nv_bfloat16* v_bf16 = nullptr;
+
+    __nv_bfloat16* idx_k_comp = nullptr;       // [max_ctx/4, 128] BF16
+    __nv_bfloat16* idx_k_tail = nullptr;       // [4, 128] BF16
+    __nv_bfloat16* idx_k_verify_raw = nullptr; // [8, 128] BF16
+};
+
+// Per-request sliding-window BF16 KV ring cache for DFlash2 (5 layers, window=2048, ring_cap=2064)
+struct DFlash2KvRing {
+    // Layout: [5, kDfRingCap, 2_kv_heads, 128] BF16 -> 5 * 2064 * 2 * 128 * 2 = 5.04 MiB each (K & V = 10.08 MiB)
+    __nv_bfloat16* k_ring = nullptr;
+    __nv_bfloat16* v_ring = nullptr;
+    int ctx_len = 0; // positions [0 .. ctx_len-1] materialized in ring (last min(ctx_len, 2048) valid)
+};
 
 // Device-side dynamic step metadata for 100% static CUDA Graph capture across all positions!
 struct StepMeta {
@@ -108,6 +149,41 @@ struct StepMeta {
     int32_t anchor_token;
     float   temperature;
     int32_t _pad;
+};
+
+// GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
+struct VerifyResult {
+    int32_t n_accept;
+    int32_t bonus_tok;
+};
+
+// Unified device-side batch metadata for 100% static CUDA Graphs across ANY slot permutation (B = 1..4)!
+struct BatchStepMeta {
+    int32_t pos_start[kMaxSlots];
+    int32_t anchor_token[kMaxSlots];
+    int32_t n_commit[kMaxSlots];
+    float   temperature[kMaxSlots];
+    float   top_p[kMaxSlots];
+    int32_t top_k[kMaxSlots];
+    uint8_t greedy[kMaxSlots];
+    int32_t max_top_k; // max effective top_k across active stochastic slots (clamped 1..kMaxSampleTopK)
+
+    // Uniform random draws [0, 1) uploaded once per step (zero host RNG stall inside GPU verify!)
+    float   u_acc[kMaxSlots][kDfBlock];
+    float   u_res[kMaxSlots][kDfBlock];
+    float   df_u[kMaxSlots][kDfDrafts];
+
+    // Per-slot persistent state pointers (indexed by batch lane b in 0..B-1)
+    float*         gdn_S[kGdnLayers][kMaxSlots];
+    __nv_bfloat16* gdn_conv[kGdnLayers][kMaxSlots];
+    GdnVerifyTrace gdn_trace[kGdnLayers][kMaxSlots];
+    __nv_bfloat16* ple_conv[kMaxSlots];
+    QsaLayerCache  qsa_cache[kQsaLayers][kMaxSlots];
+    DFlash2KvRing  df_ring[kMaxSlots];
+
+    // Per-slot persistent DFlash2 candidate/prob buffers on GPU (zero host round-trip!)
+    int32_t*       slot_cand[kMaxSlots];  // [kDfDrafts * kDfSelTopK]
+    float*         slot_qrows[kMaxSlots]; // [kDfDrafts * kDfSelTopK]
 };
 
 // Optional 1-layer microsecond sub-profiler flag (enabled via env PICO_SUBPROF=1)

@@ -7,16 +7,6 @@
 
 namespace pico {
 
-constexpr int kDfSplits = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
-
-// Per-request sliding-window BF16 KV ring cache for DFlash2 (5 layers, window=2048, ring_cap=2064)
-struct DFlash2KvRing {
-    // Layout: [5, kDfRingCap, 2_kv_heads, 128] BF16 -> 5 * 2064 * 2 * 128 * 2 = 5.04 MiB each (K & V = 10.08 MiB)
-    __nv_bfloat16* k_ring = nullptr;
-    __nv_bfloat16* v_ring = nullptr;
-    int ctx_len = 0; // positions [0 .. ctx_len-1] materialized in ring (last min(ctx_len, 2048) valid)
-};
-
 struct DFlash2Workspace {
     __nv_bfloat16* ctx_proj   = nullptr; // [max_ctx_chunk, 2048]
     __nv_bfloat16* ctx_k      = nullptr; // [max_ctx_chunk, 256]
@@ -59,6 +49,7 @@ void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
                                 cudaStream_t stream);
 
 // Batched ctx KV materialization across B active slots (shares df.fc 42 MiB & 5x k/v_proj ONCE across B slots!).
+// verify_blk: row stride (in tokens) between slots inside aux_concat_base (4, 6, or 8).
 void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       const DFlash2Weights& df,
                                       DFlash2KvRing* const* rings,          // [B]
@@ -66,6 +57,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       __nv_bfloat16* aux_concat_base,       // [kMaxChunk, 10240] (rows 0..31 src, 32..63 packed)
                                       __nv_bfloat16* fp8_scratch,
                                       int B,
+                                      int verify_blk,
                                       const int* h_bidx,                    // [B] slot index inside aux_concat [0..3]
                                       const int* h_pos_starts,              // [B]
                                       const int* h_n_toks,                  // [B]
@@ -107,6 +99,19 @@ void dflash2_draft_batch(cublasHandle_t cublas,
                          const float*   h_temperatures,     // [B]
                          const float*   h_uniforms_flat,    // [B*7] pinned (nullable if all greedy)
                          cudaStream_t stream);
+
+// Static-CUDA-Graph-safe 3D-grid batched DFlash2 draft for B slots (B in 1..kMaxSlots, blk in 2..8)!
+// Reads anchors, positions, greedy flags, temperatures, uniforms, KV rings, and per-slot persistent
+// slot_cand/slot_qrows pointers from d_meta on-device! Writes draft tokens to ws.draft_out[B * (blk - 1)].
+void dflash2_draft_batch_meta(cublasHandle_t cublas,
+                              const DFlash2Weights& df,
+                              const __nv_bfloat16* target_embed,
+                              const DenseMat& target_lm_head,
+                              const BatchStepMeta* d_meta,
+                              DFlash2Workspace& ws,
+                              __nv_bfloat16* fp8_scratch,
+                              int B, int blk,
+                              cudaStream_t stream);
 
 // Unit-test helper: compare GQA-8 Shared-KV Tensor Core sliding attn vs exact FP32 scalar reference!
 void dflash2_test_attn_compare(const __nv_bfloat16* q_buf,

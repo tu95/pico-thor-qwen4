@@ -88,6 +88,8 @@ struct SlotState {
     GpuBuf df_k_ring;       // [5, kDfRingCap, 2, 128] BF16 = 5.04 MiB
     GpuBuf df_v_ring;       // [5, kDfRingCap, 2, 128] BF16 = 5.04 MiB
     DFlash2KvRing df_ring;
+    GpuBuf df_cand;         // [kDfDrafts * kDfSelTopK] I32 = 448 B (persistent GPU draft cands)
+    GpuBuf df_qrows;        // [kDfDrafts * kDfSelTopK] FP32 = 448 B (persistent GPU draft q_rows)
 
     // In-slot bit-exact prefix cache metadata & GPU checkpoints
     std::vector<int32_t> cached_tokens;
@@ -138,7 +140,10 @@ public:
         enum class Phase { PREFILL, DECODE, DONE } phase = Phase::PREFILL;
 
         // Per-session DFlash2 draft state
-        bool    has_draft = false;
+        bool    has_draft  = false;
+        int     draft_len  = 0;     // drafted token count in h_draft (0, 3, 5, or 7)
+        float   ema_al     = 3.5f;  // EMA accepted+bonus tokens/step (adaptive causal blk)
+        int     blk1_steps = 0;     // consecutive pure blk=1 steps (for periodic blk=4 probe)
         int32_t h_draft[kDfDrafts] = {};
         int32_t h_cand[kDfDrafts * kDfSelTopK] = {};
         float   h_qrows[kDfDrafts * kDfSelTopK] = {};
@@ -209,6 +214,16 @@ private:
                                  const int32_t* d_pos_start,
                                  bool run_argmax);
 
+    // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..4, any slot permutation!)
+    void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const;
+    void forward_target_batch_l0_body(int B, int blk, bool update_state);
+    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy);
+    void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
+                                   int blk, bool update_state, bool all_greedy);
+    void launch_df2_draft_batch_graph(int B, int blk);
+    void commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
+                                         const int* n_commits, int verify_blk, cudaStream_t stream);
+
     void launch_verify8_graph(int slot_id, const int32_t* verify_ids, int pos_verify, bool greedy);
     void launch_decode1_graph(int slot_id, int32_t tok, int pos, bool greedy);
     void launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
@@ -238,12 +253,25 @@ private:
 
     std::vector<SlotState> slots_;
 
-    // Static CUDA Graphs per slot (lazy-captured on first call, [slot][greedy])
+    // Static CUDA Graphs per slot (legacy solo [slot][greedy])
     cudaGraphExec_t graph_verify8_[kMaxSlots][2]   = {};
     cudaGraphExec_t graph_decode1_[kMaxSlots][2]   = {};
     cudaGraphExec_t graph_df2_draft_[kMaxSlots][2] = {};
     GpuBuf          d_step_meta_;
     StepMeta*       h_step_meta_ = nullptr;
+
+    // Unified Split Static CUDA Graphs for B = 1..kMaxSlots across ANY slot permutation!
+    // blk_idx: 0->blk=1, 1->blk=4, 2->blk=6, 3->blk=8; draft_idx: 0->blk=4, 1->blk=6, 2->blk=8
+    cudaGraphExec_t graph_fwd_l0_[kMaxSlots][4][2]        = {}; // [B-1][blk_idx][update_state]
+    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][2][2]  = {}; // [B-1][blk_idx][update_state][all_greedy]
+    cudaGraphExec_t graph_df2_batch_[kMaxSlots][3]        = {}; // [B-1][draft_idx]
+    cudaGraphExec_t graph_commit_batch_[kMaxSlots][3]     = {}; // [B-1][draft_idx]
+    GpuBuf          d_batch_meta_;       // stream_main_ metadata (verify / decode1 / draft)
+    BatchStepMeta*  h_batch_meta_ = nullptr;
+    GpuBuf          d_commit_meta_;      // stream_commit_ metadata (zero cross-stream race!)
+    BatchStepMeta*  h_commit_meta_ = nullptr;
+    GpuBuf          ws_verify_res_;      // [kMaxSlots] VerifyResult
+    VerifyResult*   h_verify_res_ = nullptr;
 
     // Shared execution scratchpads (sized for kMaxChunk = 2048)
     GpuBuf ws_hyper_;           // [2048, 8192] BF16

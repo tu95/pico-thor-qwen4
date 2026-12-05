@@ -41,10 +41,31 @@ void ple_forward_batch(cublasHandle_t cublas,
                        bool update_state,
                        cudaStream_t stream);
 
+// Static-CUDA-Graph-safe 2D-grid batched PLE forward (reads conv_states from d_meta on-device!).
+void ple_forward_batch_meta(cublasHandle_t cublas,
+                            const PleLayerWeights& ple,
+                            const __nv_bfloat16* ple_emb,       // [B * blk, 2048]
+                            __nv_bfloat16* hyper,               // [B * blk, 8192]
+                            const BatchStepMeta* d_meta,
+                            __nv_bfloat16* scratch_key,         // [B * blk, 8192]
+                            __nv_bfloat16* scratch_val,         // [B * blk, 2048]
+                            __nv_bfloat16* scratch_gated,       // [B * blk, 8192]
+                            __nv_bfloat16* gated_normed_out,    // [B * blk, 8192]
+                            __nv_bfloat16* fp8_scratch,
+                            int B, int blk,
+                            bool update_state,
+                            cudaStream_t stream);
+
 // Commit n_accept (1..T) verified tokens' gated_v_normed into conv_state [9, 8192].
 void ple_commit_state(__nv_bfloat16* conv_state,              // [9, 8192]
                       const __nv_bfloat16* gated_normed_buf,  // [>= n_accept, 8192]
                       int n_accept,
                       cudaStream_t stream);
+
+// 2D-grid batched PLE commit across B slots (1 launch instead of B!).
+void ple_commit_batch_meta(const BatchStepMeta* d_meta,
+                           const __nv_bfloat16* gated_normed_base, // [B * verify_blk, 8192]
+                           int B, int verify_blk,
+                           cudaStream_t stream);
 
 } // namespace pico

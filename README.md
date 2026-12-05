@@ -4,10 +4,10 @@
 
 A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine and production HTTP server for **`Qwen4-35B-A3B-NVFP4` + `DFlash2`** on **NVIDIA DRIVE Thor** (Blackwell embedded SoC).
 
-- **Zero disk weight conversion**: loads raw Hugging Face Safetensors directly in **`~21.8 s`** (with Layer-1 PLE n-gram embeddings streamed directly from NVMe via `O_DIRECT` + in-RAM cache at **0 VRAM**).
-- **Near-ceiling Blackwell `sm_110a` utilization**: native 256-bit `ld/st.global.v8.u32` saturates Thor's LPDDR5X ceiling (**`263.2 GB/s`**), pushing `VERIFY_T8` to **`91.7%`** of hardware bandwidth and **`137–212 tok/s`** single-stream generation.
+- **Zero disk weight conversion**: loads raw Hugging Face Safetensors directly in **`~21.9 s`** (with Layer-1 PLE n-gram embeddings streamed directly from NVMe via `O_DIRECT` + in-RAM cache at **0 VRAM**, overlapped with GPU Layer 0).
+- **Near-ceiling Blackwell `sm_110a` utilization**: native 256-bit `ld/st.global.v8.u32` saturates Thor's LPDDR5X ceiling (**`263.2 GB/s`**), pushing `VERIFY_T8` to **`91.7%`** of hardware bandwidth, **`148–212 tok/s`** single-stream generation, and **`211–331 agg tok/s`** at 4-way concurrency (with **`202 agg tok/s`** under real production `temperature=1.0` sampling via 100% GPU Radix Top-K verification).
 - **Full `4 × 262,144` concurrent context (`1,048,576` total positions)** + **in-slot GPU Prefix Cache** (`49.5×` TTFT speedup on multi-turn 20K+ conversations, `max_logit_diff = 0.00000` bit-exact).
-- **Production OpenAI & Anthropic HTTP Server** (`server.py`): zero PyTorch / zero `transformers` (only `tiktoken` + Python stdlib `asyncio`), streaming multi-`tool_calls`, SSE keepalive heartbeats, instant client-disconnect cancellation, and seamless **Claude Code** compatibility.
+- **Production OpenAI & Anthropic HTTP Server** (`server.py`): zero PyTorch / zero `transformers` (only `tiktoken` + Python stdlib `asyncio`), `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, streaming multi-`tool_calls`, SSE keepalive heartbeats, instant client-disconnect cancellation, and seamless **Claude Code** compatibility.
 
 ---
 
@@ -25,36 +25,43 @@ A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine a
 | **Optional Abliteration LoRA** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) (exact FP32 rank-2 subspace projection, `416 KiB` VRAM, 0 overhead) |
 | **Concurrency & Memory Footprint** | **`4 × 262,144`** KV + GPU Prefix Cache (`20.51 GiB` weights + `12.50 GiB` KV/state/cache = `33.01 GiB` GPU, **`7.97 GiB` GPU free**; engine RSS `689 MiB` + HTTP `134 MiB`, **`~13 GiB` host `MemAvailable`**) |
 
-### 1. Standardized End-to-End HTTP Benchmarks (`scripts/thor_bench.py`, greedy `temperature=0.0`)
+### 1. Standardized End-to-End HTTP Benchmarks (`scripts/thor_bench.py`)
 
-| Benchmark | Prompt / Output | Default (`enable_thinking=true`) | No-Thinking (`enable_thinking=false`) | Needle / Correctness |
-| --- | --- | ---: | ---: | --- |
-| **`code_1x`** (C++17 LRU cache) | 56 / 320 tok | **`137.1 tok/s`** (TTFT `0.327 s`) | **`159.0 tok/s`** | PASS |
-| **`prose_1x`** (250-word technical essay) | 56 / 320 tok | **`71.2 tok/s`** (TTFT `0.129 s`) | — | PASS |
-| **`struct_1x`** (12-record JSON array) | 61 / 320 tok | **`141.1 tok/s`** (TTFT `0.140 s`) | **`212.0 tok/s`** (`1.62 s` total) | PASS |
-| **`code_4x`** (4× concurrent Python tasks) | 4×49 / 1,024 tok | **`154.1 agg tok/s`** (`6.64 s`; `167.3` pure decode) | **`165.4 agg tok/s`** (`6.19 s`) | 4/4 PASS |
-| **`prefill_24k`** (23.6K cold prefill + needle) | 23,583 / 42 tok | **`3,977.5 tok/s`** prefill · **`185.0 tok/s`** decode (TTFT `5.93 s`) | — | `ALPHA-9042-THOR` exact |
-| **`prefill_96k`** (94.1K cold prefill + needle) | 94,147 / 41 tok | **`3,400.7 tok/s`** prefill · **`104.7 tok/s`** decode (TTFT `27.69 s`) | — | `OMEGA-7731-BLACKWELL` exact |
-| **`prefill_149k`** (149K cold prefill + needle*) | 149K / 45 tok | **`3,217.6 tok/s`** prefill · **`67.4 tok/s`** decode (TTFT `46.32 s`) | — | `THOR-4250-OK` exact |
+| Benchmark | Prompt / Output | Default (`enable_thinking=true`, `t=0`) | No-Thinking (`enable_thinking=false`, `t=0`) | Production Stochastic (`temp=1.0`, `top_k=20`, `top_p=0.95`) | Correctness |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`code_1x`** (C++17 LRU cache) | 56 / 320 tok | **`148.3 tok/s`** (TTFT `0.127 s`) | **`163.9 tok/s`** (TTFT `0.118 s`) | **`122.6 tok/s`** (nothink) | PASS |
+| **`prose_1x`** (250-word technical essay) | 56 / 320 tok | **`74.0 tok/s`** (TTFT `0.112 s`) | — | — | PASS |
+| **`struct_1x`** (12-record JSON array) | 61 / 320 tok | **`141.1 tok/s`** (TTFT `0.140 s`) | **`201.0–212.0 tok/s`** (`1.62–1.71 s`) | — | PASS |
+| **`code_4x`** (4× concurrent Python, 256 tok) | 4×49 / 1,024 tok | **`211.1 agg tok/s`** (`4.85 s`, ~58/slot) | **`223.0 agg tok/s`** (`4.59 s`, ~60/slot) | **`202.4 agg tok/s`** (`5.06 s`, ~56/slot) | 4/4 PASS |
+| **`code_4x` (long)** (4× concurrent Python, 512 tok) | 4×49 / 2,048 tok | — | **`263.6 agg tok/s`** (`7.77 s`, ~70/slot) | **`201.0 agg tok/s`** (`10.19 s`, thinking) | 4/4 PASS |
+| **`prose_4x`** (4× concurrent essays, 256 tok) | 4×46 / 1,024 tok | **`191.3 agg tok/s`** (`5.35 s`, ~55/slot) | — | **`181.7 agg tok/s`** (`5.63 s`, ~50/slot) | 4/4 PASS |
+| **`struct_4x`** (4× concurrent JSON, 256 tok) | 4×61 / 1,024 tok | — | **`331.0 agg tok/s`** (`3.09 s`, ~92/slot) | — | 4/4 PASS |
+| **`prefill_24k`** (23.6K cold prefill + needle) | 23,583 / 37 tok | **`3,996.1 tok/s`** prefill · **`115–185 tok/s`** decode (TTFT `5.90 s`) | — | — | `ALPHA-9042-THOR` exact |
+| **`prefill_96k`** (94.1K cold prefill + needle) | 94,147 / 41 tok | **`3,330.5–3,400.7 tok/s`** prefill · **`101.8–104.7 tok/s`** decode | — | — | `OMEGA-7731-BLACKWELL` exact |
+| **`prefill_149k`** (149K cold prefill + needle*) | 149K / 45 tok | **`3,217.6 tok/s`** prefill · **`67.4 tok/s`** decode (TTFT `46.32 s`) | — | — | `THOR-4250-OK` exact |
 
 *\*`prefill_149k` measured on the initial `pico-thor-qwen4` build prior to the `v8.u32` decode pass.*
 
 ### 2. Static CUDA Graph Kernel Profiler (`--profile`)
 
-| Stage | Before `sm_110a` `v8.u32` Pass | Current (`v8.u32` + Fusion) | Speedup / Bandwidth |
+| Stage | Before Optimization | Current (`v8.u32` + P0/P1/P2 Split Graphs) | Speedup / Notes |
 | --- | ---: | ---: | --- |
-| **`DECODE_T1`** (no DFlash2) | `18.93 ms` (`52.8 tok/s`) | **`14.05 ms` (`71.2 tok/s`)** | **`+34.7%`** (`217.4 GB/s` e2e) |
-| **`VERIFY_T8`** (8-token verify) | `32.02 ms` | **`21.34 ms`** | **`+50.0%`** (`241.3 GB/s` = **`91.7%`** ceiling) |
-| **`DFlash2_draft7`** (5L + LM Head + Selector) | `6.96 ms` | **`3.46 ms`** | **`2.01×`** (`AL = 2.953`, `0.000` loss) |
-| **`VERIFY_T8 + DFlash2_draft7`** | `38.98 ms` | **`24.80 ms`** | **`+57.2%`** |
-| **`PREFILL_2048` / `PREFILL_24K`** | `403.5 / 430.7 ms` | **`400.87 / 427.91 ms`** | **`5,109 / 4,786 tok/s`** |
+| **`DECODE_T1`** (`B=1`, no DFlash2) | `18.93 ms` (`52.8 tok/s`) | **`13.68 ms` (`73.1 tok/s`)** | **`+38.4%`** (Layer-0 overlapped PLE) |
+| **`VERIFY_T8`** (`B=1`, 8-token verify) | `32.02 ms` | **`21.09 ms`** | **`+51.8%`** (`~92%` DRAM ceiling) |
+| **`DFlash2_draft7`** (`B=1`, 5L + LM Head + Selector) | `6.96 ms` | **`3.46 ms`** | **`2.01×`** (`0.000` AL loss) |
+| **`VERIFY_T8 + DFlash2_draft7`** (`B=1`) | `38.98 ms` | **`24.55 ms`** | **`+58.8%`** |
+| **`BATCH4 DEC1`** (`B=4, blk=1, T=4`) | — | **`20.22 ms`** | **`198 agg tok/s`** floor even at `AL=1.0` |
+| **`BATCH4 VER4 + DF4`** (`B=4, blk=4, T=16`) | `~115 ms` (old `blk=8` eager) | **`31.54 + 4.03 = 35.57 ms`** | **`M_TILES=2` sweet spot** (`COMMIT4 = 2.28 ms` hidden!) |
+| **`BATCH4 VER8 + DF8`** (`B=4, blk=8, T=32`, greedy) | `~115 ms` (old eager) | **`56.67 + 7.72 = 64.39 ms`** | **`1.79×`** (`M_TILES=4` single-pass MoE/FP8/HC4) |
+| **`BATCH4 VER8_STOCH`** (`B=4, blk=8`, `temp > 0`) | `+30–40 ms` CPU logits D2H | **`57.16 ms` (`+0.49 ms` GPU Radix Top-K)** | **`~80×` faster verification**, 0 host logits D2H |
+| **`PREFILL_2048` / `PREFILL_24K`** | `403.5 / 430.7 ms` | **`400.33 / 430.97 ms`** | **`5,116 / 4,752 tok/s`** |
 
 ### 3. GPU Prefix Cache & Production Stability
 
 | Verification / Production Metric | Measured Result |
 | --- | --- |
-| **`--test-kernels`** (36 `sm_110a` PTX / MMA / WY / QSA / NVFP4 self-tests) | **36/36 PASS**, 0 compiler warnings, 0 register spills |
-| **`--test-parity`** (128-tok greedy DFlash2 ON vs OFF) | **100% bit-exact** token parity |
+| **`--test-kernels`** (44 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / GPU Radix Top-K / `v8` Commit self-tests) | **44/44 PASS**, 0 compiler warnings, 0 register spills |
+| **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** token parity (4/4 slots bit-exact vs solo) |
 | **`--test-prefix-cache`** (6/6: Aligned Tip, Unaligned `pos%4==1`, Anchor retry, Cancel-Resume, Dense-exact) | **`max_logit_diff = 0.00000`**, `cos = 1.00000000` |
 | **20.9K Multi-Turn Prefix Cache TTFT** | `5.44 s → 0.177 s` direct (**`30.7×`**) · `4,847 ms → 98 ms` via gateway (**`49.5×`**) |
 | **47K Mid-Prefill Disconnect Cancel & Resume** | Aborted in `3.5 s`, preserved `18,432` cached Anchor tokens on retry |
@@ -143,7 +150,7 @@ huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
 ```bash
 make -j$(nproc)
 
-# 1) Run 36 sm_110a PTX / kernel unit tests (no weights required for core tests)
+# 1) Run 44 sm_110a PTX / kernel unit tests (no weights required for core tests)
 ./build/pico-qwen4 --test-kernels
 
 # 2) Verify 100% bit-exact greedy parity (DFlash2 ON vs OFF)
@@ -244,14 +251,14 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 
 ---
 
-## Multi-Stream Scaling Notes & Roadmap
+## Multi-Stream Scaling Architecture (100% Lossless)
 
-Because Qwen4-35B-A3B is heavily sparse (`2.35 GB` dense weights vs `18.12 GB` across 256 routed NVFP4 experts) and single-stream DFlash2 (`blk=8`) already amortizes dense weights `8×`, moving from `B=1` (`M=8`) to `B=4` (`M=32`) expands unique active MoE experts from `~40` to `~130–155` per layer (`9–11 GB` per step on `263.2 GB/s` LPDDR5X). Planned lossless optimizations to lift 4-way aggregate throughput from `154–165` toward **`~220–265 agg tok/s`**:
+Because Qwen4-35B-A3B is heavily sparse (`2.35 GB` dense weights vs `18.12 GB` across 256 routed NVFP4 experts) and single-stream DFlash2 (`blk=8`) already amortizes dense weights `8×`, moving naively from `B=1` (`M=8`) to `B=4` (`M=32`) expands unique active MoE experts from `~40` to `~130–155` per layer (`9–11 GB` per step on `263.2 GB/s` LPDDR5X). All four lossless concurrency optimizations are now implemented and verified:
 
-- [ ] **GPU-side stochastic sampling & rejection** (eliminating `B×8` host D2H syncs under `temperature > 0`)
-- [ ] **Batch-adaptive causal DFlash2 block length** (`blk=8` at `B=1..2`, `blk=4..6` or EMA-adaptive `blk=1` for low-AL prose at `B=3..4`, bit-exact because Qwen4 DFlash2 is strictly causal)
-- [ ] **Static CUDA Graphs + 3D-grid batched GDN/QSA/DFlash2/Selector for `B=2..4`** + Layer-0 overlapped batched PLE lookup
-- [ ] **Low-register `M=16/32` FP8 MMA, 8-wave HC4, `v8.u32` GDN commit**, and `/v1/messages/count_tokens` route
+- [x] **GPU-side exact Radix Top-K (`1 <= K <= 256`) & speculative rejection verification** (`dense.cu`): single DRAM pass + FP64 softmax/top-p + mixed greedy/stochastic batch support with **`+0.49 ms`** overhead and **0 bytes** of host logits transfer (`code_4x` at `temp=1.0`: `~125 → 202.4 agg tok/s`)
+- [x] **Batch-adaptive causal DFlash2 block length** (`engine.cu`): `blk=8` for `B=1..2`; at `B=3..4`, defaults to the `M_TILES=2` sweet spot (`blk=4`, `35.57 ms/step` vs `64.39 ms` at `blk=8`), auto-downgrades to `blk=1` (`20.22 ms`) when `mean_ema_al < 1.65` with periodic `blk=4` probes, and auto-upgrades to `blk=8` on near-copy workloads (`>= 6.5`) — overrideable via `PICO_BATCH_BLK={1,4,6,8,auto}`
+- [x] **Unified Split Static CUDA Graphs for `B=1..4` across ANY slot permutation** (`BatchStepMeta`): Embed + Layer-0 graph runs on GPU concurrently with deduplicated LBA-sorted CPU `lookup_bf16_batch` PLE I/O, followed by Layers 1..39 + 3D-grid GDN/QSA/DFlash2/parallel-CTA Selector + static-graph 256-bit `v8.u32` GDN commit (`COMMIT4 = 2.28 ms` fully overlapped behind DFlash2)
+- [x] **Zero-spill `M_TILES=2/4` FP8 MMA, 8-wave HC4, single-pass `M_TILES=2/4` NVFP4 MoE**, plus `/v1/messages/count_tokens` & `/v1/responses/input_tokens` routes in `server.py`
 
 ---
 

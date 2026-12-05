@@ -109,9 +109,10 @@ __global__ void k_df_grouped_conv_u4(const __nv_bfloat16* __restrict__ x,     //
                                      const __nv_bfloat16* __restrict__ coeff, // [T_tot, 2, 2, 128]
                                      const __nv_bfloat16* __restrict__ base,  // [2, 2, 2048]
                                      __nv_bfloat16* __restrict__ out,         // [T_tot, 2048]
-                                     int side) {
-    const int tg = blockIdx.x;  // 0 .. B*8-1
-    const int tl = tg & 7;      // 0..7 within 8-token slot block
+                                     int side,
+                                     int blk = kDfBlock) {
+    const int tg = blockIdx.x;  // 0 .. B*blk-1
+    const int tl = tg % blk;    // 0..blk-1 within slot block
     const int tx = threadIdx.x; // 0..255 -> channels [tx*8 .. tx*8+7]
     const int g  = tx >> 1;     // group 0..127 (all 8 lanes share same group_size=16!)
 
@@ -163,9 +164,10 @@ __global__ void k_df_grouped_conv_add_norm_u4(const __nv_bfloat16* __restrict__ 
                                               const __nv_bfloat16* __restrict__ base,   // [2, 2, 2048]
                                               __nv_bfloat16* __restrict__ residual,     // [T_tot, 2048] in/out
                                               const __nv_bfloat16* __restrict__ norm_w, // [2048] or nullptr
-                                              __nv_bfloat16* __restrict__ norm_out) {   // [T_tot, 2048] or nullptr
+                                              __nv_bfloat16* __restrict__ norm_out,     // [T_tot, 2048] or nullptr
+                                              int blk = kDfBlock) {
     const int tg = blockIdx.x;
-    const int tl = tg & 7;
+    const int tl = tg % blk;
     const int tx = threadIdx.x;
     const int g  = tx >> 1;
 
@@ -676,6 +678,372 @@ __global__ void k_df_selector_walk(const __nv_bfloat16* __restrict__ pred_cb,   
     }
 }
 
+// ============================================================================
+// 5. Static-CUDA-Graph-Safe Variable-Causal-Block (blk in 2..8) 3D-Grid Batched DFlash2!
+// ============================================================================
+__global__ void k_df_fill_block_ids_batch_meta(int32_t* __restrict__ block_ids,
+                                               const BatchStepMeta* __restrict__ meta,
+                                               int B, int blk) {
+    int i = threadIdx.x;
+    if (i >= B * blk) return;
+    int b = i / blk;
+    int j = i % blk;
+    block_ids[i] = (j == 0) ? meta->anchor_token[b] : kDfMaskToken;
+}
+
+__global__ void k_df_qk_norm_rope_batch(__nv_bfloat16* __restrict__ q_buf,
+                                        __nv_bfloat16* __restrict__ k_buf,
+                                        const __nv_bfloat16* __restrict__ w_qnorm,
+                                        const __nv_bfloat16* __restrict__ w_knorm,
+                                        const BatchStepMeta* __restrict__ meta,
+                                        int blk) {
+    const int t  = blockIdx.x; // 0..blk-1
+    const int h  = blockIdx.y; // 0..15 Q, 16..17 K
+    const int b  = blockIdx.z; // 0..B-1
+    const int d  = threadIdx.x;
+    const int pa = meta->pos_start[b];
+    const bool is_k = (h >= kDfQHeads);
+    __nv_bfloat16* ptr = is_k
+        ? (k_buf + (((size_t)b * blk + t) * kDfKVHeads + (h - kDfQHeads)) * 128)
+        : (q_buf + (((size_t)b * blk + t) * kDfQHeads  + h) * 128);
+    const __nv_bfloat16* wn = is_k ? w_knorm : w_qnorm;
+
+    float v = bf16_to_f32(ptr[d]);
+    __shared__ float sm[128], sm_red[4];
+    float ss = warp_reduce_sum(v * v);
+    int lane = d & 31, wid = d >> 5;
+    if (lane == 0) sm_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float s = warp_reduce_sum((lane < 4) ? sm_red[lane] : 0.0f);
+        if (lane == 0) sm_red[0] = rsqrtf(s / 128.0f + kRmsEps);
+    }
+    __syncthreads();
+    sm[d] = v * sm_red[0] * bf16_to_f32(__ldg(wn + d));
+    __syncthreads();
+    if (d < 64) {
+        float x0 = sm[d], x1 = sm[d + 64];
+        apply_rope128_pair(x0, x1, pa + t, d);
+        ptr[d]      = f32_to_bf16(x0);
+        ptr[d + 64] = f32_to_bf16(x1);
+    }
+}
+
+__global__ void k_df_sliding_attn_mma_split1_batch(const __nv_bfloat16* __restrict__ q_buf,
+                                                   const __nv_bfloat16* __restrict__ k_buf,
+                                                   const __nv_bfloat16* __restrict__ v_buf,
+                                                   const BatchStepMeta* __restrict__ meta,
+                                                   int layer_l,
+                                                   float* __restrict__ split_o,
+                                                   float* __restrict__ split_ml,
+                                                   int blk) {
+    constexpr int kTile = 16;
+    constexpr int kKS   = 136;
+    constexpr int kVtS  = 18;
+    const int sp   = blockIdx.x;
+    const int kvh  = blockIdx.y;
+    const int b    = blockIdx.z;
+    const int wid  = threadIdx.x >> 5; // 0..7 -> token j
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tid  = lane & 3;
+
+    const int pa = meta->pos_start[b];
+    const size_t layer_stride = (size_t)kDfRingCap * kDfKVHeads * kDfHeadDim;
+    const __nv_bfloat16* k_ring_l = meta->df_ring[b].k_ring + (size_t)layer_l * layer_stride;
+    const __nv_bfloat16* v_ring_l = meta->df_ring[b].v_ring + (size_t)layer_l * layer_stride;
+    const __nv_bfloat16* q_b = q_buf + (size_t)b * blk * kDfQDim;
+    const __nv_bfloat16* k_b = k_buf + (size_t)b * blk * kDfKVDim;
+    const __nv_bfloat16* v_b = v_buf + (size_t)b * blk * kDfKVDim;
+    float* split_o_b  = split_o  + (size_t)b * blk * kDfQHeads * kDfSplits * 128;
+    float* split_ml_b = split_ml + (size_t)b * blk * kDfQHeads * kDfSplits * 2;
+
+    const int base_ctx = max(0, pa - (kDfWindow - 1));
+    const int ctx_len  = pa - base_ctx;
+    const int n_union  = ctx_len + blk;
+    const int chunk    = (n_union + kDfSplits - 1) / kDfSplits;
+    const int i_beg    = sp * chunk;
+    const int i_end    = min(n_union, i_beg + chunk);
+
+    if (i_beg >= i_end) {
+        if (wid < blk && lane < 8) {
+            const int jqh = wid * kDfQHeads + kvh * 8 + lane;
+            split_ml_b[((size_t)jqh * kDfSplits + sp) * 2 + 0] = -FLT_MAX;
+            split_ml_b[((size_t)jqh * kDfSplits + sp) * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __half  sm_q[8][8][kKS];
+    __shared__ __half  sm_k[kTile][kKS];
+    __shared__ __half  sm_vt[128][kVtS];
+    __shared__ __half  sm_p[8][8][kVtS];
+    __shared__ uint8_t sm_mask[kTile];
+
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    for (int idx = threadIdx.x; idx < blk * 8 * 64; idx += 256) {
+        int j = idx >> 9, q = (idx >> 6) & 7, d2 = (idx & 63) * 2, qh = kvh * 8 + q;
+        const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(q_b + ((size_t)j * kDfQHeads + qh) * 128 + d2);
+        float2 qf = __bfloat1622float2(q2);
+        qf.x = fminf(fmaxf(qf.x * kInvSqrt128, -65000.0f), 65000.0f);
+        qf.y = fminf(fmaxf(qf.y * kInvSqrt128, -65000.0f), 65000.0f);
+        *reinterpret_cast<__half2*>(&sm_q[j][q][d2]) = __float22half2_rn(qf);
+    }
+    __syncthreads();
+
+    float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.0f, l1 = 0.0f;
+    float acc[8][4];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[r][k] = 0.0f;
+    }
+
+    const int b_ld = threadIdx.x >> 4;
+    const int c_u4 = threadIdx.x & 15;
+    const int d0   = c_u4 * 8;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const __half z_h = __float2half(0.0f);
+    const uint8_t j_bit = (uint8_t)(1u << wid);
+    const uint8_t blk_mask = (uint8_t)((1u << blk) - 1u);
+
+    for (int i0 = i_beg; i0 < i_end; i0 += kTile) {
+        const int nb = min(kTile, i_end - i0);
+        if (b_ld < nb) {
+            const int i = i0 + b_ld;
+            const __nv_bfloat16* kp;
+            const __nv_bfloat16* vp;
+            uint8_t mask;
+            if (i < ctx_len) {
+                const int pos_i = base_ctx + i;
+                const int rp = pos_i % kDfRingCap;
+                kp = k_ring_l + ((size_t)rp * kDfKVHeads + kvh) * 128;
+                vp = v_ring_l + ((size_t)rp * kDfKVHeads + kvh) * 128;
+                const int max_j = min(blk - 1, pos_i + (kDfWindow - 1) - pa);
+                mask = (max_j >= 0) ? (uint8_t)((1u << (max_j + 1)) - 1u) : 0u;
+            } else {
+                const int bj = i - ctx_len;
+                kp = k_b + ((size_t)bj * kDfKVHeads + kvh) * 128;
+                vp = v_b + ((size_t)bj * kDfKVHeads + kvh) * 128;
+                mask = (uint8_t)(blk_mask & ~((1u << bj) - 1u));
+            }
+            if (c_u4 == 0) sm_mask[b_ld] = mask;
+            uint4 kh = bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(kp) + c_u4));
+            uint4 vh = bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(vp) + c_u4));
+            *reinterpret_cast<uint4*>(&sm_k[b_ld][d0]) = kh;
+            const __half* vp_h = reinterpret_cast<const __half*>(&vh);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) sm_vt[d0 + u][b_ld] = vp_h[u];
+        } else {
+            if (c_u4 == 0) sm_mask[b_ld] = 0u;
+            *reinterpret_cast<uint4*>(&sm_k[b_ld][d0]) = z4;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) sm_vt[d0 + u][b_ld] = z_h;
+        }
+        __syncthreads();
+
+        if (wid < blk) {
+            const bool ok0 = (gid < nb) && ((sm_mask[gid] & j_bit) != 0u);
+            const bool ok1 = ((gid + 8) < nb) && ((sm_mask[gid + 8] & j_bit) != 0u);
+            if (__ballot_sync(0xFFFFFFFFu, ok0 || ok1) != 0u) {
+                float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int ki = 0; ki < 8; ++ki) {
+                    const int c0 = ki * 16 + tid * 2, c8 = c0 + 8;
+                    uint32_t a[4] = {
+                        *reinterpret_cast<const uint32_t*>(&sm_k[gid    ][c0]),
+                        *reinterpret_cast<const uint32_t*>(&sm_k[gid + 8][c0]),
+                        *reinterpret_cast<const uint32_t*>(&sm_k[gid    ][c8]),
+                        *reinterpret_cast<const uint32_t*>(&sm_k[gid + 8][c8])
+                    };
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_q[wid][gid][c0]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_q[wid][gid][c8]);
+                    mma_f16_m16n8k16(s, a, b0, b1);
+                }
+                if (!ok0) { s[0] = -FLT_MAX; s[1] = -FLT_MAX; }
+                if (!ok1) { s[2] = -FLT_MAX; s[3] = -FLT_MAX; }
+
+                float tm0 = fmaxf(s[0], s[2]), tm1 = fmaxf(s[1], s[3]);
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 16));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 8));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 4));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 16));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 8));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 4));
+
+                const float new_m0 = fmaxf(m0, tm0), new_m1 = fmaxf(m1, tm1);
+                const float al0 = (m0 == -FLT_MAX) ? 0.0f : __expf(m0 - new_m0);
+                const float al1 = (m1 == -FLT_MAX) ? 0.0f : __expf(m1 - new_m1);
+
+                const float p0 = (ok0 && new_m0 != -FLT_MAX) ? __expf(s[0] - new_m0) : 0.0f;
+                const float p1 = (ok0 && new_m1 != -FLT_MAX) ? __expf(s[1] - new_m1) : 0.0f;
+                const float p2 = (ok1 && new_m0 != -FLT_MAX) ? __expf(s[2] - new_m0) : 0.0f;
+                const float p3 = (ok1 && new_m1 != -FLT_MAX) ? __expf(s[3] - new_m1) : 0.0f;
+
+                float tl0 = p0 + p2, tl1 = p1 + p3;
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 16);
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 8);
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 4);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 16);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 8);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 4);
+
+                l0 = fmaf(l0, al0, tl0); m0 = new_m0;
+                l1 = fmaf(l1, al1, tl1); m1 = new_m1;
+
+                sm_p[wid][tid * 2 + 0][gid    ] = __float2half_rn(p0);
+                sm_p[wid][tid * 2 + 1][gid    ] = __float2half_rn(p1);
+                sm_p[wid][tid * 2 + 0][gid + 8] = __float2half_rn(p2);
+                sm_p[wid][tid * 2 + 1][gid + 8] = __float2half_rn(p3);
+                __syncwarp(0xFFFFFFFFu);
+
+                const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sm_p[wid][gid][tid * 2 + 0]);
+                const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sm_p[wid][gid][tid * 2 + 8]);
+#pragma unroll
+                for (int dv_t = 0; dv_t < 8; ++dv_t) {
+                    acc[dv_t][0] *= al0; acc[dv_t][1] *= al1; acc[dv_t][2] *= al0; acc[dv_t][3] *= al1;
+                    const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                    uint32_t va[4] = {
+                        *reinterpret_cast<const uint32_t*>(&sm_vt[dv0][tid * 2 + 0]),
+                        *reinterpret_cast<const uint32_t*>(&sm_vt[dv1][tid * 2 + 0]),
+                        *reinterpret_cast<const uint32_t*>(&sm_vt[dv0][tid * 2 + 8]),
+                        *reinterpret_cast<const uint32_t*>(&sm_vt[dv1][tid * 2 + 8])
+                    };
+                    mma_f16_m16n8k16(acc[dv_t], va, pb0, pb1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wid < blk) {
+        const int jqh0 = wid * kDfQHeads + kvh * 8 + tid * 2 + 0, jqh1 = jqh0 + 1;
+        float* so0 = split_o_b + ((size_t)jqh0 * kDfSplits + sp) * 128;
+        float* so1 = split_o_b + ((size_t)jqh1 * kDfSplits + sp) * 128;
+#pragma unroll
+        for (int dv_t = 0; dv_t < 8; ++dv_t) {
+            const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+            so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
+            so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
+        }
+        if (gid == 0) {
+            split_ml_b[((size_t)jqh0 * kDfSplits + sp) * 2 + 0] = m0;
+            split_ml_b[((size_t)jqh0 * kDfSplits + sp) * 2 + 1] = l0;
+            split_ml_b[((size_t)jqh1 * kDfSplits + sp) * 2 + 0] = m1;
+            split_ml_b[((size_t)jqh1 * kDfSplits + sp) * 2 + 1] = l1;
+        }
+    }
+}
+
+__global__ void k_df_pack_pred_h_blk(const __nv_bfloat16* __restrict__ normed,
+                                     __nv_bfloat16* __restrict__ pred_h,
+                                     int blk) {
+    const int p_idx = blockIdx.x;
+    const int n_drafts = blk - 1;
+    const int b = p_idx / n_drafts;
+    const int e = p_idx % n_drafts;
+    const int src_row = b * blk + 1 + e;
+    const uint4* src = reinterpret_cast<const uint4*>(normed + (size_t)src_row * kHidden);
+    uint4* dst = reinterpret_cast<uint4*>(pred_h + (size_t)p_idx * kHidden);
+    dst[threadIdx.x] = __ldg(src + threadIdx.x);
+}
+
+// Parallel B-CTA CandidateSelector Walk (runs ALL B slots simultaneously on B SMs!)
+// Writes drafts to contiguous draft_out[B * n_drafts] AND persists per-slot cand_ids/q_rows directly into
+// meta->slot_cand[b] & meta->slot_qrows[b] on GPU (ZERO host round-trip for stochastic verify!).
+__global__ void k_df_selector_walk_batch(const __nv_bfloat16* __restrict__ pred_cb,
+                                         const __nv_bfloat16* __restrict__ succ_cb,
+                                         const __nv_bfloat16* __restrict__ sel_h,
+                                         const int32_t* __restrict__ cand_ids,
+                                         const float* __restrict__ unary_vals,
+                                         const BatchStepMeta* __restrict__ meta,
+                                         int32_t* __restrict__ draft_out,
+                                         int n_drafts) {
+    const int b    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool greedy = (meta->greedy[b] != 0) || (meta->temperature[b] <= 0.0f);
+    const float temp  = meta->temperature[b];
+    const size_t p_off = (size_t)b * n_drafts;
+
+    const __nv_bfloat16* my_sel_h = sel_h      + p_off * kDfSelRank;
+    const int32_t*       my_cand  = cand_ids   + p_off * kDfSelTopK;
+    const float*         my_unary = unary_vals + p_off * kDfSelTopK;
+    int32_t* my_draft   = draft_out + p_off;
+    int32_t* slot_cand  = meta->slot_cand[b];
+    float*   slot_qrows = meta->slot_qrows[b];
+
+    __shared__ float sm_ah[256];
+    __shared__ float sm_scores[16];
+    __shared__ int32_t sm_pred_tok;
+
+    if (threadIdx.x == 0) sm_pred_tok = meta->anchor_token[b];
+    // Copy top-16 candidate IDs directly into persistent slot_cand[b] in parallel (zero host copy!)
+    if (slot_cand && threadIdx.x < n_drafts * kDfSelTopK) {
+        slot_cand[threadIdx.x] = my_cand[threadIdx.x];
+    }
+    __syncthreads();
+
+    for (int e = 0; e < n_drafts; ++e) {
+        const int32_t pred = sm_pred_tok;
+        if (threadIdx.x < kDfSelRank) {
+            int r = threadIdx.x;
+            sm_ah[r] = bf16_to_f32(__ldg(pred_cb + (size_t)pred * kDfSelRank + r))
+                     * bf16_to_f32(my_sel_h[(size_t)e * kDfSelRank + r]);
+        }
+        __syncthreads();
+
+        const int32_t cid = my_cand[e * kDfSelTopK + wid];
+        const __nv_bfloat16* b_row = succ_cb + (size_t)cid * kDfSelRank;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = lane * 8 + i;
+            dot = fmaf(sm_ah[r], bf16_to_f32(__ldg(b_row + r)), dot);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) sm_scores[wid] = my_unary[e * kDfSelTopK + wid] + dot;
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            int best_c = 0;
+            if (greedy) {
+                float bv = sm_scores[0];
+                for (int c = 1; c < kDfSelTopK; ++c) {
+                    if (sm_scores[c] > bv) { bv = sm_scores[c]; best_c = c; }
+                }
+                if (slot_qrows) {
+                    for (int c = 0; c < kDfSelTopK; ++c) slot_qrows[e * kDfSelTopK + c] = (c == best_c) ? 1.0f : 0.0f;
+                }
+            } else {
+                float mx = sm_scores[0];
+                for (int c = 1; c < kDfSelTopK; ++c) mx = fmaxf(mx, sm_scores[c]);
+                float inv_t = 1.0f / temp;
+                float probs[kDfSelTopK];
+                float sum = 0.0f;
+                for (int c = 0; c < kDfSelTopK; ++c) {
+                    probs[c] = expf((sm_scores[c] - mx) * inv_t);
+                    sum += probs[c];
+                }
+                float u = meta->df_u[b][e];
+                float cdf = 0.0f;
+                best_c = kDfSelTopK - 1;
+                bool picked = false;
+                for (int c = 0; c < kDfSelTopK; ++c) {
+                    probs[c] /= sum;
+                    if (slot_qrows) slot_qrows[e * kDfSelTopK + c] = probs[c];
+                    cdf += probs[c];
+                    if (!picked && u < cdf) { best_c = c; picked = true; }
+                }
+            }
+            int32_t tok = my_cand[e * kDfSelTopK + best_c];
+            my_draft[e] = tok;
+            sm_pred_tok = tok;
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
@@ -715,6 +1083,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       __nv_bfloat16* aux_concat_base,
                                       __nv_bfloat16* fp8_scratch,
                                       int B,
+                                      int verify_blk,
                                       const int* h_bidx,
                                       const int* h_pos_starts,
                                       const int* h_n_toks,
@@ -723,7 +1092,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
     if (B == 1) {
         dflash2_materialize_ctx_kv(
             cublas, df, *rings[0], ws,
-            aux_concat_base + (size_t)h_bidx[0] * kDfBlock * kDfNumTaps * kHidden,
+            aux_concat_base + (size_t)h_bidx[0] * verify_blk * kDfNumTaps * kHidden,
             fp8_scratch, h_pos_starts[0], h_n_toks[0], stream);
         return;
     }
@@ -738,7 +1107,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
         if (n > 0) {
             CUDA_CHECK(cudaMemcpyAsync(
                 packed_aux + (size_t)total_tok * kAuxRowElems,
-                aux_concat_base + (size_t)h_bidx[i] * kDfBlock * kAuxRowElems,
+                aux_concat_base + (size_t)h_bidx[i] * verify_blk * kAuxRowElems,
                 (size_t)n * kAuxRowElems * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream));
             total_tok += n;
@@ -971,6 +1340,77 @@ void dflash2_draft_batch(cublasHandle_t cublas,
             ws.q_rows_out + p_off * kDfSelTopK,
             nullptr);
     }
+}
+
+void dflash2_draft_batch_meta(cublasHandle_t cublas,
+                              const DFlash2Weights& df,
+                              const __nv_bfloat16* target_embed,
+                              const DenseMat& target_lm_head,
+                              const BatchStepMeta* d_meta,
+                              DFlash2Workspace& ws,
+                              __nv_bfloat16* fp8_scratch,
+                              int B, int blk,
+                              cudaStream_t stream) {
+    if (!df.loaded || B <= 0 || blk < 2 || blk > kDfBlock) return;
+    const int n_drafts = blk - 1;
+    const int T_tot = B * blk;
+    const int P_tot = B * n_drafts;
+
+    k_df_fill_block_ids_batch_meta<<<1, 32, 0, stream>>>(ws.block_ids, d_meta, B, blk);
+    embed_lookup_bf16(target_embed, ws.block_ids, ws.residual, T_tot, false, stream);
+
+    rmsnorm_plain_bf16(ws.residual, df.layers[0].input_norm, ws.normed, T_tot, kHidden, stream);
+    for (int l = 0; l < kDfLayers; ++l) {
+        const DFlash2LayerWeights& dl = df.layers[l];
+
+        bf16_linear(cublas, dl.attn_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
+        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0, blk);
+
+        if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
+                                      ws.conv_in, T_tot, stream)) {
+            dense_linear(cublas, dl.q_proj, ws.conv_in, ws.q_buf, T_tot, fp8_scratch, stream, false);
+            dense_linear(cublas, dl.k_proj, ws.conv_in, ws.k_buf, T_tot, fp8_scratch, stream, false);
+            dense_linear(cublas, dl.v_proj, ws.conv_in, ws.v_buf, T_tot, fp8_scratch, stream, false);
+        }
+
+        // Single-launch 3D-grid QK norm/RoPE + Split-14 sliding attn + split2 across ALL B slots!
+        k_df_qk_norm_rope_batch<<<dim3(blk, kDfQHeads + kDfKVHeads, B), 128, 0, stream>>>(
+            ws.q_buf, ws.k_buf, dl.q_norm, dl.k_norm, d_meta, blk);
+        k_df_sliding_attn_mma_split1_batch<<<dim3(kDfSplits, kDfKVHeads, B), 256, 0, stream>>>(
+            ws.q_buf, ws.k_buf, ws.v_buf, d_meta, l, ws.split_o, ws.split_ml, blk);
+        k_df_sliding_attn_split2<<<T_tot * kDfQHeads, 128, 0, stream>>>(
+            ws.split_o, ws.split_ml, ws.attn_out);
+
+        dense_linear(cublas, dl.o_proj, ws.attn_out, ws.proj_out, T_tot, fp8_scratch, stream, false);
+        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+            ws.proj_out, ws.conv_coeff, dl.attn_conv_base, ws.residual, dl.post_attn_norm, ws.normed, blk);
+
+        bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
+        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0, blk);
+
+        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream)) {
+            dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, T_tot, fp8_scratch, stream, false);
+            dense_linear(cublas, dl.up_proj,   ws.conv_in, ws.mlp_up,   T_tot, fp8_scratch, stream, false);
+            const int n_mlp_u4 = (T_tot * kDfFF) >> 3;
+            k_df_silu_mul_u4<<<(n_mlp_u4 + 255) / 256, 256, 0, stream>>>(ws.mlp_gate, ws.mlp_up, n_mlp_u4);
+        }
+        dense_linear(cublas, dl.down_proj, ws.mlp_gate, ws.proj_out, T_tot, fp8_scratch, stream, false);
+        const __nv_bfloat16* next_nw = (l + 1 < kDfLayers) ? df.layers[l + 1].input_norm : df.norm;
+        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+            ws.proj_out, ws.conv_coeff, dl.mlp_conv_base, ws.residual, next_nw, ws.normed, blk);
+    }
+
+    k_df_pack_pred_h_blk<<<P_tot, 256, 0, stream>>>(ws.normed, ws.proj_out, blk);
+
+    lm_head_f32(cublas, target_lm_head, ws.proj_out, ws.logits_f32, P_tot, fp8_scratch, stream);
+    topk_rows_f32(ws.logits_f32, ws.cand_ids, ws.unary_vals, ws.topk_tmp_v, ws.topk_tmp_i,
+                  P_tot, kVocab, kDfSelTopK, stream);
+
+    bf16_linear(cublas, df.sel_hidden_proj, ws.proj_out, ws.sel_h, P_tot, kDfSelRank, kHidden, stream, false);
+    // Single parallel B-CTA launch for all B slots' CandidateSelector walks!
+    k_df_selector_walk_batch<<<B, 512, 0, stream>>>(
+        df.sel_pred_cb, df.sel_succ_cb, ws.sel_h, ws.cand_ids, ws.unary_vals,
+        d_meta, ws.draft_out, n_drafts);
 }
 
 void dflash2_test_attn_compare(const __nv_bfloat16* q_buf,

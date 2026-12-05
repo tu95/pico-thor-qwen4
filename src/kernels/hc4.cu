@@ -237,9 +237,9 @@ __global__ void k_hc4_up_mix_fp8_m1(const uint8_t* __restrict__ W_fp8,    // [81
     }
 }
 
-// T = 2..8 FP8 Tensor Core mma_f16_m16n8k16 fused up + mix with 4-warp Split-S!
-// Template X_IS_F16=true reads pre-converted __half down directly (0.917 -> 0.814 ms across 80 layers!)
-template <bool X_IS_F16>
+// T = 2..32 FP8 Tensor Core mma_f16_m16n8k16 fused up + mix with 4-warp Split-S (128 CTAs = 9.14 waves)!
+// Template X_IS_F16=true reads pre-converted __half down directly; M_TILES = 1, 2, 4 covers M = 2..32!
+template <bool X_IS_F16, int M_TILES>
 __global__ void k_hc4_up_mix_fp8_mma_splits(const uint8_t* __restrict__ W_fp8,    // [8192, 256]
                                             const float* __restrict__ row_scale,  // [8192]
                                             const void* __restrict__ X_ptr,       // [M, 256] __half or BF16
@@ -257,7 +257,14 @@ __global__ void k_hc4_up_mix_fp8_mma_splits(const uint8_t* __restrict__ W_fp8,  
 
     const uint4* W0_u4 = reinterpret_cast<const uint4*>(W_fp8 + (size_t)r0 * kHCRank);
     const uint4* W1_u4 = reinterpret_cast<const uint4*>(W_fp8 + (size_t)r1 * kHCRank);
-    const uint4* X_u4  = (gid < M) ? reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(X_ptr) + (size_t)gid * kHCRank) : nullptr;
+    const uint4* xm[M_TILES];
+    float d[M_TILES][4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int mr = mt * 8 + gid;
+        xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(X_ptr) + (size_t)mr * kHCRank) : nullptr;
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
     auto fp8_4_to_f16_2 = [](uint32_t w, uint32_t& h0, uint32_t& h1) {
@@ -271,58 +278,85 @@ __global__ void k_hc4_up_mix_fp8_mma_splits(const uint8_t* __restrict__ W_fp8,  
 #endif
     };
 
-    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int iter = 0; iter < 4; ++iter) {
         const int kw   = iter * 4 + tid;
         const int xoff = kw * 2;
         uint4 w0 = __ldg(W0_u4 + kw);
         uint4 w1 = __ldg(W1_u4 + kw);
-        uint4 xa, xb;
-        if constexpr (X_IS_F16) {
-            xa = X_u4 ? __ldg(X_u4 + xoff + 0) : z4;
-            xb = X_u4 ? __ldg(X_u4 + xoff + 1) : z4;
+        if constexpr (M_TILES == 1) {
+            uint4 xa, xb;
+            if constexpr (X_IS_F16) {
+                xa = xm[0] ? __ldg(xm[0] + xoff + 0) : z4;
+                xb = xm[0] ? __ldg(xm[0] + xoff + 1) : z4;
+            } else {
+                xa = xm[0] ? bf16x8_to_f16x8_clamped(__ldg(xm[0] + xoff + 0)) : z4;
+                xb = xm[0] ? bf16x8_to_f16x8_clamped(__ldg(xm[0] + xoff + 1)) : z4;
+            }
+            uint32_t a[4];
+            fp8_4_to_f16_2(w0.x, a[0], a[2]); fp8_4_to_f16_2(w1.x, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xa.x, xa.y);
+            fp8_4_to_f16_2(w0.y, a[0], a[2]); fp8_4_to_f16_2(w1.y, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xa.z, xa.w);
+            fp8_4_to_f16_2(w0.z, a[0], a[2]); fp8_4_to_f16_2(w1.z, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xb.x, xb.y);
+            fp8_4_to_f16_2(w0.w, a[0], a[2]); fp8_4_to_f16_2(w1.w, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xb.z, xb.w);
         } else {
-            xa = X_u4 ? bf16x8_to_f16x8_clamped(__ldg(X_u4 + xoff + 0)) : z4;
-            xb = X_u4 ? bf16x8_to_f16x8_clamped(__ldg(X_u4 + xoff + 1)) : z4;
+            uint32_t a0[4], a1[4];
+            fp8_4_to_f16_2(w0.x, a0[0], a0[2]); fp8_4_to_f16_2(w1.x, a0[1], a0[3]);
+            fp8_4_to_f16_2(w0.y, a1[0], a1[2]); fp8_4_to_f16_2(w1.y, a1[1], a1[3]);
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xa;
+                if constexpr (X_IS_F16) xa = xm[mt] ? __ldg(xm[mt] + xoff + 0) : z4;
+                else                    xa = xm[mt] ? bf16x8_to_f16x8_clamped(__ldg(xm[mt] + xoff + 0)) : z4;
+                mma_f16_m16n8k16(d[mt], a0, xa.x, xa.y);
+                mma_f16_m16n8k16(d[mt], a1, xa.z, xa.w);
+            }
+            fp8_4_to_f16_2(w0.z, a0[0], a0[2]); fp8_4_to_f16_2(w1.z, a0[1], a0[3]);
+            fp8_4_to_f16_2(w0.w, a1[0], a1[2]); fp8_4_to_f16_2(w1.w, a1[1], a1[3]);
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xb;
+                if constexpr (X_IS_F16) xb = xm[mt] ? __ldg(xm[mt] + xoff + 1) : z4;
+                else                    xb = xm[mt] ? bf16x8_to_f16x8_clamped(__ldg(xm[mt] + xoff + 1)) : z4;
+                mma_f16_m16n8k16(d[mt], a0, xb.x, xb.y);
+                mma_f16_m16n8k16(d[mt], a1, xb.z, xb.w);
+            }
         }
-        uint32_t a[4];
-
-        fp8_4_to_f16_2(w0.x, a[0], a[2]); fp8_4_to_f16_2(w1.x, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xa.x, xa.y);
-
-        fp8_4_to_f16_2(w0.y, a[0], a[2]); fp8_4_to_f16_2(w1.y, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xa.z, xa.w);
-
-        fp8_4_to_f16_2(w0.z, a[0], a[2]); fp8_4_to_f16_2(w1.z, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xb.x, xb.y);
-
-        fp8_4_to_f16_2(w0.w, a[0], a[2]); fp8_4_to_f16_2(w1.w, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xb.z, xb.w);
     }
 
     const float sc0 = __ldg(row_scale + r0);
     const float sc1 = __ldg(row_scale + r1);
     const int m0 = tid * 2, m1 = m0 + 1;
-    __shared__ float sm[4][32][4];
-    sm[s][lane][0] = (m0 < M) ? bf16_to_f32(__ldg(xn + (size_t)m0 * kHCDim + r0)) * sigmoid_f32(d[0] * sc0) : 0.0f;
-    sm[s][lane][1] = (m1 < M) ? bf16_to_f32(__ldg(xn + (size_t)m1 * kHCDim + r0)) * sigmoid_f32(d[1] * sc0) : 0.0f;
-    sm[s][lane][2] = (m0 < M) ? bf16_to_f32(__ldg(xn + (size_t)m0 * kHCDim + r1)) * sigmoid_f32(d[2] * sc1) : 0.0f;
-    sm[s][lane][3] = (m1 < M) ? bf16_to_f32(__ldg(xn + (size_t)m1 * kHCDim + r1)) * sigmoid_f32(d[3] * sc1) : 0.0f;
+    __shared__ float sm[4][32][M_TILES * 4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+        sm[s][lane][mt * 4 + 0] = (gm0 < M) ? bf16_to_f32(__ldg(xn + (size_t)gm0 * kHCDim + r0)) * sigmoid_f32(d[mt][0] * sc0) : 0.0f;
+        sm[s][lane][mt * 4 + 1] = (gm1 < M) ? bf16_to_f32(__ldg(xn + (size_t)gm1 * kHCDim + r0)) * sigmoid_f32(d[mt][1] * sc0) : 0.0f;
+        sm[s][lane][mt * 4 + 2] = (gm0 < M) ? bf16_to_f32(__ldg(xn + (size_t)gm0 * kHCDim + r1)) * sigmoid_f32(d[mt][2] * sc1) : 0.0f;
+        sm[s][lane][mt * 4 + 3] = (gm1 < M) ? bf16_to_f32(__ldg(xn + (size_t)gm1 * kHCDim + r1)) * sigmoid_f32(d[mt][3] * sc1) : 0.0f;
+    }
     __syncthreads();
 
     if (s == 0) {
-        const float c0 = (sm[0][lane][0] + sm[1][lane][0] + sm[2][lane][0] + sm[3][lane][0]) * 0.25f;
-        const float c1 = (sm[0][lane][1] + sm[1][lane][1] + sm[2][lane][1] + sm[3][lane][1]) * 0.25f;
-        const float c2 = (sm[0][lane][2] + sm[1][lane][2] + sm[2][lane][2] + sm[3][lane][2]) * 0.25f;
-        const float c3 = (sm[0][lane][3] + sm[1][lane][3] + sm[2][lane][3] + sm[3][lane][3]) * 0.25f;
-        if (m0 < M) {
-            mixed[(size_t)m0 * kHidden + d0] = f32_to_bf16(c0);
-            mixed[(size_t)m0 * kHidden + d1] = f32_to_bf16(c2);
-        }
-        if (m1 < M) {
-            mixed[(size_t)m1 * kHidden + d0] = f32_to_bf16(c1);
-            mixed[(size_t)m1 * kHidden + d1] = f32_to_bf16(c3);
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const float c0 = (sm[0][lane][mt * 4 + 0] + sm[1][lane][mt * 4 + 0] + sm[2][lane][mt * 4 + 0] + sm[3][lane][mt * 4 + 0]) * 0.25f;
+            const float c1 = (sm[0][lane][mt * 4 + 1] + sm[1][lane][mt * 4 + 1] + sm[2][lane][mt * 4 + 1] + sm[3][lane][mt * 4 + 1]) * 0.25f;
+            const float c2 = (sm[0][lane][mt * 4 + 2] + sm[1][lane][mt * 4 + 2] + sm[2][lane][mt * 4 + 2] + sm[3][lane][mt * 4 + 2]) * 0.25f;
+            const float c3 = (sm[0][lane][mt * 4 + 3] + sm[1][lane][mt * 4 + 3] + sm[2][lane][mt * 4 + 3] + sm[3][lane][mt * 4 + 3]) * 0.25f;
+            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+            if (gm0 < M) {
+                mixed[(size_t)gm0 * kHidden + d0] = f32_to_bf16(c0);
+                mixed[(size_t)gm0 * kHidden + d1] = f32_to_bf16(c2);
+            }
+            if (gm1 < M) {
+                mixed[(size_t)gm1 * kHidden + d0] = f32_to_bf16(c1);
+                mixed[(size_t)gm1 * kHidden + d1] = f32_to_bf16(c3);
+            }
         }
     }
 }
@@ -465,9 +499,9 @@ __global__ void k_hc4_down_silu_and_injw_m1(const uint8_t* __restrict__ W_down, 
     }
 }
 
-// Exact-14-SM-Wave (16x7 = 112 CTAs = 8.0 waves!) Pre-converted FP16 HC4 Down [256, 8192] for 2 <= M <= 8!
-// Drops hc.down x80 from 1.335ms (125 GB/s) -> 0.87ms (193 GB/s) AND piggybacks W_inj in the 1-wave reduce!
-template <int K_SPLITS>
+// Exact-14-SM-Wave (16x7 = 112 CTAs = 8.0 waves!) Pre-converted FP16 HC4 Down [256, 8192] for 2 <= M <= 32!
+// Drops hc.down x80 from 20-CTA fallback -> exact 8.0-wave 112 CTAs across M = 2..32!
+template <int K_SPLITS, int M_TILES>
 __global__ void k_hc4_down_f16_1r_splits(const uint8_t* __restrict__ W_down,  // [256, 8192]
                                          const __half* __restrict__ xn_f16,   // [M, 8192]
                                          float* __restrict__ part,            // [K_SPLITS, M, 256]
@@ -487,46 +521,80 @@ __global__ void k_hc4_down_f16_1r_splits(const uint8_t* __restrict__ W_down,  //
     const int r1 = r0 + 8;
     const uint4* W0 = reinterpret_cast<const uint4*>(W_down + (size_t)r0 * kHCDim);
     const uint4* W1 = reinterpret_cast<const uint4*>(W_down + (size_t)r1 * kHCDim);
-    const uint4* xm = (gid < M) ? reinterpret_cast<const uint4*>(xn_f16 + (size_t)gid * kHCDim) : nullptr;
-    const uint4 z4  = make_uint4(0u, 0u, 0u, 0u);
+    const uint4* xm[M_TILES];
+    float d[M_TILES][4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int mr = mt * 8 + gid;
+        xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(xn_f16 + (size_t)mr * kHCDim) : nullptr;
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int k64 = k64_beg + wid; k64 < k64_end; k64 += 4) {
         const int kw   = k64 * 4 + tid;
         const int xoff = kw * 2;
-        uint4 xa = xm ? __ldg(xm + xoff + 0) : z4;
-        uint4 xb = xm ? __ldg(xm + xoff + 1) : z4;
         uint4 w0 = __ldg(W0 + kw);
         uint4 w1 = __ldg(W1 + kw);
-        uint32_t a[4];
-        hc4_fp8x4_to_f16x2_pair(w0.x, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.x, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xa.x, xa.y);
-        hc4_fp8x4_to_f16x2_pair(w0.y, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.y, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xa.z, xa.w);
-        hc4_fp8x4_to_f16x2_pair(w0.z, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.z, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xb.x, xb.y);
-        hc4_fp8x4_to_f16x2_pair(w0.w, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.w, a[1], a[3]);
-        mma_f16_m16n8k16(d, a, xb.z, xb.w);
+        if constexpr (M_TILES == 1) {
+            uint4 xa = xm[0] ? __ldg(xm[0] + xoff + 0) : z4;
+            uint4 xb = xm[0] ? __ldg(xm[0] + xoff + 1) : z4;
+            uint32_t a[4];
+            hc4_fp8x4_to_f16x2_pair(w0.x, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.x, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xa.x, xa.y);
+            hc4_fp8x4_to_f16x2_pair(w0.y, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.y, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xa.z, xa.w);
+            hc4_fp8x4_to_f16x2_pair(w0.z, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.z, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xb.x, xb.y);
+            hc4_fp8x4_to_f16x2_pair(w0.w, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.w, a[1], a[3]);
+            mma_f16_m16n8k16(d[0], a, xb.z, xb.w);
+        } else {
+            uint32_t a0[4], a1[4];
+            hc4_fp8x4_to_f16x2_pair(w0.x, a0[0], a0[2]); hc4_fp8x4_to_f16x2_pair(w1.x, a0[1], a0[3]);
+            hc4_fp8x4_to_f16x2_pair(w0.y, a1[0], a1[2]); hc4_fp8x4_to_f16x2_pair(w1.y, a1[1], a1[3]);
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xa = xm[mt] ? __ldg(xm[mt] + xoff + 0) : z4;
+                mma_f16_m16n8k16(d[mt], a0, xa.x, xa.y);
+                mma_f16_m16n8k16(d[mt], a1, xa.z, xa.w);
+            }
+            hc4_fp8x4_to_f16x2_pair(w0.z, a0[0], a0[2]); hc4_fp8x4_to_f16x2_pair(w1.z, a0[1], a0[3]);
+            hc4_fp8x4_to_f16x2_pair(w0.w, a1[0], a1[2]); hc4_fp8x4_to_f16x2_pair(w1.w, a1[1], a1[3]);
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xb = xm[mt] ? __ldg(xm[mt] + xoff + 1) : z4;
+                mma_f16_m16n8k16(d[mt], a0, xb.x, xb.y);
+                mma_f16_m16n8k16(d[mt], a1, xb.z, xb.w);
+            }
+        }
     }
 
-    __shared__ float sm[4][32][4];
-    sm[wid][lane][0] = d[0]; sm[wid][lane][1] = d[1]; sm[wid][lane][2] = d[2]; sm[wid][lane][3] = d[3];
+    __shared__ float sm[4][32][M_TILES * 4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sm[wid][lane][mt * 4 + j] = d[mt][j];
+    }
     __syncthreads();
     if (wid == 0) {
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) s[j] += sm[w][lane][j];
-        }
         const int m0 = tid * 2, m1 = m0 + 1;
         float* dst = part + (size_t)ks * (M * kHCRank);
-        if (m0 < M) { dst[m0 * kHCRank + r0] = s[0]; dst[m0 * kHCRank + r1] = s[2]; }
-        if (m1 < M) { dst[m1 * kHCRank + r0] = s[1]; dst[m1 * kHCRank + r1] = s[3]; }
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) s[j] += sm[w][lane][mt * 4 + j];
+            }
+            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+            if (gm0 < M) { dst[(size_t)gm0 * kHCRank + r0] = s[0]; dst[(size_t)gm0 * kHCRank + r1] = s[2]; }
+            if (gm1 < M) { dst[(size_t)gm1 * kHCRank + r0] = s[1]; dst[(size_t)gm1 * kHCRank + r1] = s[3]; }
+        }
     }
 }
 
-// 1-Wave (T + 4 <= 12 CTAs on 14 SMs!) Fused Split-K Reduce + SiLU(x/4) -> __half AND Parallel 4-CTA W_inj!
+// Fused Split-K Reduce + SiLU(x/4) -> __half AND Parallel 4-CTA W_inj (supports M <= 32)!
 template <int K_SPLITS>
 __global__ void k_hc4_down_reduce_and_injw(const float* __restrict__ part,            // [K_SPLITS, M, 256]
                                            const float* __restrict__ row_scale,       // [256]
@@ -550,7 +618,7 @@ __global__ void k_hc4_down_reduce_and_injw(const float* __restrict__ part,      
     const int k    = blockIdx.x - M; // 0..3
     const int wid  = tx >> 5;
     const int lane = tx & 31;
-    __shared__ float sm_inj[8][8];
+    __shared__ float sm_inj[32][8];
     const uint4* wv = reinterpret_cast<const uint4*>(W_inj + (size_t)k * kHCDim);
     uint4 w_reg[4];
 #pragma unroll
@@ -1130,12 +1198,20 @@ static void hc4_mix_impl(cublasHandle_t cublas,
                     hc.down.fp8, hc.down.row_scale, scratch_xn, xn_f16, scratch_down,
                     do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr);
             }
-        } else if (T <= 8 && xn_f16 != nullptr && fp8_scratch != nullptr && hc.up.dtype == DenseDType::FP8) {
-            // Exact 8.0-wave (16x7=112 CTAs) FP16-input hc.down + 1-wave reduce & piggybacked W_inj!
+        } else if (T <= 32 && xn_f16 != nullptr && fp8_scratch != nullptr && hc.up.dtype == DenseDType::FP8) {
+            // Exact 8.0-wave (16x7=112 CTAs) FP16-input hc.down + reduce & piggybacked W_inj for ALL T = 2..32!
             float* part = reinterpret_cast<float*>(fp8_scratch);
             __half* down_f16 = reinterpret_cast<__half*>(scratch_down);
-            k_hc4_down_f16_1r_splits<7><<<dim3(kHCRank / 16, 7), 128, 0, stream>>>(
-                hc.down.fp8, xn_f16, part, T);
+            if (T <= 8) {
+                k_hc4_down_f16_1r_splits<7, 1><<<dim3(kHCRank / 16, 7), 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, T);
+            } else if (T <= 16) {
+                k_hc4_down_f16_1r_splits<7, 2><<<dim3(kHCRank / 16, 7), 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, T);
+            } else {
+                k_hc4_down_f16_1r_splits<7, 4><<<dim3(kHCRank / 16, 7), 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, T);
+            }
             k_hc4_down_reduce_and_injw<7><<<T + (do_inj ? 4 : 0), 256, 0, stream>>>(
                 part, hc.down.row_scale, down_f16, scratch_xn,
                 do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
@@ -1180,13 +1256,15 @@ static void hc4_mix_impl(cublasHandle_t cublas,
         if (!fused_inj && inject_w_out && hc.block_inject) {
             k_hc4_inject_weights_1pass<<<T, 256, 0, stream>>>(scratch_xn, hc.block_inject, inject_w_out);
         }
-    } else if (hc.up.dtype == DenseDType::FP8 && T >= 2 && T <= 8) {
+    } else if (hc.up.dtype == DenseDType::FP8 && T >= 2 && T <= 32) {
         if (down_is_f16) {
-            k_hc4_up_mix_fp8_mma_splits<true><<<kHidden / 16, 128, 0, stream>>>(
-                hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            if (T <= 8)       k_hc4_up_mix_fp8_mma_splits<true, 1><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            else if (T <= 16) k_hc4_up_mix_fp8_mma_splits<true, 2><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            else              k_hc4_up_mix_fp8_mma_splits<true, 4><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
         } else {
-            k_hc4_up_mix_fp8_mma_splits<false><<<kHidden / 16, 128, 0, stream>>>(
-                hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            if (T <= 8)       k_hc4_up_mix_fp8_mma_splits<false, 1><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            else if (T <= 16) k_hc4_up_mix_fp8_mma_splits<false, 2><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
+            else              k_hc4_up_mix_fp8_mma_splits<false, 4><<<kHidden / 16, 128, 0, stream>>>(hc.up.fp8, hc.up.row_scale, scratch_down, scratch_xn, mixed_out, T);
         }
         if (!fused_inj && inject_w_out && hc.block_inject) {
             k_hc4_inject_weights_1pass<<<T, 256, 0, stream>>>(scratch_xn, hc.block_inject, inject_w_out);

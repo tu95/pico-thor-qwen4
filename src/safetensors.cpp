@@ -715,4 +715,117 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     }
 }
 
+void PleDiskReader::lookup_bf16_batch(int B,
+                                      const int32_t prev_tokens[][2],
+                                      const int32_t* input_ids_flat,
+                                      int blk,
+                                      uint16_t* out_bf16_flat) const {
+    if (B <= 0 || blk <= 0) return;
+    if (B == 1) {
+        lookup_bf16(prev_tokens[0], input_ids_flat, blk, out_bf16_flat);
+        return;
+    }
+    const int T_tot = B * blk;
+    const int total_reads = T_tot * 16;
+    std::vector<int64_t> rows((size_t)total_reads);
+    for (int b = 0; b < B; ++b) {
+        compute_ngram_rows(prev_tokens[b],
+                           input_ids_flat + (size_t)b * blk,
+                           blk,
+                           rows.data() + (size_t)b * blk * 16);
+    }
+
+    const bool use_cache = !cache_tags_.empty();
+    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    if (use_cache) {
+        for (int job = 0; job < total_reads; ++job) {
+            const int64_t global_row = rows[job];
+            uint64_t hk = (uint64_t)global_row * 0x9E3779B97F4A7C15ull;
+            size_t slot = (size_t)((hk ^ (hk >> 23)) & (kCacheSlots - 1));
+            size_t stripe = slot & (kCacheStripes - 1);
+            uint8_t local_fp8[128];
+            bool hit = false;
+            while (cache_locks_[stripe].test_and_set(std::memory_order_acquire)) {}
+            if (cache_tags_[slot] == global_row) {
+                std::memcpy(local_fp8, cache_data_.data() + slot * 128ull, 128);
+                hit = true;
+            }
+            cache_locks_[stripe].clear(std::memory_order_release);
+            if (hit) {
+                is_miss[job] = 0;
+                uint16_t* dst = out_bf16_flat + (size_t)job * 128;
+                for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+            }
+        }
+    }
+
+    struct MissItem { int64_t row; int32_t job; };
+    std::vector<MissItem> misses;
+    misses.reserve((size_t)total_reads);
+    for (int job = 0; job < total_reads; ++job) {
+        if (is_miss[job]) misses.push_back({rows[job], job});
+    }
+    if (misses.empty()) return;
+
+    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+        return a.row < b.row;
+    });
+
+    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
+    std::vector<UniqueSpan> spans;
+    spans.reserve(misses.size());
+    for (int32_t i = 0; i < (int32_t)misses.size(); ) {
+        int32_t j = i + 1;
+        while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
+        spans.push_back({misses[i].row, i, j});
+        i = j;
+    }
+
+    const int n_unique = (int)spans.size();
+    const int n_threads = std::min(32, n_unique);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        alignas(4096) uint8_t bounce[8192];
+        uint16_t tmp_bf16[128];
+
+        #pragma omp for schedule(dynamic, 2)
+        for (int u = 0; u < n_unique; ++u) {
+            const int64_t global_row = spans[u].row;
+            const int64_t shard_id   = global_row / shard_rows_;
+            const int64_t local_row  = global_row % shard_rows_;
+            const ShardLoc& loc      = shards_[shard_id];
+            const uint64_t byte_off  = loc.file_offset + (uint64_t)local_row * 128ull;
+            const int fd             = fds_[loc.fd_idx];
+            const uint8_t* src_fp8   = nullptr;
+
+            if (fd_direct_[loc.fd_idx]) {
+                const uint64_t aligned_off = byte_off & ~4095ull;
+                const uint64_t in_off      = byte_off - aligned_off;
+                const size_t read_len      = ((in_off + 128ull) > 4096ull) ? 8192ull : 4096ull;
+                ssize_t r = ::pread(fd, bounce, read_len, (off_t)aligned_off);
+                if (r < (ssize_t)(in_off + 128ull)) { std::memset(bounce, 0, 128); src_fp8 = bounce; }
+                else src_fp8 = bounce + in_off;
+            } else {
+                ssize_t r = ::pread(fd, bounce, 128, (off_t)byte_off);
+                if (r < 128) std::memset(bounce, 0, 128);
+                src_fp8 = bounce;
+            }
+
+            if (use_cache) {
+                uint64_t hk = (uint64_t)global_row * 0x9E3779B97F4A7C15ull;
+                size_t slot = (size_t)((hk ^ (hk >> 23)) & (kCacheSlots - 1));
+                size_t stripe = slot & (kCacheStripes - 1);
+                while (cache_locks_[stripe].test_and_set(std::memory_order_acquire)) {}
+                cache_tags_[slot] = global_row;
+                std::memcpy(cache_data_.data() + slot * 128ull, src_fp8, 128);
+                cache_locks_[stripe].clear(std::memory_order_release);
+            }
+            for (int d = 0; d < 128; ++d) tmp_bf16[d] = fp8_to_bf16_lut_[src_fp8[d]];
+            for (int32_t k = spans[u].beg; k < spans[u].end; ++k) {
+                std::memcpy(out_bf16_flat + (size_t)misses[k].job * 128, tmp_bf16, 128 * sizeof(uint16_t));
+            }
+        }
+    }
+}
+
 } // namespace pico

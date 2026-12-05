@@ -114,10 +114,10 @@ void lm_head_f32(cublasHandle_t cublas,
                  __nv_bfloat16* dequant_scratch, // >= 16 MiB if FP8 && M > 8
                  cudaStream_t stream);
 
-// Exact global argmax per row over [M, V] FP32 logits.
+// Exact global argmax per row over [M, V] FP32 logits (vectorized float4).
 void argmax_rows_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);
 
-// Exact global top-K (K <= 16) per row over [M, V] FP32 logits.
+// Exact global top-K (K <= 16) per row over [M, V] FP32 logits (used by DFlash2).
 // tmp_vals / tmp_ids: scratch >= M * 256 * K floats / ints.
 void topk_rows_f32(const float* logits,
                    int32_t* out_ids,        // [M, K]
@@ -126,6 +126,36 @@ void topk_rows_f32(const float* logits,
                    int32_t* tmp_ids,
                    int M, int V, int K,
                    cudaStream_t stream);
+
+// Exact GPU Radix Top-K (1 <= K <= 256) + Stochastic Sampling / Speculative Rejection Verify (P0):
+//   - Zero host logits transfer!
+//   - Scratch buffer: >= 4 MiB (e.g. ws_shared_big_ which is 192 MiB and idle after Layer 39).
+//   - Static CUDA Graph safe: reads per-slot temperature/top_p/top_k/greedy/u_acc/u_res/slot_cand/slot_qrows
+//     from d_meta on-device!
+void gpu_spec_verify_sample_batch(const float* logits,        // [B * blk, V] FP32
+                                  const int32_t* verify_ids,  // [B * blk] (row b*blk+1..b*blk+blk-1 = drafts)
+                                  const BatchStepMeta* d_meta,
+                                  VerifyResult* out_res,      // [B]
+                                  void* scratch_buf,          // >= 4 MiB
+                                  int B, int blk, int V,
+                                  cudaStream_t stream);
+
+// Exact GPU stochastic / greedy sampling for B independent rows (blk == 1 decode or prefill first token):
+//   Writes sampled token ID into out_ids[0..B-1].
+void gpu_sample_rows_batch(const float* logits,               // [B, V] FP32
+                           const BatchStepMeta* d_meta,
+                           int32_t* out_ids,                  // [B]
+                           void* scratch_buf,                 // >= 2 MiB
+                           int B, int V,
+                           cudaStream_t stream);
+
+// Unit-test helper: exact Radix Top-K (K <= 256) direct output for selftest verification!
+void gpu_topk_radix_rows_f32(const float* logits,
+                             int32_t* out_ids,                // [M, K]
+                             float* out_vals,                 // [M, K]
+                             void* scratch_buf,               // >= 4 MiB
+                             int M, int V, int K,
+                             cudaStream_t stream);
 
 // Embedding lookup: token_ids [T] -> out [T, 2048] BF16 (or expanded [T, 4, 2048] for HC4).
 void embed_lookup_bf16(const __nv_bfloat16* embed_table,
