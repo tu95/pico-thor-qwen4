@@ -89,6 +89,44 @@ bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               int M,
                               cudaStream_t stream);
 
+// Pre-quantized BF16 -> FP8 activation descriptor for zero-redundancy sibling projections
+// (e.g. GDN in_proj_qkv + in_proj_z, QSA q + k + v + idx_qk, PLE key + value during T >= 64 prefill!).
+struct Fp8QuantAct {
+    uint8_t* x_fp8 = nullptr;
+    const float* d_x_scale = nullptr;
+    __nv_bfloat16* tail_scratch = nullptr;
+    size_t tail_bytes = 0;
+    int M = 0;
+    int M_pad = 0;
+    int K = 0;
+};
+
+// Quantize BF16 X[M, K] ONCE into fp8_scratch (0 extra VRAM); returns true if ready for dense_linear_prequant_fp8.
+bool dense_quantize_x_fp8(const __nv_bfloat16* X,
+                          int M, int K,
+                          __nv_bfloat16* fp8_scratch,
+                          Fp8QuantAct& out,
+                          cudaStream_t stream);
+
+// Execute FP8 linear reusing pre-quantized X (bit-exact with dense_linear, eliminates repeated amax+quant passes!).
+bool dense_linear_prequant_fp8(cublasHandle_t cublas,
+                               const DenseMat& W,
+                               const Fp8QuantAct& qx,
+                               const __nv_bfloat16* X_bf16_fallback,
+                               __nv_bfloat16* Y,
+                               cudaStream_t stream,
+                               bool accumulate = false,
+                               bool skip_row_scale = false);
+
+// On-the-fly rowwise BF16 -> NVFP4 (E2M1 codes [N, K/2] + linear UE4M3 scales [N, K/16] + F32 row_s2 [N]).
+// Used by ModelWeights::load (DFlash2 + shadow drafter lm_head) and kernel self-tests.
+void nvfp4_quantize_bf16_rowwise(const __nv_bfloat16* src,
+                                 uint8_t* dst_codes,
+                                 uint8_t* dst_scales,
+                                 float* dst_row_s2,
+                                 int N, int K,
+                                 cudaStream_t stream);
+
 // Pure BF16 linear [M, K] x [N, K]^T -> [M, N] (BF16 or FP32 out).
 void bf16_linear(cublasHandle_t cublas,
                  const __nv_bfloat16* W,    // [N, K]
@@ -113,6 +151,13 @@ void lm_head_f32(cublasHandle_t cublas,
                  int M,
                  __nv_bfloat16* dequant_scratch, // >= 16 MiB if FP8 && M > 8
                  cudaStream_t stream);
+
+// Static-CUDA-Graph-safe GPU presence/frequency/repetition penalties (fast 1-cycle no-op when inactive!).
+void gpu_apply_penalties_batch_f32(float* logits,               // [B * blk, V] FP32 (in-place)
+                                   const int32_t* verify_ids,   // [B * blk] or nullptr (draft tokens for blk > 1)
+                                   const BatchStepMeta* d_meta,
+                                   int B, int blk, int V,
+                                   cudaStream_t stream);
 
 // Exact global argmax per row over [M, V] FP32 logits (vectorized float4).
 void argmax_rows_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);

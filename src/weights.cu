@@ -1,13 +1,18 @@
 #include "weights.cuh"
+#include "kernels/dense.cuh"
 
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace pico {
 namespace {
@@ -131,20 +136,49 @@ bool ModelWeights::load(const std::string& target_dir,
 
     FileCache fc(repo.files());
 
-    // Reusable 64 MiB pinned host bounce buffer + 64 MiB GPU staging buffer for BF16->FP8 / NVFP4 pack
-    // Keeps peak host RAM < 90 MiB during the entire 23.4 GiB load!
-    constexpr size_t kBounceBytes = 64ull << 20;
-    uint8_t* h_bounce = nullptr;
-    CUDA_CHECK(cudaHostAlloc(&h_bounce, kBounceBytes, cudaHostAllocDefault));
-    GpuBuf d_stage_a;
-    d_stage_a.alloc(kBounceBytes);
+    // Double-buffered 2x32 MiB pinned host bounce + 2x32 MiB GPU staging + async load stream!
+    // Keeps exact same 64 MiB host RAM & 64 MiB GPU staging budget while overlapping NVMe pread
+    // with H2D DMA + GPU FP8/NVFP4 quantization & 128x4 scale swizzling!
+    constexpr size_t kBounceBytes = 32ull << 20;
+    uint8_t* h_bounce[2] = {nullptr, nullptr};
+    CUDA_CHECK(cudaHostAlloc(&h_bounce[0], kBounceBytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_bounce[1], kBounceBytes, cudaHostAllocDefault));
+    GpuBuf d_stage[2];
+    d_stage[0].alloc(kBounceBytes);
+    d_stage[1].alloc(kBounceBytes);
+    cudaStream_t load_stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&load_stream, cudaStreamNonBlocking));
+    cudaEvent_t slot_done[2] = {nullptr, nullptr};
+    CUDA_CHECK(cudaEventCreateWithFlags(&slot_done[0], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&slot_done[1], cudaEventDisableTiming));
+    bool slot_busy[2] = {false, false};
+    int cur_slot = 0;
 
-    auto cleanup = [&]() {
-        if (h_bounce) cudaFreeHost(h_bounce);
+    auto wait_slot = [&](int s) {
+        if (slot_busy[s]) {
+            CUDA_CHECK(cudaEventSynchronize(slot_done[s]));
+            slot_busy[s] = false;
+        }
+    };
+    auto mark_slot = [&](int s) {
+        CUDA_CHECK(cudaEventRecord(slot_done[s], load_stream));
+        slot_busy[s] = true;
     };
 
-    // Helper: stream a BF16 tensor of arbitrary size directly into a GPU pointer using h_bounce
-    auto copy_bf16_to_gpu = [&](const TensorEntry& t, __nv_bfloat16* d_dst) -> bool {
+    auto cleanup = [&]() {
+        if (load_stream) {
+            cudaStreamSynchronize(load_stream);
+            cudaStreamDestroy(load_stream);
+            load_stream = nullptr;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (slot_done[s]) { cudaEventDestroy(slot_done[s]); slot_done[s] = nullptr; }
+            if (h_bounce[s])  { cudaFreeHost(h_bounce[s]);      h_bounce[s] = nullptr; }
+        }
+    };
+
+    // Helper: stream a BF16 tensor of arbitrary size asynchronously into GPU using double-buffered h_bounce
+    auto copy_bf16_to_gpu_fc = [&](const FileCache& fcache, const TensorEntry& t, __nv_bfloat16* d_dst) -> bool {
         if (t.dtype != DType::BF16) {
             err = "expected BF16 for " + t.name;
             return false;
@@ -153,11 +187,16 @@ bool ModelWeights::load(const std::string& target_dir,
         uint64_t off = 0;
         while (rem > 0) {
             size_t chunk = (size_t)std::min<uint64_t>(rem, kBounceBytes);
-            if (!pread_all(fc.fds[t.file_idx], h_bounce, chunk, t.file_offset + off)) {
+            int s = cur_slot;
+            cur_slot ^= 1;
+            wait_slot(s);
+            if (!pread_all(fcache.fds[t.file_idx], h_bounce[s], chunk, t.file_offset + off)) {
                 err = "pread failed for " + t.name;
                 return false;
             }
-            CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(d_dst) + off, h_bounce, chunk, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_dst) + off, h_bounce[s], chunk,
+                                       cudaMemcpyHostToDevice, load_stream));
+            mark_slot(s);
             off += chunk;
             rem -= chunk;
         }
@@ -171,7 +210,7 @@ bool ModelWeights::load(const std::string& target_dir,
             return nullptr;
         }
         auto* p = static_cast<__nv_bfloat16*>(alloc_gpu(t.nbytes));
-        if (!copy_bf16_to_gpu(t, p)) return nullptr;
+        if (!copy_bf16_to_gpu_fc(fc, t, p)) return nullptr;
         return p;
     };
 
@@ -200,39 +239,69 @@ bool ModelWeights::load(const std::string& target_dir,
         if (!allow_fp8 || dense_dtype_ == DenseDType::BF16) {
             out.dtype = DenseDType::BF16;
             out.bf16 = static_cast<__nv_bfloat16*>(alloc_gpu((size_t)N * K * 2));
-            uint64_t rem = t.nbytes, off = 0;
-            while (rem > 0) {
-                size_t chunk = (size_t)std::min<uint64_t>(rem, kBounceBytes);
-                if (!pread_all(fcache.fds[t.file_idx], h_bounce, chunk, t.file_offset + off)) {
-                    err = "pread failed for " + name;
-                    return false;
-                }
-                CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(out.bf16) + off, h_bounce, chunk, cudaMemcpyHostToDevice));
-                off += chunk;
-                rem -= chunk;
-            }
+            return copy_bf16_to_gpu_fc(fcache, t, out.bf16);
         } else {
             out.dtype = DenseDType::FP8;
             out.fp8 = static_cast<uint8_t*>(alloc_gpu((size_t)N * K));
             out.row_scale = static_cast<float*>(alloc_gpu((size_t)N * sizeof(float)));
-            // Stream row chunks through d_stage_a and quantize rowwise on GPU
+            // Stream row chunks asynchronously through double-buffered d_stage[0..1] and quantize rowwise on GPU
             int max_rows = std::max(1, (int)(kBounceBytes / ((size_t)K * 2)));
             for (int r0 = 0; r0 < N; r0 += max_rows) {
                 int nr = std::min(max_rows, N - r0);
                 size_t nbytes = (size_t)nr * K * 2;
-                if (!pread_all(fcache.fds[t.file_idx], h_bounce, nbytes,
+                int s = cur_slot;
+                cur_slot ^= 1;
+                wait_slot(s);
+                if (!pread_all(fcache.fds[t.file_idx], h_bounce[s], nbytes,
                                t.file_offset + (uint64_t)r0 * K * 2)) {
                     err = "pread failed for " + name;
                     return false;
                 }
-                CUDA_CHECK(cudaMemcpy(d_stage_a.ptr, h_bounce, nbytes, cudaMemcpyHostToDevice));
-                k_quant_bf16_to_fp8_rowwise<<<nr, 256>>>(
-                    d_stage_a.as<__nv_bfloat16>(),
+                CUDA_CHECK(cudaMemcpyAsync(d_stage[s].ptr, h_bounce[s], nbytes, cudaMemcpyHostToDevice, load_stream));
+                k_quant_bf16_to_fp8_rowwise<<<nr, 256, 0, load_stream>>>(
+                    d_stage[s].as<__nv_bfloat16>(),
                     out.fp8 + (size_t)r0 * K,
                     out.row_scale + r0,
                     nr, K);
+                mark_slot(s);
             }
-            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        return true;
+    };
+
+    auto load_dense_nvfp4 = [&](const SafetensorsRepo& r, const FileCache& fcache,
+                                const std::string& name, int N, int K, DenseMat& out) -> bool {
+        const TensorEntry& t = r.require(name);
+        if (t.dtype != DType::BF16 || (int64_t)t.numel() != (int64_t)N * K || (K & 15) != 0) {
+            err = "nvfp4 dense shape/dtype mismatch for " + name;
+            return false;
+        }
+        out.N = N;
+        out.K = K;
+        out.dtype = DenseDType::NVFP4;
+        out.nvfp4_codes  = static_cast<uint8_t*>(alloc_gpu((size_t)N * (K >> 1)));
+        out.nvfp4_scales = static_cast<uint8_t*>(alloc_gpu((size_t)N * (K >> 4)));
+        out.row_scale    = static_cast<float*>(alloc_gpu((size_t)N * sizeof(float)));
+        int max_rows = std::max(1, (int)(kBounceBytes / ((size_t)K * 2)));
+        for (int r0 = 0; r0 < N; r0 += max_rows) {
+            int nr = std::min(max_rows, N - r0);
+            size_t nbytes = (size_t)nr * K * 2;
+            int s = cur_slot;
+            cur_slot ^= 1;
+            wait_slot(s);
+            if (!pread_all(fcache.fds[t.file_idx], h_bounce[s], nbytes,
+                           t.file_offset + (uint64_t)r0 * K * 2)) {
+                err = "pread failed for " + name;
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_stage[s].ptr, h_bounce[s], nbytes, cudaMemcpyHostToDevice, load_stream));
+            nvfp4_quantize_bf16_rowwise(
+                d_stage[s].as<__nv_bfloat16>(),
+                out.nvfp4_codes  + (size_t)r0 * (K >> 1),
+                out.nvfp4_scales + (size_t)r0 * (K >> 4),
+                out.row_scale    + r0,
+                nr, K, load_stream);
+            mark_slot(s);
         }
         return true;
     };
@@ -342,14 +411,16 @@ bool ModelWeights::load(const std::string& target_dir,
             lw.moe.up_s2          = static_cast<float*>(alloc_gpu((size_t)kExperts * sizeof(float)));
             lw.moe.down_s2        = static_cast<float*>(alloc_gpu((size_t)kExperts * sizeof(float)));
 
-            // Load fused gate+up [256, 1024, 1024] + swizzled scales [256, 1024, 128]
+            // Load fused gate+up [256, 1024, 1024] + swizzled scales [256, 1024, 128] (OpenMP parallel pread + async double-buffer!)
             {
-                constexpr int kBatchGU = 32; // 32 * (1 MiB + 128 KiB) = 36 MiB <= 64 MiB bounce
+                constexpr int kBatchGU = 16; // 16 * (1 MiB + 128 KiB) = 18 MiB <= 32 MiB bounce slot
                 const size_t gu_w_bytes = 2 * kGateCodeBytes;
                 const size_t gu_s_bytes = 2 * kGateScaleBytes;
-                uint8_t* h_w_base = h_bounce;
-                uint8_t* h_s_base = h_bounce + (size_t)kBatchGU * gu_w_bytes;
                 std::vector<float> h_gs2(kExperts), h_us2(kExperts);
+                struct GuEntry {
+                    const TensorEntry *gw, *gs, *g2, *uw, *us, *u2;
+                };
+                GuEntry jobs[kBatchGU];
 
                 for (int e0 = 0; e0 < kExperts; e0 += kBatchGU) {
                     int ne = std::min(kBatchGU, kExperts - e0);
@@ -357,72 +428,113 @@ bool ModelWeights::load(const std::string& target_dir,
                         int e = e0 + i;
                         std::string gp = lp + "mlp.experts." + std::to_string(e) + ".gate_proj.";
                         std::string up = lp + "mlp.experts." + std::to_string(e) + ".up_proj.";
-                        const TensorEntry& tgw = repo.require(gp + "weight");
-                        const TensorEntry& tgs = repo.require(gp + "weight_scale");
-                        const TensorEntry& tg2 = repo.require(gp + "weight_scale_2");
-                        const TensorEntry& tuw = repo.require(up + "weight");
-                        const TensorEntry& tus = repo.require(up + "weight_scale");
-                        const TensorEntry& tu2 = repo.require(up + "weight_scale_2");
-                        if (tgw.nbytes != kGateCodeBytes || tgs.nbytes != kGateScaleBytes || tg2.nbytes != 4 ||
-                            tuw.nbytes != kGateCodeBytes || tus.nbytes != kGateScaleBytes || tu2.nbytes != 4) {
+                        jobs[i].gw = &repo.require(gp + "weight");
+                        jobs[i].gs = &repo.require(gp + "weight_scale");
+                        jobs[i].g2 = &repo.require(gp + "weight_scale_2");
+                        jobs[i].uw = &repo.require(up + "weight");
+                        jobs[i].us = &repo.require(up + "weight_scale");
+                        jobs[i].u2 = &repo.require(up + "weight_scale_2");
+                        if (jobs[i].gw->nbytes != kGateCodeBytes || jobs[i].gs->nbytes != kGateScaleBytes || jobs[i].g2->nbytes != 4 ||
+                            jobs[i].uw->nbytes != kGateCodeBytes || jobs[i].us->nbytes != kGateScaleBytes || jobs[i].u2->nbytes != 4) {
                             err = "NVFP4 gate/up shape mismatch at " + gp;
                             cleanup(); return false;
                         }
-                        if (!fc.read(tgw, h_w_base + (size_t)i * gu_w_bytes, err) ||
-                            !fc.read(tuw, h_w_base + (size_t)i * gu_w_bytes + kGateCodeBytes, err) ||
-                            !fc.read(tgs, h_s_base + (size_t)i * gu_s_bytes, err) ||
-                            !fc.read(tus, h_s_base + (size_t)i * gu_s_bytes + kGateScaleBytes, err) ||
-                            !fc.read(tg2, &h_gs2[e], err) ||
-                            !fc.read(tu2, &h_us2[e], err)) {
-                            cleanup(); return false;
+                    }
+                    int s = cur_slot;
+                    cur_slot ^= 1;
+                    wait_slot(s);
+                    uint8_t* h_w_base = h_bounce[s];
+                    uint8_t* h_s_base = h_bounce[s] + (size_t)kBatchGU * gu_w_bytes;
+                    std::atomic<bool> io_ok{true};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(8)
+#endif
+                    for (int i = 0; i < ne; ++i) {
+                        if (!io_ok.load(std::memory_order_relaxed)) continue;
+                        int e = e0 + i;
+                        std::string local_err;
+                        if (!fc.read(*jobs[i].gw, h_w_base + (size_t)i * gu_w_bytes, local_err) ||
+                            !fc.read(*jobs[i].uw, h_w_base + (size_t)i * gu_w_bytes + kGateCodeBytes, local_err) ||
+                            !fc.read(*jobs[i].gs, h_s_base + (size_t)i * gu_s_bytes, local_err) ||
+                            !fc.read(*jobs[i].us, h_s_base + (size_t)i * gu_s_bytes + kGateScaleBytes, local_err) ||
+                            !fc.read(*jobs[i].g2, &h_gs2[e], local_err) ||
+                            !fc.read(*jobs[i].u2, &h_us2[e], local_err)) {
+                            io_ok.store(false, std::memory_order_relaxed);
                         }
                     }
-                    CUDA_CHECK(cudaMemcpy(lw.moe.gate_up_codes + (size_t)e0 * gu_w_bytes,
-                                          h_w_base, (size_t)ne * gu_w_bytes, cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemcpy(d_stage_a.ptr, h_s_base, (size_t)ne * gu_s_bytes, cudaMemcpyHostToDevice));
+                    if (!io_ok.load()) {
+                        err = "NVFP4 gate/up pread failed at layer " + std::to_string(l);
+                        cleanup(); return false;
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(lw.moe.gate_up_codes + (size_t)e0 * gu_w_bytes,
+                                               h_w_base, (size_t)ne * gu_w_bytes, cudaMemcpyHostToDevice, load_stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stage[s].ptr, h_s_base, (size_t)ne * gu_s_bytes,
+                                               cudaMemcpyHostToDevice, load_stream));
                     size_t total_s = (size_t)ne * (2 * kMoeFF) * (kHidden / 16);
-                    k_swizzle_nvfp4_scales<<<(int)((total_s + 255) / 256), 256>>>(
-                        d_stage_a.as<uint8_t>(),
+                    k_swizzle_nvfp4_scales<<<(int)((total_s + 255) / 256), 256, 0, load_stream>>>(
+                        d_stage[s].as<uint8_t>(),
                         lw.moe.gate_up_scales + (size_t)e0 * gu_s_bytes,
                         ne, 2 * kMoeFF, kHidden / 16);
-                    CUDA_CHECK(cudaDeviceSynchronize());
+                    mark_slot(s);
                 }
                 CUDA_CHECK(cudaMemcpy(lw.moe.gate_s2, h_gs2.data(), (size_t)kExperts * sizeof(float), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(lw.moe.up_s2,   h_us2.data(), (size_t)kExperts * sizeof(float), cudaMemcpyHostToDevice));
             }
 
-            // Load down [256, 2048, 256] + swizzled scales [256, 2048, 32]
+            // Load down [256, 2048, 256] + swizzled scales [256, 2048, 32] (OpenMP parallel pread + async double-buffer!)
             {
-                constexpr int kBatchD = 64; // 64 * (512 KiB + 64 KiB) = 36 MiB <= 64 MiB bounce
-                uint8_t* h_w_base = h_bounce;
-                uint8_t* h_s_base = h_bounce + (size_t)kBatchD * kDownCodeBytes;
+                constexpr int kBatchD = 32; // 32 * (512 KiB + 64 KiB) = 18 MiB <= 32 MiB bounce slot
+                struct DnEntry {
+                    const TensorEntry *w, *s, *s2;
+                };
+                DnEntry jobs[kBatchD];
+
                 for (int e0 = 0; e0 < kExperts; e0 += kBatchD) {
                     int ne = std::min(kBatchD, kExperts - e0);
                     for (int i = 0; i < ne; ++i) {
                         int e = e0 + i;
                         std::string dp = lp + "mlp.experts." + std::to_string(e) + ".down_proj.";
-                        const TensorEntry& tw = repo.require(dp + "weight");
-                        const TensorEntry& ts = repo.require(dp + "weight_scale");
-                        const TensorEntry& t2 = repo.require(dp + "weight_scale_2");
-                        if (tw.nbytes != kDownCodeBytes || ts.nbytes != kDownScaleBytes || t2.nbytes != 4) {
+                        jobs[i].w  = &repo.require(dp + "weight");
+                        jobs[i].s  = &repo.require(dp + "weight_scale");
+                        jobs[i].s2 = &repo.require(dp + "weight_scale_2");
+                        if (jobs[i].w->nbytes != kDownCodeBytes || jobs[i].s->nbytes != kDownScaleBytes || jobs[i].s2->nbytes != 4) {
                             err = "NVFP4 down shape mismatch at " + dp;
                             cleanup(); return false;
                         }
-                        if (!fc.read(tw, h_w_base + (size_t)i * kDownCodeBytes, err) ||
-                            !fc.read(ts, h_s_base + (size_t)i * kDownScaleBytes, err) ||
-                            !fc.read(t2, &h_s2[e], err)) {
-                            cleanup(); return false;
+                    }
+                    int s = cur_slot;
+                    cur_slot ^= 1;
+                    wait_slot(s);
+                    uint8_t* h_w_base = h_bounce[s];
+                    uint8_t* h_s_base = h_bounce[s] + (size_t)kBatchD * kDownCodeBytes;
+                    std::atomic<bool> io_ok{true};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(8)
+#endif
+                    for (int i = 0; i < ne; ++i) {
+                        if (!io_ok.load(std::memory_order_relaxed)) continue;
+                        int e = e0 + i;
+                        std::string local_err;
+                        if (!fc.read(*jobs[i].w,  h_w_base + (size_t)i * kDownCodeBytes, local_err) ||
+                            !fc.read(*jobs[i].s,  h_s_base + (size_t)i * kDownScaleBytes, local_err) ||
+                            !fc.read(*jobs[i].s2, &h_s2[e], local_err)) {
+                            io_ok.store(false, std::memory_order_relaxed);
                         }
                     }
-                    CUDA_CHECK(cudaMemcpy(lw.moe.down_codes + (size_t)e0 * kDownCodeBytes,
-                                          h_w_base, (size_t)ne * kDownCodeBytes, cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemcpy(d_stage_a.ptr, h_s_base, (size_t)ne * kDownScaleBytes, cudaMemcpyHostToDevice));
+                    if (!io_ok.load()) {
+                        err = "NVFP4 down pread failed at layer " + std::to_string(l);
+                        cleanup(); return false;
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(lw.moe.down_codes + (size_t)e0 * kDownCodeBytes,
+                                               h_w_base, (size_t)ne * kDownCodeBytes, cudaMemcpyHostToDevice, load_stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stage[s].ptr, h_s_base, (size_t)ne * kDownScaleBytes,
+                                               cudaMemcpyHostToDevice, load_stream));
                     size_t total_s = (size_t)ne * kHidden * (kMoeFF / 16);
-                    k_swizzle_nvfp4_scales<<<(int)((total_s + 255) / 256), 256>>>(
-                        d_stage_a.as<uint8_t>(),
+                    k_swizzle_nvfp4_scales<<<(int)((total_s + 255) / 256), 256, 0, load_stream>>>(
+                        d_stage[s].as<uint8_t>(),
                         lw.moe.down_scales + (size_t)e0 * kDownScaleBytes,
                         ne, kHidden, kMoeFF / 16);
-                    CUDA_CHECK(cudaDeviceSynchronize());
+                    mark_slot(s);
                 }
                 CUDA_CHECK(cudaMemcpy(lw.moe.down_s2, h_s2.data(), (size_t)kExperts * sizeof(float), cudaMemcpyHostToDevice));
             }
@@ -446,25 +558,32 @@ bool ModelWeights::load(const std::string& target_dir,
                     return nullptr;
                 }
                 auto* p = static_cast<__nv_bfloat16*>(alloc_gpu(t.nbytes));
-                uint64_t rem = t.nbytes, off = 0;
-                while (rem > 0) {
-                    size_t chunk = (size_t)std::min<uint64_t>(rem, kBounceBytes);
-                    if (!pread_all(df_fc.fds[t.file_idx], h_bounce, chunk, t.file_offset + off)) {
-                        err = "DFlash2 pread failed for " + name;
-                        return nullptr;
-                    }
-                    CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(p) + off, h_bounce, chunk, cudaMemcpyHostToDevice));
-                    off += chunk;
-                    rem -= chunk;
-                }
+                if (!copy_bf16_to_gpu_fc(df_fc, t, p)) return nullptr;
                 return p;
             };
 
             const bool df2_allow_fp8 = (std::getenv("PICO_DF2_BF16") == nullptr);
-            fprintf(stderr, "[pico-qwen4] Loading DFlash2 drafter (%s) from %s...\n",
-                    (dense_dtype == DenseDType::FP8 && df2_allow_fp8) ? "FP8" : "native BF16", dflash2_dir.c_str());
-            if (!load_dense(df_repo, df_fc, "fc.weight", kHidden, kDfNumTaps * kHidden, dflash2.fc, df2_allow_fp8)) {
+            const char* df2_nv4_env  = std::getenv("PICO_DF2_NVFP4");
+            const bool df2_use_nvfp4 = (dense_dtype == DenseDType::FP8) && df2_allow_fp8 &&
+                                       (!df2_nv4_env || std::strcmp(df2_nv4_env, "0") != 0);
+            const char* lm_nv4_env   = std::getenv("PICO_DF2_LM_HEAD_NVFP4");
+            const bool df2_lm_nvfp4  = df2_use_nvfp4 &&
+                                       (!lm_nv4_env || std::strcmp(lm_nv4_env, "0") != 0);
+            auto load_df_dense = [&](const std::string& name, int N, int K, DenseMat& out) -> bool {
+                if (df2_use_nvfp4) return load_dense_nvfp4(df_repo, df_fc, name, N, K, out);
+                return load_dense(df_repo, df_fc, name, N, K, out, df2_allow_fp8);
+            };
+            fprintf(stderr, "[pico-qwen4] Loading DFlash2 drafter (%s, shadow_lm_head=%s) from %s...\n",
+                    df2_use_nvfp4 ? "NVFP4" : ((dense_dtype == DenseDType::FP8 && df2_allow_fp8) ? "FP8" : "native BF16"),
+                    df2_lm_nvfp4 ? "NVFP4" : "shared",
+                    dflash2_dir.c_str());
+            if (!load_df_dense("fc.weight", kHidden, kDfNumTaps * kHidden, dflash2.fc)) {
                 cleanup(); return false;
+            }
+            if (df2_lm_nvfp4) {
+                if (!load_dense_nvfp4(repo, fc, "lm_head.weight", kVocab, kHidden, dflash2.lm_head_nvfp4)) {
+                    cleanup(); return false;
+                }
             }
             dflash2.hidden_norm     = load_df_bf16("hidden_norm.weight", kHidden);
             dflash2.norm            = load_df_bf16("norm.weight", kHidden);
@@ -491,13 +610,13 @@ bool ModelWeights::load(const std::string& target_dir,
                     !dl.mlp_conv_base || !dl.mlp_conv_proj || !dl.q_norm || !dl.k_norm) {
                     cleanup(); return false;
                 }
-                if (!load_dense(df_repo, df_fc, dp + "self_attn.q_proj.weight", kDfQDim,  kHidden, dl.q_proj, df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "self_attn.k_proj.weight", kDfKVDim, kHidden, dl.k_proj, df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "self_attn.v_proj.weight", kDfKVDim, kHidden, dl.v_proj, df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "self_attn.o_proj.weight", kHidden,  kDfQDim, dl.o_proj, df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "mlp.gate_proj.weight",    kDfFF,    kHidden, dl.gate_proj, df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "mlp.up_proj.weight",      kDfFF,    kHidden, dl.up_proj,   df2_allow_fp8) ||
-                    !load_dense(df_repo, df_fc, dp + "mlp.down_proj.weight",    kHidden,  kDfFF,   dl.down_proj, df2_allow_fp8)) {
+                if (!load_df_dense(dp + "self_attn.q_proj.weight", kDfQDim,  kHidden, dl.q_proj) ||
+                    !load_df_dense(dp + "self_attn.k_proj.weight", kDfKVDim, kHidden, dl.k_proj) ||
+                    !load_df_dense(dp + "self_attn.v_proj.weight", kDfKVDim, kHidden, dl.v_proj) ||
+                    !load_df_dense(dp + "self_attn.o_proj.weight", kHidden,  kDfQDim, dl.o_proj) ||
+                    !load_df_dense(dp + "mlp.gate_proj.weight",    kDfFF,    kHidden, dl.gate_proj) ||
+                    !load_df_dense(dp + "mlp.up_proj.weight",      kDfFF,    kHidden, dl.up_proj) ||
+                    !load_df_dense(dp + "mlp.down_proj.weight",    kHidden,  kDfFF,   dl.down_proj)) {
                     cleanup(); return false;
                 }
             }

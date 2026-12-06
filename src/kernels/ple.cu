@@ -253,8 +253,15 @@ void ple_forward(cublasHandle_t cublas,
                  bool update_state,
                  cudaStream_t stream) {
     if (T <= 0) return;
-    dense_linear(cublas, ple.key_proj,   ple_emb, scratch_key, T, fp8_scratch, stream, false);
-    dense_linear(cublas, ple.value_proj, ple_emb, scratch_val, T, fp8_scratch, stream, false);
+    Fp8QuantAct qx{};
+    if (T >= 64 && ple.key_proj.dtype == DenseDType::FP8 && ple.value_proj.dtype == DenseDType::FP8 &&
+        dense_quantize_x_fp8(ple_emb, T, kPleEmbedDim, fp8_scratch, qx, stream)) {
+        dense_linear_prequant_fp8(cublas, ple.key_proj,   qx, ple_emb, scratch_key, stream, false);
+        dense_linear_prequant_fp8(cublas, ple.value_proj, qx, ple_emb, scratch_val, stream, false);
+    } else {
+        dense_linear(cublas, ple.key_proj,   ple_emb, scratch_key, T, fp8_scratch, stream, false);
+        dense_linear(cublas, ple.value_proj, ple_emb, scratch_val, T, fp8_scratch, stream, false);
+    }
 
     k_ple_gate_and_norm<<<T * kHC, 256, 0, stream>>>(
         scratch_key, scratch_val, hyper,

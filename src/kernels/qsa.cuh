@@ -109,4 +109,16 @@ void qsa_test_small_compare(const __nv_bfloat16* q_gate,
                             int T,
                             cudaStream_t stream);
 
+// Unit-test helper: compare L2-resident tiled streaming QSA Indexer vs full-buffer BF16 Indexer!
+void qsa_test_indexer_tiled_compare(cublasHandle_t cublas,
+                                    const __nv_bfloat16* scratch_iqk,
+                                    const __nv_bfloat16* idx_k_comp,
+                                    void* scratch_buf,
+                                    size_t scratch_bytes,
+                                    int32_t* topk_ref,
+                                    int32_t* topk_tiled,
+                                    int pos_start,
+                                    int T,
+                                    cudaStream_t stream);
+
 } // namespace pico

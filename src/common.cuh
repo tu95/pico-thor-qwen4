@@ -158,6 +158,8 @@ struct VerifyResult {
 };
 
 // Unified device-side batch metadata for 100% static CUDA Graphs across ANY slot permutation (B = 1..4)!
+constexpr int kMaxPenaltyToks = 4096;
+
 struct BatchStepMeta {
     int32_t pos_start[kMaxSlots];
     int32_t anchor_token[kMaxSlots];
@@ -167,6 +169,14 @@ struct BatchStepMeta {
     int32_t top_k[kMaxSlots];
     uint8_t greedy[kMaxSlots];
     int32_t max_top_k; // max effective top_k across active stochastic slots (clamped 1..kMaxSampleTopK)
+
+    // Per-slot GPU sampling penalties (0.0 / 0.0 / 1.0 = fast no-op inside static CUDA Graph!)
+    float   presence_penalty[kMaxSlots];
+    float   frequency_penalty[kMaxSlots];
+    float   repetition_penalty[kMaxSlots];
+    int32_t pen_count[kMaxSlots];
+    const int32_t* pen_ids[kMaxSlots];   // [kMaxPenaltyToks] unique seen token IDs
+    const int32_t* pen_freqs[kMaxSlots]; // [kMaxPenaltyToks] >0 completion count, -1 prompt-only (for rep_pen)
 
     // Uniform random draws [0, 1) uploaded once per step (zero host RNG stall inside GPU verify!)
     float   u_acc[kMaxSlots][kDfBlock];

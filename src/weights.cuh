@@ -11,13 +11,16 @@
 namespace pico {
 
 enum class DenseDType : uint8_t {
-    BF16 = 0,
-    FP8  = 1,
+    BF16  = 0,
+    FP8   = 1,
+    NVFP4 = 2,
 };
 
 // A dense projection weight [N, K] row-major on GPU.
-// In BF16 mode: bf16 != nullptr, fp8 == nullptr.
-// In FP8 mode:  fp8 != nullptr (F8_E4M3 [N, K]), row_scale != nullptr (F32 [N]).
+// In BF16 mode:  bf16 != nullptr.
+// In FP8 mode:   fp8 != nullptr (F8_E4M3 [N, K]), row_scale != nullptr (F32 [N]).
+// In NVFP4 mode: nvfp4_codes != nullptr (E2M1 [N, K/2]), nvfp4_scales != nullptr (linear UE4M3 [N, K/16]),
+//                row_scale != nullptr (per-row F32 s2 [N]).
 struct DenseMat {
     int N = 0;
     int K = 0;
@@ -25,6 +28,8 @@ struct DenseMat {
     __nv_bfloat16* bf16 = nullptr;
     uint8_t* fp8 = nullptr;
     float* row_scale = nullptr;
+    uint8_t* nvfp4_codes = nullptr;
+    uint8_t* nvfp4_scales = nullptr;
 };
 
 struct HC4Weights {
@@ -128,7 +133,8 @@ struct DFlash2LayerWeights {
 
 struct DFlash2Weights {
     bool loaded = false;
-    DenseMat fc;                               // [2048, 10240]
+    DenseMat fc;                               // [2048, 10240] (BF16, FP8, or NVFP4)
+    DenseMat lm_head_nvfp4;                    // optional shadow NVFP4 [248320, 2048] for drafter only!
     __nv_bfloat16* hidden_norm = nullptr;      // [2048] plain RMSNorm
     __nv_bfloat16* norm = nullptr;             // [2048] plain RMSNorm
     __nv_bfloat16* sel_hidden_proj = nullptr;  // [256, 2048]

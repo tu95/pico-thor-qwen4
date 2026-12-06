@@ -513,14 +513,14 @@ __global__ void k_hc4_down_f16_1r_splits(const uint8_t* __restrict__ W_down,  //
     const int gid  = lane >> 2;
     const int tid  = lane & 3;
 
-    constexpr int n_k64_tot = kHCDim >> 6; // 128
-    const int k64_beg = (ks * n_k64_tot) / K_SPLITS;
-    const int k64_end = ((ks + 1) * n_k64_tot) / K_SPLITS;
+    constexpr int n_k128_tot = kHCDim >> 7; // 64
+    const int k128_beg = (ks * n_k128_tot) / K_SPLITS;
+    const int k128_end = ((ks + 1) * n_k128_tot) / K_SPLITS;
 
     const int r0 = rb * 16 + gid;
     const int r1 = r0 + 8;
-    const uint4* W0 = reinterpret_cast<const uint4*>(W_down + (size_t)r0 * kHCDim);
-    const uint4* W1 = reinterpret_cast<const uint4*>(W_down + (size_t)r1 * kHCDim);
+    const uint8_t* W0 = W_down + (size_t)r0 * kHCDim;
+    const uint8_t* W1 = W_down + (size_t)r1 * kHCDim;
     const uint4* xm[M_TILES];
     float d[M_TILES][4];
 #pragma unroll
@@ -531,40 +531,34 @@ __global__ void k_hc4_down_f16_1r_splits(const uint8_t* __restrict__ W_down,  //
     }
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    for (int k64 = k64_beg + wid; k64 < k64_end; k64 += 4) {
-        const int kw   = k64 * 4 + tid;
-        const int xoff = kw * 2;
-        uint4 w0 = __ldg(W0 + kw);
-        uint4 w1 = __ldg(W1 + kw);
+    for (int k128 = k128_beg + wid; k128 < k128_end; k128 += 4) {
+        const int kv   = k128 * 4 + tid;
+        const int xoff = kv * 4;
+        uint32_t w0[8], w1[8];
+        ld_v8_u32(W0 + (size_t)kv * 32, w0);
+        ld_v8_u32(W1 + (size_t)kv * 32, w1);
         if constexpr (M_TILES == 1) {
-            uint4 xa = xm[0] ? __ldg(xm[0] + xoff + 0) : z4;
-            uint4 xb = xm[0] ? __ldg(xm[0] + xoff + 1) : z4;
             uint32_t a[4];
-            hc4_fp8x4_to_f16x2_pair(w0.x, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.x, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xa.x, xa.y);
-            hc4_fp8x4_to_f16x2_pair(w0.y, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.y, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xa.z, xa.w);
-            hc4_fp8x4_to_f16x2_pair(w0.z, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.z, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xb.x, xb.y);
-            hc4_fp8x4_to_f16x2_pair(w0.w, a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1.w, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xb.z, xb.w);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                uint4 xv = xm[0] ? __ldg(xm[0] + xoff + sub) : z4;
+                hc4_fp8x4_to_f16x2_pair(w0[sub * 2 + 0], a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1[sub * 2 + 0], a[1], a[3]);
+                mma_f16_m16n8k16(d[0], a, xv.x, xv.y);
+                hc4_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a[0], a[2]); hc4_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a[1], a[3]);
+                mma_f16_m16n8k16(d[0], a, xv.z, xv.w);
+            }
         } else {
             uint32_t a0[4], a1[4];
-            hc4_fp8x4_to_f16x2_pair(w0.x, a0[0], a0[2]); hc4_fp8x4_to_f16x2_pair(w1.x, a0[1], a0[3]);
-            hc4_fp8x4_to_f16x2_pair(w0.y, a1[0], a1[2]); hc4_fp8x4_to_f16x2_pair(w1.y, a1[1], a1[3]);
 #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                uint4 xa = xm[mt] ? __ldg(xm[mt] + xoff + 0) : z4;
-                mma_f16_m16n8k16(d[mt], a0, xa.x, xa.y);
-                mma_f16_m16n8k16(d[mt], a1, xa.z, xa.w);
-            }
-            hc4_fp8x4_to_f16x2_pair(w0.z, a0[0], a0[2]); hc4_fp8x4_to_f16x2_pair(w1.z, a0[1], a0[3]);
-            hc4_fp8x4_to_f16x2_pair(w0.w, a1[0], a1[2]); hc4_fp8x4_to_f16x2_pair(w1.w, a1[1], a1[3]);
+            for (int sub = 0; sub < 4; ++sub) {
+                hc4_fp8x4_to_f16x2_pair(w0[sub * 2 + 0], a0[0], a0[2]); hc4_fp8x4_to_f16x2_pair(w1[sub * 2 + 0], a0[1], a0[3]);
+                hc4_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a1[0], a1[2]); hc4_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a1[1], a1[3]);
 #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                uint4 xb = xm[mt] ? __ldg(xm[mt] + xoff + 1) : z4;
-                mma_f16_m16n8k16(d[mt], a0, xb.x, xb.y);
-                mma_f16_m16n8k16(d[mt], a1, xb.z, xb.w);
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    uint4 xv = xm[mt] ? __ldg(xm[mt] + xoff + sub) : z4;
+                    mma_f16_m16n8k16(d[mt], a0, xv.x, xv.y);
+                    mma_f16_m16n8k16(d[mt], a1, xv.z, xv.w);
+                }
             }
         }
     }

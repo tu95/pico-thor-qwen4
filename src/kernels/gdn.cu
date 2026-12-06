@@ -199,8 +199,8 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
     const int N     = is_z ? kGdnVDim : kGdnQKVDim;
     const uint8_t* W = is_z ? w_z : w_qkv;
 
-    const uint4* W0_u4 = reinterpret_cast<const uint4*>(W + (size_t)row0 * kHidden);
-    const uint4* W1_u4 = reinterpret_cast<const uint4*>(W + (size_t)row1 * kHidden);
+    const uint8_t* W0_b = W + (size_t)row0 * kHidden;
+    const uint8_t* W1_b = W + (size_t)row1 * kHidden;
     const uint4* xm[M_TILES];
     float d[M_TILES][4];
 #pragma unroll
@@ -211,40 +211,35 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
     }
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    for (int k64 = wid; k64 < (kHidden >> 6); k64 += 8) {
-        const int kw   = k64 * 4 + tid;
-        const int xoff = kw * 2;
-        uint4 w0 = __ldg(W0_u4 + kw);
-        uint4 w1 = __ldg(W1_u4 + kw);
+    // 256-bit v8.u32 loads (kHidden=2048 -> 16 k128 chunks across 8 warps = 2 iters/warp)
+    for (int k128 = wid; k128 < (kHidden >> 7); k128 += 8) {
+        const int kv   = k128 * 4 + tid;
+        const int xoff = kv * 4;
+        uint32_t w0[8], w1[8];
+        ld_v8_u32(W0_b + (size_t)kv * 32, w0);
+        ld_v8_u32(W1_b + (size_t)kv * 32, w1);
         if constexpr (M_TILES == 1) {
-            uint4 xa = xm[0] ? bf16x8_to_f16x8_clamped(__ldg(xm[0] + xoff + 0)) : z4;
-            uint4 xb = xm[0] ? bf16x8_to_f16x8_clamped(__ldg(xm[0] + xoff + 1)) : z4;
             uint32_t a[4];
-            gdn_fp8x4_to_f16x2_pair(w0.x, a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1.x, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xa.x, xa.y);
-            gdn_fp8x4_to_f16x2_pair(w0.y, a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1.y, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xa.z, xa.w);
-            gdn_fp8x4_to_f16x2_pair(w0.z, a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1.z, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xb.x, xb.y);
-            gdn_fp8x4_to_f16x2_pair(w0.w, a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1.w, a[1], a[3]);
-            mma_f16_m16n8k16(d[0], a, xb.z, xb.w);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                uint4 xv = xm[0] ? bf16x8_to_f16x8_clamped(__ldg(xm[0] + xoff + sub)) : z4;
+                gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 0], a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 0], a[1], a[3]);
+                mma_f16_m16n8k16(d[0], a, xv.x, xv.y);
+                gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a[1], a[3]);
+                mma_f16_m16n8k16(d[0], a, xv.z, xv.w);
+            }
         } else {
             uint32_t a0[4], a1[4];
-            gdn_fp8x4_to_f16x2_pair(w0.x, a0[0], a0[2]); gdn_fp8x4_to_f16x2_pair(w1.x, a0[1], a0[3]);
-            gdn_fp8x4_to_f16x2_pair(w0.y, a1[0], a1[2]); gdn_fp8x4_to_f16x2_pair(w1.y, a1[1], a1[3]);
 #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                uint4 xa = xm[mt] ? bf16x8_to_f16x8_clamped(__ldg(xm[mt] + xoff + 0)) : z4;
-                mma_f16_m16n8k16(d[mt], a0, xa.x, xa.y);
-                mma_f16_m16n8k16(d[mt], a1, xa.z, xa.w);
-            }
-            gdn_fp8x4_to_f16x2_pair(w0.z, a0[0], a0[2]); gdn_fp8x4_to_f16x2_pair(w1.z, a0[1], a0[3]);
-            gdn_fp8x4_to_f16x2_pair(w0.w, a1[0], a1[2]); gdn_fp8x4_to_f16x2_pair(w1.w, a1[1], a1[3]);
+            for (int sub = 0; sub < 4; ++sub) {
+                gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 0], a0[0], a0[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 0], a0[1], a0[3]);
+                gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a1[0], a1[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a1[1], a1[3]);
 #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                uint4 xb = xm[mt] ? bf16x8_to_f16x8_clamped(__ldg(xm[mt] + xoff + 1)) : z4;
-                mma_f16_m16n8k16(d[mt], a0, xb.x, xb.y);
-                mma_f16_m16n8k16(d[mt], a1, xb.z, xb.w);
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    uint4 xv = xm[mt] ? bf16x8_to_f16x8_clamped(__ldg(xm[mt] + xoff + sub)) : z4;
+                    mma_f16_m16n8k16(d[mt], a0, xv.x, xv.y);
+                    mma_f16_m16n8k16(d[mt], a1, xv.z, xv.w);
+                }
             }
         }
     }
@@ -2267,12 +2262,24 @@ void gdn_forward(cublasHandle_t cublas,
                 save_tr ? trace_out->beta  : nullptr, T);
         }
     } else {
-        qkv_need_sc = dense_linear(
-            cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T, fp8_scratch, stream, false,
-            /*skip_row_scale=*/(update_state || !trace_out));
-        z_need_sc = dense_linear(
-            cublas, w.in_proj_z, x_in, scratch_z, T, fp8_scratch, stream, false,
-            /*skip_row_scale=*/use_chunk64);
+        // Shared FP8 input quantization across in_proj_qkv + in_proj_z during T >= 64 prefill (saves 30 amax+quant/chunk!)
+        Fp8QuantAct qx{};
+        if (T >= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 && w.in_proj_z.dtype == DenseDType::FP8 &&
+            dense_quantize_x_fp8(x_in, T, kHidden, fp8_scratch, qx, stream)) {
+            qkv_need_sc = dense_linear_prequant_fp8(
+                cublas, w.in_proj_qkv, qx, x_in, scratch_qkv_raw, stream, false,
+                /*skip_row_scale=*/(update_state || !trace_out));
+            z_need_sc = dense_linear_prequant_fp8(
+                cublas, w.in_proj_z, qx, x_in, scratch_z, stream, false,
+                /*skip_row_scale=*/use_chunk64);
+        } else {
+            qkv_need_sc = dense_linear(
+                cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T, fp8_scratch, stream, false,
+                /*skip_row_scale=*/(update_state || !trace_out));
+            z_need_sc = dense_linear(
+                cublas, w.in_proj_z, x_in, scratch_z, T, fp8_scratch, stream, false,
+                /*skip_row_scale=*/use_chunk64);
+        }
         if (T <= 32) {
             k_gdn_ab_g_beta_fused<<<kGdnVHeads, 256, 0, stream>>>(
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
