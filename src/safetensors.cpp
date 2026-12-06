@@ -712,7 +712,7 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     //   4) 64-thread pread + scatter-dequant + non-polluting 32-row page backfill!
     std::vector<uint8_t> is_miss((size_t)total_reads, 1);
     if (use_cache) {
-        #pragma omp parallel for num_threads(16) schedule(static)
+        #pragma omp parallel for num_threads(4) schedule(static)
         for (int job = 0; job < total_reads; ++job) {
             uint8_t local_fp8[128];
             if (cache_probe(rows[job], local_fp8)) {
@@ -775,7 +775,7 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     }
 
     const int n_pages = (int)pages.size();
-    [[maybe_unused]] const int n_threads = std::min(64, n_pages);
+    [[maybe_unused]] const int n_threads = std::min(8, n_pages);
     #pragma omp parallel num_threads(n_threads)
     {
         alignas(4096) uint8_t bounce[8192];

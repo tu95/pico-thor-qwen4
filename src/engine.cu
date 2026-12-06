@@ -1612,6 +1612,28 @@ GenerateStats Engine::generate_one(int slot_id,
             ple_join_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tj0).count();
             preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
             cur_ple_ready = false;
+        } else if (!is_last) {
+            // Chunk 0: load into ple_buf_idx first so ple_disk is strictly single-threaded,
+            // then overlap chunk 1's NVMe read with chunk 0's full 40-layer GPU forward!
+            weights_.ple_disk.lookup_bf16(slot.prev_tokens, prompt_ids.data() + off, chunk, h_ple_pinned_[slot_id][ple_buf_idx]);
+            preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
+        }
+
+        // Kick off NEXT chunk's PLE disk lookup into the OTHER double-buffer BEFORE forward_target()!
+        // Because forward_target() syncs 40x inside MoE, spawning BEFORE overlaps 100% of NVMe I/O with GPU!
+        const int next_off = off + chunk;
+        if (next_off < L) {
+            int next_chunk = std::min(kMaxChunk, L - next_off);
+            int next_buf = 1 - ple_buf_idx;
+            int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
+            update_prev_tokens(next_prev, prompt_ids.data() + off, chunk);
+            const int32_t* next_ptr = prompt_ids.data() + next_off;
+            uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
+            ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
+                weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
+            });
+            ple_buf_idx = next_buf;
+            cur_ple_ready = true;
         }
 
         forward_target(slot, prompt_ids.data() + off, chunk, off,
@@ -1640,21 +1662,6 @@ GenerateStats Engine::generate_one(int slot_id,
                     ch_idx, off, chunk, c_ms, chunk / std::max(c_ms / 1000.0, 1e-6), ple_join_ms);
         }
 
-        // Kick off next chunk's PLE disk lookup in background while GPU executes Layers 1..39 of this chunk!
-        int next_off = off + chunk;
-        if (next_off < L) {
-            int next_chunk = std::min(kMaxChunk, L - next_off);
-            int next_buf = 1 - ple_buf_idx;
-            int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
-            const int32_t* next_ptr = prompt_ids.data() + next_off;
-            uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
-            cudaStreamQuery(stream_main_); // flush GPU queue before spawning CPU I/O!
-            ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
-                weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
-            });
-            ple_buf_idx = next_buf;
-            cur_ple_ready = true;
-        }
         off = next_off;
     }
     if (ple_prefetch_th.joinable()) ple_prefetch_th.join();
@@ -2285,6 +2292,29 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     }
 
     const int chunk_start = s.prefill_off;
+    const bool spawn_next_ple = allow_ple_prefetch && !is_last;
+    if (spawn_next_ple) {
+        if (!preloaded) {
+            weights_.ple_disk.lookup_bf16(slot.prev_tokens, s.prompt_ids.data() + chunk_start,
+                                          chunk, h_ple_pinned_[s.slot_id][s.ple_buf]);
+            preloaded = h_ple_pinned_[s.slot_id][s.ple_buf];
+        }
+        const int next_off   = chunk_start + chunk;
+        const int next_max_c = other_decoding ? 2048 : kMaxChunk;
+        const int next_chunk = std::min(next_max_c, L - next_off);
+        const int next_buf   = 1 - s.ple_buf;
+        int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
+        update_prev_tokens(next_prev, s.prompt_ids.data() + chunk_start, chunk);
+        const int32_t* next_ptr = s.prompt_ids.data() + next_off;
+        uint16_t* dst_buf = h_ple_pinned_[s.slot_id][next_buf];
+        s.ple_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
+            weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
+        });
+        s.ple_buf = next_buf;
+        s.ple_chunk_len = next_chunk;
+        s.ple_ready = true;
+    }
+
     forward_target(slot, s.prompt_ids.data() + chunk_start, chunk, chunk_start,
                    /*update_state=*/true,
                    /*capture_aux=*/need_aux,
@@ -2292,6 +2322,12 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
                    /*logits_last_only=*/true,
                    preloaded);
     update_prev_tokens(slot.prev_tokens, s.prompt_ids.data() + chunk_start, chunk);
+
+    // If other slots are decoding on the same tick, join the overlapped prefetch (already done!)
+    // before step_decode_batch touches ple_disk so ple_disk stays 100% single-threaded!
+    if (spawn_next_ple && other_decoding && s.ple_th.joinable()) {
+        s.ple_th.join();
+    }
 
     if (need_aux) {
         int sub_beg = std::max(0, df_win_start - chunk_start);
@@ -2323,22 +2359,6 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384);
         if (is_pretail || is_stride) {
             save_checkpoint(slot, pick_anchor_ckpt_slot(slot, s.prefill_off), s.prefill_off, false, 0);
-        }
-
-        if (allow_ple_prefetch) {
-            int next_max_c = other_decoding ? 2048 : kMaxChunk;
-            int next_chunk = std::min(next_max_c, L - s.prefill_off);
-            int next_buf = 1 - s.ple_buf;
-            int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
-            const int32_t* next_ptr = s.prompt_ids.data() + s.prefill_off;
-            uint16_t* dst_buf = h_ple_pinned_[s.slot_id][next_buf];
-            cudaStreamQuery(stream_main_);
-            s.ple_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
-                weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
-            });
-            s.ple_buf = next_buf;
-            s.ple_chunk_len = next_chunk;
-            s.ple_ready = true;
         }
         return;
     }

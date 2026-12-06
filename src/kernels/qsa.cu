@@ -1576,22 +1576,24 @@ __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_r
     int32_t*  dst_idx    = is_final ? (topk_out + (size_t)t * kIdxTopBlocks) : my_run_idx;
     uint16_t* dst_key    = is_final ? nullptr : my_run_key;
 
-    constexpr int kPerThread = IS_FP8 ? 16 : 8;
-    constexpr int kChunkStep = 256 * kPerThread; // 4096 (FP8: 1 iter!) or 2048 (BF16: 2 iters!)
+    constexpr int kPerThread = 16; // 16 groups/thread -> 256*16 = 4096 in 1 iter! (keeps 40 regs & 6 CTAs/SM!)
+    constexpr int kChunkStep = 256 * kPerThread; // 4096 (both FP8 and BF16: 1 iter!)
 
-    auto load_keys = [&](int u4_idx, uint16_t (&kv)[kPerThread]) {
+    auto load_keys = [&](int blk_idx, uint16_t (&kv)[kPerThread]) {
         if constexpr (!IS_FP8) {
+            // 256-bit ld_v8_u32: 16 BF16 groups/thread (32B aligned since ldc % 16 == 0) -> 1 iter for 4096!
             const __nv_bfloat16* s_bf = static_cast<const __nv_bfloat16*>(s_tile_raw);
-            const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(s_bf + (size_t)(tl * 4 + 0) * ldc) + u4_idx);
-            const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(s_bf + (size_t)(tl * 4 + 1) * ldc) + u4_idx);
-            const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(s_bf + (size_t)(tl * 4 + 2) * ldc) + u4_idx);
-            const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(s_bf + (size_t)(tl * 4 + 3) * ldc) + u4_idx);
-            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
-            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
-            const __nv_bfloat162* p3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
+            uint32_t v0[8], v1[8], v2[8], v3[8];
+            ld_v8_u32(s_bf + (size_t)(tl * 4 + 0) * ldc + (size_t)blk_idx * 16, v0);
+            ld_v8_u32(s_bf + (size_t)(tl * 4 + 1) * ldc + (size_t)blk_idx * 16, v1);
+            ld_v8_u32(s_bf + (size_t)(tl * 4 + 2) * ldc + (size_t)blk_idx * 16, v2);
+            ld_v8_u32(s_bf + (size_t)(tl * 4 + 3) * ldc + (size_t)blk_idx * 16, v3);
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(v0);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(v1);
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(v2);
+            const __nv_bfloat162* p3 = reinterpret_cast<const __nv_bfloat162*>(v3);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 const float2 a0 = __bfloat1622float2(p0[j]);
                 const float2 a1 = __bfloat1622float2(p1[j]);
                 const float2 a2 = __bfloat1622float2(p2[j]);
@@ -1602,11 +1604,12 @@ __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_r
                 kv[j * 2 + 1] = (uint16_t)(__float_as_uint(s1) >> 16);
             }
         } else {
+            // 128-bit uint4: 16 FP8 groups/thread (40 regs -> max 6 CTAs/SM occupancy!) -> 1 iter for 4096!
             const uint8_t* s_f8 = static_cast<const uint8_t*>(s_tile_raw);
-            const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 0) * ldc) + u4_idx);
-            const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 1) * ldc) + u4_idx);
-            const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 2) * ldc) + u4_idx);
-            const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 3) * ldc) + u4_idx);
+            const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 0) * ldc) + blk_idx);
+            const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 1) * ldc) + blk_idx);
+            const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 2) * ldc) + blk_idx);
+            const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(s_f8 + (size_t)(tl * 4 + 3) * ldc) + blk_idx);
             const uint32_t w0[4] = {v0.x, v0.y, v0.z, v0.w};
             const uint32_t w1[4] = {v1.x, v1.y, v1.z, v1.w};
             const uint32_t w2[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -1648,7 +1651,7 @@ __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_r
             const int i0 = base + threadIdx.x * kPerThread;
             uint16_t kv[kPerThread];
             if (i0 < gc_tok) {
-                load_keys(IS_FP8 ? (i0 >> 4) : (i0 >> 3), kv);
+                load_keys(i0 >> 4, kv);
             }
 #pragma unroll
             for (int j = 0; j < kPerThread; ++j) {
@@ -1678,7 +1681,7 @@ __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_r
             uint16_t kv[kPerThread];
             uint32_t smask = 0u;
             if (i0 < gc_tok) {
-                load_keys(IS_FP8 ? (i0 >> 4) : (i0 >> 3), kv);
+                load_keys(i0 >> 4, kv);
 #pragma unroll
                 for (int j = 0; j < kPerThread; ++j) {
                     if ((i0 + j < gc_tok) && (kv[j] > min_key)) smask |= (1u << j);
@@ -1796,35 +1799,62 @@ __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_r
     }
     __syncthreads();
 
-    for (int i0 = 0; i0 < n_cand; i0 += 256) {
-        const int i = i0 + threadIdx.x;
-        uint16_t k = 0;
-        int32_t  g = 0;
-        bool take  = false;
-        if (i < n_cand) {
-            k = sm_key[i];
-            if (k > cut_key) {
-                g = sm_idx[i];
-                take = true;
+    // 4-element-per-thread deterministic emit (1024 elems/step -> 6x fewer __syncthreads barriers, 100% bit-exact!)
+    auto emit_x4 = [&](bool match_eq) {
+        for (int i0 = 0; i0 < n_cand; i0 += 1024) {
+            if (match_eq && sm_out >= kIdxTopBlocks) break;
+            const int b = i0 + threadIdx.x * 4;
+            uint16_t ks[4];
+            uint32_t tmask = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = b + j;
+                if (idx < n_cand) {
+                    const uint16_t k = sm_key[idx];
+                    ks[j] = k;
+                    if (match_eq ? (k == cut_key) : (k > cut_key)) tmask |= (1u << j);
+                }
             }
-        }
-        det_emit_kv_256_fast(dst_idx, dst_key, sm_out, sm_wcnt, sm_woff, g, k, take);
-    }
-    for (int i0 = 0; i0 < n_cand; i0 += 256) {
-        if (sm_out >= kIdxTopBlocks) break;
-        const int i = i0 + threadIdx.x;
-        uint16_t k = 0;
-        int32_t  g = 0;
-        bool take  = false;
-        if (i < n_cand) {
-            k = sm_key[i];
-            if (k == cut_key) {
-                g = sm_idx[i];
-                take = true;
+            const int my_cnt = __popc(tmask);
+            if (!__syncthreads_or(my_cnt > 0)) continue;
+            int w_inc = my_cnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int up = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
+                if (lane >= off) w_inc += up;
             }
+            if (lane == 31) sm_wcnt[wid] = w_inc;
+            __syncthreads();
+            if (wid == 0 && lane < 8) {
+                int my_c = sm_wcnt[lane];
+                int exc = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    int c = __shfl_sync(0xFFu, my_c, w);
+                    if (w < lane) exc += c;
+                }
+                sm_woff[lane] = sm_out + exc;
+                if (lane == 7) sm_out += exc + my_c;
+            }
+            __syncthreads();
+            if (tmask != 0u) {
+                int slot = sm_woff[wid] + (w_inc - my_cnt);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (tmask & (1u << j)) {
+                        if (slot < kIdxTopBlocks) {
+                            dst_idx[slot] = sm_idx[b + j];
+                            if (dst_key) dst_key[slot] = ks[j];
+                        }
+                        ++slot;
+                    }
+                }
+            }
+            __syncthreads();
         }
-        det_emit_kv_256_fast(dst_idx, dst_key, sm_out, sm_wcnt, sm_woff, g, k, take);
-    }
+    };
+    emit_x4(false);
+    emit_x4(true);
 }
 
 void run_qsa_indexer_topk(cublasHandle_t cublas,
@@ -1873,8 +1903,10 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
 
     // Lazy Survivor Buffering path (modes 6, 7, 8):
     if (!force_legacy_full && idx_mode >= 6 && max_groups > kIdxTileG && scratch_idx_bytes >= (26ull << 20)) {
-        constexpr int tile_t       = 512;
-        constexpr int tile_g       = kIdxTileG; // 4096
+        // For IDX=8 (FP8->FP8, 1B/elem), tile_t=1024 x tile_g=4096 gives the EXACT 16 MiB L2-resident s_tile
+        // with 36 KiB SMEM (6 CTAs/SM max occupancy!) while HALVING GEMM & Merge launches (256 -> 128)!
+        const int tile_t       = (idx_mode == 8 && scratch_idx_bytes >= (40ull << 20)) ? 1024 : 512;
+        constexpr int tile_g   = kIdxTileG; // 4096 (keeps 36 KiB SMEM = 6 CTAs/SM & 40 regs!)
         constexpr int max_cand_cap = kIdxLazyRunCap + tile_g; // 6144
         constexpr int dyn_smem     = max_cand_cap * (int)(sizeof(int32_t) + sizeof(uint16_t)); // 36,864 B (< 48 KiB!)
 
