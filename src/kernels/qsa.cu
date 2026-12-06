@@ -19,15 +19,29 @@ __device__ __forceinline__ void apply_rope64_pair(float& x0, float& x1, int pos,
     x1 = y1;
 }
 
+// Exact Qwen4MoeTextRotaryEmbedding interleaved mRoPE (mrope_section=[11, 11, 10], rotary_dim=64):
+//   d % 3 == 0 (0,3,...,30: 11 pairs) -> T axis (pt)
+//   d % 3 == 1 (1,4,...,31: 11 pairs) -> H axis (ph)
+//   d % 3 == 2 (2,5,...,29: 10 pairs) -> W axis (pw)
+__device__ __forceinline__ void apply_mrope64_pair(float& x0, float& x1, int pt, int ph, int pw, int d) {
+    const int r = d % 3;
+    const int pos = (r == 0) ? pt : ((r == 1) ? ph : pw);
+    apply_rope64_pair(x0, x1, pos, d);
+}
+
 // ============================================================================
-// 1. Q RMSNorm (1+w) + RoPE64 (optionally fusing FP8 q_proj row_scale on Q & gate!)
+// 1. Q RMSNorm (1+w) + RoPE64/mRoPE64 (optionally fusing FP8 q_proj row_scale on Q & gate!)
 // ============================================================================
 __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
                                   const __nv_bfloat16* __restrict__ w_qnorm,
                                   const float* __restrict__ q_row_scale, // nullptr if already scaled
                                   int pos_start,
-                                  const int32_t* __restrict__ d_pos_start = nullptr) {
+                                  const int32_t* __restrict__ d_pos_start = nullptr,
+                                  int rope_delta = 0,
+                                  const int32_t* __restrict__ d_pos3d = nullptr,
+                                  const int32_t* __restrict__ d_rope_delta = nullptr) {
     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -58,7 +72,11 @@ __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
     if (d < 32) {
         float x0 = sm_q[d];
         float x1 = sm_q[d + 32];
-        apply_rope64_pair(x0, x1, pos0 + t, d);
+        if (d_pos3d) {
+            apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+        } else {
+            apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+        }
         q[d]      = f32_to_bf16(x0);
         q[d + 32] = f32_to_bf16(x1);
     } else if (d >= 64) {
@@ -67,15 +85,19 @@ __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
 }
 
 // ============================================================================
-// 2. K RMSNorm (1+w) + RoPE64 + Write (K, V) to FP8 or BF16 KV cache
+// 2. K RMSNorm (1+w) + RoPE64/mRoPE64 + Write (K, V) to FP8 or BF16 KV cache
 // ============================================================================
 __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
                                          const __nv_bfloat16* __restrict__ v_in,
                                          const __nv_bfloat16* __restrict__ w_knorm,
                                          QsaLayerCache cache,
                                          int pos_start,
-                                         const int32_t* __restrict__ d_pos_start = nullptr) {
+                                         const int32_t* __restrict__ d_pos_start = nullptr,
+                                         int rope_delta = 0,
+                                         const int32_t* __restrict__ d_pos3d = nullptr,
+                                         const int32_t* __restrict__ d_rope_delta = nullptr) {
     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -106,7 +128,11 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
     if (d < 32) {
         float x0 = sm_k[d];
         float x1 = sm_k[d + 32];
-        apply_rope64_pair(x0, x1, pos, d);
+        if (d_pos3d) {
+            apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+        } else {
+            apply_rope64_pair(x0, x1, pos + rdelta, d);
+        }
         sm_k[d]      = x0;
         sm_k[d + 32] = x1;
     }
@@ -144,13 +170,17 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
 }
 
 // ============================================================================
-// 3. Indexer Q norm(1+w) + RoPE64, AND Compressed-4 Indexer K formation
+// 3. Indexer Q norm(1+w) + RoPE64/mRoPE64, AND Compressed-4 Indexer K formation
 // ============================================================================
 __global__ void k_qsa_idx_q_norm_rope(__nv_bfloat16* __restrict__ iqk,
                                       const __nv_bfloat16* __restrict__ w_qnorm,
                                       int pos_start,
-                                      const int32_t* __restrict__ d_pos_start = nullptr) {
+                                      const int32_t* __restrict__ d_pos_start = nullptr,
+                                      int rope_delta = 0,
+                                      const int32_t* __restrict__ d_pos3d = nullptr,
+                                      const int32_t* __restrict__ d_rope_delta = nullptr) {
     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
@@ -175,7 +205,11 @@ __global__ void k_qsa_idx_q_norm_rope(__nv_bfloat16* __restrict__ iqk,
     if (d < 32) {
         float x0 = sm[d];
         float x1 = sm[d + 32];
-        apply_rope64_pair(x0, x1, pos0 + t, d);
+        if (d_pos3d) {
+            apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+        } else {
+            apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+        }
         q[d]      = f32_to_bf16(x0);
         q[d + 32] = f32_to_bf16(x1);
     } else if (d >= 64) {
@@ -189,16 +223,31 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
                                      int pos_start,
                                      int T,
                                      bool is_verify,
-                                     const int32_t* __restrict__ d_pos_start = nullptr) {
+                                     const int32_t* __restrict__ d_pos_start = nullptr,
+                                     int rope_delta = 0,
+                                     const int32_t* __restrict__ d_pos3d = nullptr,
+                                     const int32_t* __restrict__ d_rope_delta = nullptr) {
     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
     const int d = threadIdx.x;
     __shared__ float sm_tail[4][128];
     __shared__ float sm_mean[128];
     __shared__ float sm_red[4];
+    __shared__ int32_t sm_gpos[3];
 
     int tail_len = pos0 & 3;
     for (int i = 0; i < tail_len; ++i) {
         sm_tail[i][d] = bf16_to_f32(cache.idx_k_tail[(size_t)i * 128 + d]);
+    }
+    if (d == 0) {
+        if (tail_len > 0 && cache.idx_tail_pos3d) {
+            sm_gpos[0] = cache.idx_tail_pos3d[0];
+            sm_gpos[1] = cache.idx_tail_pos3d[1];
+            sm_gpos[2] = cache.idx_tail_pos3d[2];
+        } else {
+            const int gp = (pos0 - tail_len) + rdelta;
+            sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+        }
     }
     __syncthreads();
 
@@ -206,6 +255,16 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
     const int lane = d & 31, wid = d >> 5;
 
     for (int t = 0; t < T; ++t) {
+        if (tail_len == 0 && d == 0) {
+            if (d_pos3d) {
+                sm_gpos[0] = d_pos3d[t * 3 + 0];
+                sm_gpos[1] = d_pos3d[t * 3 + 1];
+                sm_gpos[2] = d_pos3d[t * 3 + 2];
+            } else {
+                const int gp = (pos0 + t) + rdelta;
+                sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+            }
+        }
         const __nv_bfloat16 raw_bf = iqk[(size_t)t * kIdxProjDim + 512 + d];
         if (is_verify) {
             cache.idx_k_verify_raw[(size_t)t * 128 + d] = raw_bf;
@@ -215,7 +274,6 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
 
         if (tail_len == 4) {
             const int g = (pos0 + t) >> 2;
-            const int g_pos = g << 2;
             float m = 0.25f * (sm_tail[0][d] + sm_tail[1][d] + sm_tail[2][d] + sm_tail[3][d]);
             m = bf16_to_f32(f32_to_bf16(m));
 
@@ -235,7 +293,7 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
             if (d < 32) {
                 float x0 = sm_mean[d];
                 float x1 = sm_mean[d + 32];
-                apply_rope64_pair(x0, x1, g_pos, d);
+                apply_mrope64_pair(x0, x1, sm_gpos[0], sm_gpos[1], sm_gpos[2], d);
                 dst[d]      = f32_to_bf16(x0);
                 dst[d + 32] = f32_to_bf16(x1);
             } else if (d >= 64) {
@@ -249,6 +307,11 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
     if (!is_verify) {
         for (int i = 0; i < tail_len; ++i) {
             cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+        }
+        if (tail_len > 0 && d == 0 && cache.idx_tail_pos3d) {
+            cache.idx_tail_pos3d[0] = sm_gpos[0];
+            cache.idx_tail_pos3d[1] = sm_gpos[1];
+            cache.idx_tail_pos3d[2] = sm_gpos[2];
         }
     }
 }
@@ -267,8 +330,12 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
                                         int pos_start,
                                         int T,
                                         bool is_verify,
-                                        const int32_t* __restrict__ d_pos_start) {
+                                        const int32_t* __restrict__ d_pos_start,
+                                        int rope_delta = 0,
+                                        const int32_t* __restrict__ d_pos3d = nullptr,
+                                        const int32_t* __restrict__ d_rope_delta = nullptr) {
     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
     const int bid  = blockIdx.x;
     const int d    = threadIdx.x; // 0..255
     const int lane = d & 31, wid = d >> 5;
@@ -278,14 +345,35 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
         __shared__ float sm_tail[4][128];
         __shared__ float sm_mean[128];
         __shared__ float sm_red[4];
+        __shared__ int32_t sm_gpos[3];
         int tail_len = pos0 & 3;
         if (d < 128) {
             for (int i = 0; i < tail_len; ++i)
                 sm_tail[i][d] = bf16_to_f32(cache.idx_k_tail[(size_t)i * 128 + d]);
         }
+        if (d == 0) {
+            if (tail_len > 0 && cache.idx_tail_pos3d) {
+                sm_gpos[0] = cache.idx_tail_pos3d[0];
+                sm_gpos[1] = cache.idx_tail_pos3d[1];
+                sm_gpos[2] = cache.idx_tail_pos3d[2];
+            } else {
+                const int gp = (pos0 - tail_len) + rdelta;
+                sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+            }
+        }
         __syncthreads();
         const float wn = (d < 128) ? (1.0f + bf16_to_f32(__ldg(w_iknorm + d))) : 0.0f;
         for (int t = 0; t < T; ++t) {
+            if (tail_len == 0 && d == 0) {
+                if (d_pos3d) {
+                    sm_gpos[0] = d_pos3d[t * 3 + 0];
+                    sm_gpos[1] = d_pos3d[t * 3 + 1];
+                    sm_gpos[2] = d_pos3d[t * 3 + 2];
+                } else {
+                    const int gp = (pos0 + t) + rdelta;
+                    sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+                }
+            }
             if (d < 128) {
                 const __nv_bfloat16 raw_bf = iqk[(size_t)t * kIdxProjDim + 512 + d];
                 if (is_verify) cache.idx_k_verify_raw[(size_t)t * 128 + d] = raw_bf;
@@ -294,7 +382,6 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
             ++tail_len;
             if (tail_len == 4) {
                 const int g = (pos0 + t) >> 2;
-                const int g_pos = g << 2;
                 float m = 0.0f;
                 if (d < 128) {
                     m = 0.25f * (sm_tail[0][d] + sm_tail[1][d] + sm_tail[2][d] + sm_tail[3][d]);
@@ -314,7 +401,7 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
                 __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
                 if (d < 32) {
                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
-                    apply_rope64_pair(x0, x1, g_pos, d);
+                    apply_mrope64_pair(x0, x1, sm_gpos[0], sm_gpos[1], sm_gpos[2], d);
                     dst[d]      = f32_to_bf16(x0);
                     dst[d + 32] = f32_to_bf16(x1);
                 } else if (d >= 64 && d < 128) {
@@ -324,9 +411,16 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
                 __syncthreads();
             }
         }
-        if (!is_verify && d < 128) {
-            for (int i = 0; i < tail_len; ++i)
-                cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+        if (!is_verify) {
+            if (d < 128) {
+                for (int i = 0; i < tail_len; ++i)
+                    cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+            }
+            if (tail_len > 0 && d == 0 && cache.idx_tail_pos3d) {
+                cache.idx_tail_pos3d[0] = sm_gpos[0];
+                cache.idx_tail_pos3d[1] = sm_gpos[1];
+                cache.idx_tail_pos3d[2] = sm_gpos[2];
+            }
         }
         return;
     }
@@ -335,7 +429,7 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
     const int n_q = T * kQsaQHeads;
     const int n_kv = T * kQsaKVHeads;
 
-    // CTAs 1 .. T*16: Q norm + RoPE64
+    // CTAs 1 .. T*16: Q norm + RoPE64/mRoPE64
     if (b1 < n_q) {
         const int t = b1 / kQsaQHeads;
         const int h = b1 % kQsaQHeads;
@@ -356,7 +450,11 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
         __syncthreads();
         if (d < 32) {
             float x0 = sm_q[d], x1 = sm_q[d + 32];
-            apply_rope64_pair(x0, x1, pos0 + t, d);
+            if (d_pos3d) {
+                apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+            } else {
+                apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+            }
             q[d]      = f32_to_bf16(x0);
             q[d + 32] = f32_to_bf16(x1);
         } else if (d >= 64) {
@@ -366,7 +464,7 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
     }
 
     const int b2 = b1 - n_q;
-    // CTAs T*16+1 .. T*18: KV norm + RoPE64 + store
+    // CTAs T*16+1 .. T*18: KV norm + RoPE64/mRoPE64 + store
     if (b2 < n_kv) {
         const int t = b2 / kQsaKVHeads;
         const int h = b2 % kQsaKVHeads;
@@ -389,7 +487,11 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
         __syncthreads();
         if (d < 32) {
             float x0 = sm_k[d], x1 = sm_k[d + 32];
-            apply_rope64_pair(x0, x1, pos, d);
+            if (d_pos3d) {
+                apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+            } else {
+                apply_rope64_pair(x0, x1, pos + rdelta, d);
+            }
             sm_k[d] = x0; sm_k[d + 32] = x1;
         }
         __syncthreads();
@@ -445,7 +547,11 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
     __syncthreads();
     if (d < 32) {
         float x0 = sm[d], x1 = sm[d + 32];
-        apply_rope64_pair(x0, x1, pos0 + t, d);
+        if (d_pos3d) {
+            apply_mrope64_pair(x0, x1, d_pos3d[t * 3 + 0], d_pos3d[t * 3 + 1], d_pos3d[t * 3 + 2], d);
+        } else {
+            apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+        }
         q[d]      = f32_to_bf16(x0);
         q[d + 32] = f32_to_bf16(x1);
     } else if (d >= 64 && d < 128) {
@@ -453,7 +559,7 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
     }
 }
 
-__global__ void k_qsa_commit_tail(QsaLayerCache cache, int pos_start, int n_accept) {
+__global__ void k_qsa_commit_tail(QsaLayerCache cache, int pos_start, int n_accept, int rope_delta) {
     const int d = threadIdx.x;
     int new_len = pos_start + n_accept;
     int new_tail = new_len & 3;
@@ -473,6 +579,13 @@ __global__ void k_qsa_commit_tail(QsaLayerCache cache, int pos_start, int n_acce
     }
     for (int i = 0; i < new_tail; ++i) {
         cache.idx_k_tail[(size_t)i * 128 + d] = tmp[i];
+    }
+    // If the new tail starts within the accepted decode tokens, update group-start pos3d!
+    if (d == 0 && tail_start_pos >= pos_start && cache.idx_tail_pos3d) {
+        const int gp = tail_start_pos + rope_delta;
+        cache.idx_tail_pos3d[0] = gp;
+        cache.idx_tail_pos3d[1] = gp;
+        cache.idx_tail_pos3d[2] = gp;
     }
 }
 
@@ -2845,6 +2958,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
     const int d    = threadIdx.x;
     const int lane = d & 31, wid = d >> 5;
     const int pos0 = meta->pos_start[b];
+    const int rdelta = meta->rope_delta[b];
     const QsaLayerCache cache = meta->qsa_cache[qi][b];
 
     __nv_bfloat16* qg_b  = q_gate + (size_t)b * blk * kQsaQGateDim;
@@ -2854,13 +2968,28 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
 
     if (bid == 0) {
         __shared__ float sm_tail[4][128], sm_mean[128], sm_red[4];
+        __shared__ int32_t sm_gpos[3];
         int tail_len = pos0 & 3;
         if (d < 128) {
             for (int i = 0; i < tail_len; ++i) sm_tail[i][d] = bf16_to_f32(cache.idx_k_tail[(size_t)i * 128 + d]);
         }
+        if (d == 0) {
+            if (tail_len > 0 && cache.idx_tail_pos3d) {
+                sm_gpos[0] = cache.idx_tail_pos3d[0];
+                sm_gpos[1] = cache.idx_tail_pos3d[1];
+                sm_gpos[2] = cache.idx_tail_pos3d[2];
+            } else {
+                const int gp = (pos0 - tail_len) + rdelta;
+                sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+            }
+        }
         __syncthreads();
         const float wn = (d < 128) ? (1.0f + bf16_to_f32(__ldg(w_iknorm + d))) : 0.0f;
         for (int t = 0; t < blk; ++t) {
+            if (tail_len == 0 && d == 0) {
+                const int gp = (pos0 + t) + rdelta;
+                sm_gpos[0] = gp; sm_gpos[1] = gp; sm_gpos[2] = gp;
+            }
             if (d < 128) {
                 const __nv_bfloat16 raw_bf = iqk_b[(size_t)t * kIdxProjDim + 512 + d];
                 if (is_verify) cache.idx_k_verify_raw[(size_t)t * 128 + d] = raw_bf;
@@ -2869,7 +2998,6 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
             ++tail_len;
             if (tail_len == 4) {
                 const int g = (pos0 + t) >> 2;
-                const int g_pos = g << 2;
                 float m = 0.0f;
                 if (d < 128) {
                     m = 0.25f * (sm_tail[0][d] + sm_tail[1][d] + sm_tail[2][d] + sm_tail[3][d]);
@@ -2888,7 +3016,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
                 __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
                 if (d < 32) {
                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
-                    apply_rope64_pair(x0, x1, g_pos, d);
+                    apply_mrope64_pair(x0, x1, sm_gpos[0], sm_gpos[1], sm_gpos[2], d);
                     dst[d] = f32_to_bf16(x0); dst[d + 32] = f32_to_bf16(x1);
                 } else if (d >= 64 && d < 128) {
                     dst[d] = f32_to_bf16(sm_mean[d]);
@@ -2897,8 +3025,15 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
                 __syncthreads();
             }
         }
-        if (!is_verify && d < 128) {
-            for (int i = 0; i < tail_len; ++i) cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+        if (!is_verify) {
+            if (d < 128) {
+                for (int i = 0; i < tail_len; ++i) cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+            }
+            if (tail_len > 0 && d == 0 && cache.idx_tail_pos3d) {
+                cache.idx_tail_pos3d[0] = sm_gpos[0];
+                cache.idx_tail_pos3d[1] = sm_gpos[1];
+                cache.idx_tail_pos3d[2] = sm_gpos[2];
+            }
         }
         return;
     }
@@ -2924,7 +3059,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
         __syncthreads();
         if (d < 32) {
             float x0 = sm_q[d], x1 = sm_q[d + 32];
-            apply_rope64_pair(x0, x1, pos0 + t, d);
+            apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
             q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
         } else if (d >= 64) {
             q[d] = f32_to_bf16(normed);
@@ -2952,7 +3087,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
         __syncthreads();
         if (d < 32) {
             float x0 = sm_k[d], x1 = sm_k[d + 32];
-            apply_rope64_pair(x0, x1, pos, d);
+            apply_rope64_pair(x0, x1, pos + rdelta, d);
             sm_k[d] = x0; sm_k[d + 32] = x1;
         }
         __syncthreads();
@@ -3005,7 +3140,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
     __syncthreads();
     if (d < 32) {
         float x0 = sm[d], x1 = sm[d + 32];
-        apply_rope64_pair(x0, x1, pos0 + t, d);
+        apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
         q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
     } else if (d >= 64 && d < 128) {
         q[d] = f32_to_bf16(normed);
@@ -3698,6 +3833,7 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta, 
     const int b = blockIdx.x;
     const int d = threadIdx.x;
     const int pos_start = meta->pos_start[b];
+    const int rdelta    = meta->rope_delta[b];
     const int n_accept  = meta->n_commit[b];
     if (n_accept <= 0) return;
     const QsaLayerCache cache = meta->qsa_cache[qi][b];
@@ -3719,6 +3855,12 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta, 
         }
     }
     for (int i = 0; i < new_tail; ++i) cache.idx_k_tail[(size_t)i * 128 + d] = tmp[i];
+    if (d == 0 && tail_start_pos >= pos_start && cache.idx_tail_pos3d) {
+        const int gp = tail_start_pos + rdelta;
+        cache.idx_tail_pos3d[0] = gp;
+        cache.idx_tail_pos3d[1] = gp;
+        cache.idx_tail_pos3d[2] = gp;
+    }
 }
 
 } // namespace
@@ -3743,7 +3885,10 @@ void qsa_forward(cublasHandle_t cublas,
                  int T,
                  bool is_verify,
                  cudaStream_t stream,
-                 const int32_t* d_pos_start) {
+                 const int32_t* d_pos_start,
+                 int rope_delta,
+                 const int32_t* d_pos3d,
+                 const int32_t* d_rope_delta) {
     if (T <= 0) return;
 
     // 1) Projections: 4-way exact-14-SM-wave fusion (1232=88*14 or 616=44*14 CTAs) for T<=32 FP8!
@@ -3762,18 +3907,22 @@ void qsa_forward(cublasHandle_t cublas,
         k_qsa_prep_fused_smallt<<<T * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 256, 0, stream>>>(
             scratch_qgate, scratch_k, scratch_v, scratch_iqk,
             w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
-            cache, pos_start, T, is_verify, d_pos_start);
+            cache, pos_start, T, is_verify, d_pos_start, rope_delta, d_pos3d, d_rope_delta);
     } else {
         dim3 gq(T, kQsaQHeads), gkv(T, kQsaKVHeads);
         k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(
-            scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start);
+            scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr,
+            pos_start, d_pos_start, rope_delta, d_pos3d, d_rope_delta);
         k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(
-            scratch_k, scratch_v, w.k_norm, cache, pos_start, d_pos_start);
+            scratch_k, scratch_v, w.k_norm, cache,
+            pos_start, d_pos_start, rope_delta, d_pos3d, d_rope_delta);
 
         dim3 giq(T, kIdxQHeads);
-        k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(scratch_iqk, w.idx_q_norm, pos_start, d_pos_start);
+        k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(
+            scratch_iqk, w.idx_q_norm, pos_start, d_pos_start, rope_delta, d_pos3d, d_rope_delta);
         k_qsa_idx_k_compress<<<1, 128, 0, stream>>>(
-            scratch_iqk, w.idx_k_norm, cache, pos_start, T, is_verify, d_pos_start);
+            scratch_iqk, w.idx_k_norm, cache, pos_start, T, is_verify,
+            d_pos_start, rope_delta, d_pos3d, d_rope_delta);
     }
 
     // 4) Indexer Top-512 block selection (static Split-G for T<=8; cuBLAS BF16+SMEM for Prefill!)
@@ -3834,7 +3983,8 @@ void qsa_forward_batch(cublasHandle_t cublas,
                        const int*     pos_starts,
                        int B, int blk,
                        bool is_verify,
-                       cudaStream_t stream) {
+                       cudaStream_t stream,
+                       const int*     rope_deltas) {
     const int T_tot = B * blk;
     if (T_tot <= 0) return;
 
@@ -3853,6 +4003,7 @@ void qsa_forward_batch(cublasHandle_t cublas,
     for (int b = 0; b < B; ++b) {
         QsaLayerCache& cache = *caches[b];
         const int pos0 = pos_starts[b];
+        const int rdelta = rope_deltas ? rope_deltas[b] : 0;
         __nv_bfloat16* qg_b   = scratch_qgate    + (size_t)b * blk * kQsaQGateDim;
         __nv_bfloat16* k_b    = scratch_k        + (size_t)b * blk * kQsaKVDim;
         __nv_bfloat16* v_b    = scratch_v        + (size_t)b * blk * kQsaKVDim;
@@ -3863,12 +4014,12 @@ void qsa_forward_batch(cublasHandle_t cublas,
             k_qsa_prep_fused_smallt<<<blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 256, 0, stream>>>(
                 qg_b, k_b, v_b, iqk_b,
                 w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
-                cache, pos0, blk, is_verify, nullptr);
+                cache, pos0, blk, is_verify, nullptr, rdelta, nullptr, nullptr);
         } else {
-            k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(qg_b, w.q_norm, nullptr, pos0, nullptr);
-            k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(k_b, v_b, w.k_norm, cache, pos0, nullptr);
-            k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(iqk_b, w.idx_q_norm, pos0, nullptr);
-            k_qsa_idx_k_compress<<<1, 128, 0, stream>>>(iqk_b, w.idx_k_norm, cache, pos0, blk, is_verify, nullptr);
+            k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(qg_b, w.q_norm, nullptr, pos0, nullptr, rdelta);
+            k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(k_b, v_b, w.k_norm, cache, pos0, nullptr, rdelta);
+            k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(iqk_b, w.idx_q_norm, pos0, nullptr, rdelta);
+            k_qsa_idx_k_compress<<<1, 128, 0, stream>>>(iqk_b, w.idx_k_norm, cache, pos0, blk, is_verify, nullptr, rdelta);
         }
 
         run_qsa_indexer_topk(cublas, iqk_b, cache.idx_k_comp,
@@ -3956,9 +4107,9 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
     dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false);
 }
 
-void qsa_commit_tail(QsaLayerCache& cache, int pos_start, int n_accept, cudaStream_t stream) {
+void qsa_commit_tail(QsaLayerCache& cache, int pos_start, int n_accept, cudaStream_t stream, int rope_delta) {
     if (n_accept <= 0) return;
-    k_qsa_commit_tail<<<1, 128, 0, stream>>>(cache, pos_start, n_accept);
+    k_qsa_commit_tail<<<1, 128, 0, stream>>>(cache, pos_start, n_accept, rope_delta);
 }
 
 void qsa_commit_tail_batch_meta(const BatchStepMeta* d_meta, int qsa_layer_idx, int B, cudaStream_t stream) {

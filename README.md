@@ -6,8 +6,9 @@ A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine a
 
 - **Zero disk weight conversion**: loads raw Hugging Face Safetensors directly in **`~21.9 s`** (with Layer-1 PLE n-gram embeddings streamed directly from NVMe via `O_DIRECT` + in-RAM cache at **0 VRAM**, overlapped with GPU Layer 0).
 - **Near-ceiling Blackwell `sm_110a` utilization**: native 256-bit `ld/st.global.v8.u32` saturates Thor's LPDDR5X ceiling (**`263.2 GB/s`**), pushing `VERIFY_T8` to **`91.7%`** of hardware bandwidth, **`148–212 tok/s`** single-stream generation, and **`211–331 agg tok/s`** at 4-way concurrency (with **`202 agg tok/s`** under real production `temperature=1.0` sampling via 100% GPU Radix Top-K verification).
-- **Full `4 × 262,144` concurrent context (`1,048,576` total positions)** + **in-slot GPU Prefix Cache** (`49.5×` TTFT speedup on multi-turn 20K+ conversations, `max_logit_diff = 0.00000` bit-exact).
-- **Production OpenAI & Anthropic HTTP Server** (`server.py`): zero PyTorch / zero `transformers` (only `tiktoken` + Python stdlib `asyncio`), `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, streaming multi-`tool_calls`, SSE keepalive heartbeats, instant client-disconnect cancellation, and seamless **Claude Code** compatibility.
+- **Full `4 × 262,144` concurrent context (`1,048,576` total positions)** + **in-slot GPU Prefix Cache** (`49.5×` TTFT speedup on multi-turn 20K+ conversations, `max_logit_diff = 0.00000` bit-exact; content-hash image-aware to prevent same-resolution collisions).
+- **Native Multimodal Vision (`Qwen4` 27L ViT + 2×2 PatchMerger)**: pure CUDA/PTX `sm_110a` BF16 Vision Encoder (`851.77 MiB` VRAM, Blackwell `mma_bf16_m16n8k16` FlashAttention-2 with 0 spills, 3D interleaved `mRoPE` across QSA & 128-dim Indexer, `rope_delta` propagation through Decode/Verify/CUDA Graphs; toggleable via `--no-vision`).
+- **Production OpenAI & Anthropic HTTP Server** (`server.py`): zero PyTorch / zero `transformers` (only `tiktoken`, `Pillow`, `numpy` + Python stdlib `asyncio`), `/v1/chat/completions` (incl. `image_url`), `/v1/messages` (incl. `image` in both `user` and `tool_result`), `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, streaming multi-`tool_calls`, SSE keepalive heartbeats, instant client-disconnect cancellation, and seamless **Claude Code** compatibility (including pasted screenshots & `Read` tool images).
 
 ---
 
@@ -60,7 +61,8 @@ A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine a
 
 | Verification / Production Metric | Measured Result |
 | --- | --- |
-| **`--test-kernels`** (44 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / GPU Radix Top-K / `v8` Commit self-tests) | **44/44 PASS**, 0 compiler warnings, 0 register spills |
+| **`--test-kernels`** (46 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / ViT FlashAttention-2 / GPU Radix Top-K / `v8` Commit self-tests) | **46/46 PASS**, 0 compiler warnings, 0 register spills |
+| **`--test-vision`** (3 real-weight cases vs PyTorch Golden: `224×224`, `512×256`, 2-image batch) | **3/3 PASS** (`cos = 0.99942–0.99967`, `512×256` ViT in `27.9 ms`) |
 | **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** token parity (4/4 slots bit-exact vs solo) |
 | **`--test-prefix-cache`** (6/6: Aligned Tip, Unaligned `pos%4==1`, Anchor retry, Cancel-Resume, Dense-exact) | **`max_logit_diff = 0.00000`**, `cos = 1.00000000` |
 | **20.9K Multi-Turn Prefix Cache TTFT** | `5.44 s → 0.177 s` direct (**`30.7×`**) · `4,847 ms → 98 ms` via gateway (**`49.5×`**) |
@@ -84,7 +86,9 @@ A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine a
 6. **Zero-Overhead Exact Orthogonal LoRA Projection (`src/kernels/hc4.cu`, `src/weights.cu`)**:
    - Exploits $W'x = (I - \alpha B_L B_L^T)(Wx)$ for uniform output-subspace abliteration LoRAs, fusing the FP32 rank-2 projection directly into HC4 residual injection (`416 KiB` VRAM, 0 NVFP4 requantization error, static CUDA Graph compatible).
 7. **vLLM-Grade Continuous-Batching Daemon & HTTP Server (`src/main.cu`, `server.py`)**:
-   - In-slot GPU Prefix Cache checkpoints (2 Tip + 4 Anchor per slot, `1.52 GiB` VRAM) with LRU slot routing; per-step `poll/MSG_PEEK` client-disconnect cancellation; SRPT short-job-first prefill + decode interleaving; 4 s SSE keepalive heartbeats (`: keepalive` / `event: ping`); non-blocking `asyncio.to_thread` tokenization & JSON parsing.
+   - In-slot GPU Prefix Cache checkpoints (2 Tip + 4 Anchor per slot, `1.52 GiB` VRAM) with LRU slot routing and per-image `(span, grid, 64-bit blake2b hash)` tracking; per-step `poll/MSG_PEEK` client-disconnect cancellation; SRPT short-job-first prefill + decode interleaving; 4 s SSE keepalive heartbeats (`: keepalive` / `event: ping`); non-blocking `asyncio.to_thread` tokenization, image preprocessing, & JSON parsing.
+8. **Pure CUDA/PTX Multimodal Vision Encoder & 3D Interleaved mRoPE (`src/kernels/vision.cu`, `src/kernels/qsa.cu`)**:
+   - Loads all 333 BF16 `model.visual.*` tensors (`851.77 MiB`) directly from safetensors; executes `align_corners=True` bilinear `pos_embed`, 2D Axial RoPE (`head_dim=72`), zero-spill `mma_bf16_m16n8k16` FlashAttention-2 with `cu_seqlens` multi-image batching, and 2×2 `PatchMerger`. Text prefill applies interleaved `mRoPE` (`mrope_section=[11,11,10]`) to both QSA Q/K and 128-dim Indexer Q/K (preserving group-start 3D coordinates across compressed K boundaries) and propagates `rope_delta` through all static CUDA Graph decode/verify/commit steps.
 
 ---
 
@@ -104,15 +108,18 @@ pico-thor-qwen4/
 │       ├── hc4.{cuh,cu}       # Fused 4-stream Hyper-Connection + rank-2 subspace ablation
 │       ├── ple.{cuh,cu}       # Layer-1 Per-Layer N-gram Embedding + dilated conv1d
 │       ├── gdn.{cuh,cu}       # Gated DeltaNet: v8 T=1, FP32 WY-8 verify, Chunk-64 WY prefill
-│       ├── qsa.{cuh,cu}       # Qwen Sparse Attention + deterministic BF16 262K indexer
+│       ├── qsa.{cuh,cu}       # Qwen Sparse Attention + deterministic BF16 262K indexer + 3D mRoPE
+│       ├── vision.{cuh,cu}    # 27L BF16 ViT + sm_110a MMA FlashAttention-2 + 2x2 PatchMerger
 │       ├── moe_nvfp4.{cuh,cu} # 256E top-8 NVFP4 MoE (v8 decode, zero-SMEM verify, tcgen05 prefill)
 │       └── dflash2.{cuh,cu}   # 5-layer DFlash2 drafter + Split-14 attention + CandidateSelector
-├── server.py                  # OpenAI & Anthropic async HTTP server (tiktoken + stdlib only)
+├── server.py                  # OpenAI & Anthropic async HTTP server (tiktoken + Pillow + numpy)
 ├── serve-qwen4.sh             # Dual-process supervisor (pico-qwen4 + server.py, wait -n)
 ├── ensure_hugepages.sh        # Pre-start HugePages (42.50 GiB) & journald RAM guard
 ├── install_service.sh         # Idempotent systemd installer for Thor
 ├── scripts/thor_bench.py      # Standardized streaming benchmark harness
-└── requirements.txt           # tiktoken>=0.7.0
+├── scripts/export_vision_golden.py # Export PyTorch vision golden tensors for --test-vision
+├── scripts/test_vision_e2e.py # End-to-end multimodal OpenAI & Anthropic verification suite
+└── requirements.txt           # tiktoken>=0.7.0, Pillow>=10.0.0, numpy>=1.24.0
 ```
 
 ---
@@ -123,7 +130,7 @@ pico-thor-qwen4/
 
 - **Hardware**: NVIDIA DRIVE Thor (`sm_110a`, 64 GiB unified memory recommended for `4 × 262K`)
 - **Toolchain**: CUDA Toolkit 12.8+ / 13.x (`nvcc` supporting `sm_110a`), `g++` (C++20 + OpenMP)
-- **Python**: Python 3.10+ with `tiktoken` (no PyTorch or `transformers` needed):
+- **Python**: Python 3.10+ with `tiktoken`, `Pillow`, and `numpy` (no PyTorch or `transformers` needed):
 
 ```bash
 pip install -r requirements.txt
@@ -150,8 +157,12 @@ huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
 ```bash
 make -j$(nproc)
 
-# 1) Run 44 sm_110a PTX / kernel unit tests (no weights required for core tests)
+# 1) Run 46 sm_110a PTX / kernel unit tests (no weights required for core tests)
 ./build/pico-qwen4 --test-kernels
+
+# 1b) Optional: verify Vision Encoder against PyTorch Golden tensors
+# python3 scripts/export_vision_golden.py --model models/Qwen4-35B-A3B-NVFP4 --out /tmp/vision_golden.bin
+./build/pico-qwen4 --model models/Qwen4-35B-A3B-NVFP4 --test-vision /tmp/vision_golden.bin
 
 # 2) Verify 100% bit-exact greedy parity (DFlash2 ON vs OFF)
 ./build/pico-qwen4 \
@@ -198,7 +209,7 @@ PICO_PORT=8000 \
 ./serve-qwen4.sh
 ```
 
-*(Add `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` to enable the optional LoRA adapter. If your CUDA / Python toolchain lives in a non-standard directory, pass `PICO_EXTRA_PATH`, `PICO_EXTRA_LD_LIBRARY_PATH`, and `PICO_PYTHON`.)*
+*(Add `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` to enable the optional LoRA adapter. Vision is enabled by default using `851.77 MiB` VRAM; pass `PICO_EXTRA_ARGS="--no-vision"` to disable it for text-only deployments, or tune `PICO_MAX_PIXELS` — default `4194304` — to adjust max image resolution. If your CUDA / Python toolchain lives in a non-standard directory, pass `PICO_EXTRA_PATH`, `PICO_EXTRA_LD_LIBRARY_PATH`, and `PICO_PYTHON`.)*
 
 **Production `systemd` service (`qwen4.service` with auto-restart + HugePages guard + 64 MiB journald cap):**
 

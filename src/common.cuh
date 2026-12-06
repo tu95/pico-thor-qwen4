@@ -75,6 +75,27 @@ constexpr int kPleNumShards  = 128;
 constexpr int kPleShardRows  = 1250028;
 constexpr int kEosTokenId    = 248044;
 constexpr int kImEndTokenId  = 248046;
+constexpr int kVisionStartTokenId = 248053;
+constexpr int kVisionEndTokenId   = 248054;
+constexpr int kImageTokenId       = 248056;
+constexpr int kVideoTokenId       = 248057;
+
+// Vision Encoder (Qwen4MoeVisionModel: 27L ViT + 2x2 Merger, BF16)
+constexpr int   kVisLayers     = 27;
+constexpr int   kVisHidden     = 1152;
+constexpr int   kVisHeads      = 16;
+constexpr int   kVisHeadDim    = 72;    // 1152 / 16
+constexpr int   kVisFF         = 4304;
+constexpr int   kVisPatchSize  = 16;
+constexpr int   kVisTempPatch  = 2;
+constexpr int   kVisMergeSize  = 2;
+constexpr int   kVisInChannels = 3;
+constexpr int   kVisPatchDim   = kVisInChannels * kVisTempPatch * kVisPatchSize * kVisPatchSize; // 1536
+constexpr int   kVisPosGrid    = 48;    // sqrt(2304)
+constexpr int   kVisPosEmbeds  = 2304;
+constexpr int   kVisMergeDim   = kVisHidden * kVisMergeSize * kVisMergeSize; // 4608
+constexpr float kVisLnEps      = 1e-6f;
+constexpr float kVisRopeTheta  = 10000.0f;
 
 // DFlash2 Speculative Drafter
 constexpr int kDfLayers      = 5;
@@ -133,6 +154,7 @@ struct QsaLayerCache {
     __nv_bfloat16* idx_k_comp = nullptr;       // [max_ctx/4, 128] BF16
     __nv_bfloat16* idx_k_tail = nullptr;       // [4, 128] BF16
     __nv_bfloat16* idx_k_verify_raw = nullptr; // [8, 128] BF16
+    int32_t*       idx_tail_pos3d = nullptr;   // [3] I32: (t,h,w) of group-start token in idx_k_tail
 };
 
 // Per-request sliding-window BF16 KV ring cache for DFlash2 (5 layers, window=2048, ring_cap=2064)
@@ -148,7 +170,7 @@ struct StepMeta {
     int32_t pos_start;
     int32_t anchor_token;
     float   temperature;
-    int32_t _pad;
+    int32_t rope_delta;
 };
 
 // GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
@@ -160,6 +182,7 @@ struct VerifyResult {
 // Unified device-side batch metadata for 100% static CUDA Graphs across ANY slot permutation (B = 1..4)!
 struct BatchStepMeta {
     int32_t pos_start[kMaxSlots];
+    int32_t rope_delta[kMaxSlots];
     int32_t anchor_token[kMaxSlots];
     int32_t n_commit[kMaxSlots];
     float   temperature[kMaxSlots];

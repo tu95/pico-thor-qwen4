@@ -137,7 +137,36 @@ struct DFlash2Weights {
     DFlash2LayerWeights layers[kDfLayers];
 };
 
-// Owns all GPU weight slabs + PleDiskReader for Qwen4-35B-A3B-NVFP4 (+ optional DFlash2).
+struct VisionBlockWeights {
+    __nv_bfloat16* norm1_w = nullptr; // [1152]
+    __nv_bfloat16* norm1_b = nullptr; // [1152]
+    __nv_bfloat16* norm2_w = nullptr; // [1152]
+    __nv_bfloat16* norm2_b = nullptr; // [1152]
+    __nv_bfloat16* qkv_w   = nullptr; // [3456, 1152]
+    __nv_bfloat16* qkv_b   = nullptr; // [3456]
+    __nv_bfloat16* proj_w  = nullptr; // [1152, 1152]
+    __nv_bfloat16* proj_b  = nullptr; // [1152]
+    __nv_bfloat16* fc1_w   = nullptr; // [4304, 1152]
+    __nv_bfloat16* fc1_b   = nullptr; // [4304]
+    __nv_bfloat16* fc2_w   = nullptr; // [1152, 4304]
+    __nv_bfloat16* fc2_b   = nullptr; // [1152]
+};
+
+struct VisionWeights {
+    bool loaded = false;
+    __nv_bfloat16* patch_proj_w  = nullptr; // [1152, 1536]
+    __nv_bfloat16* patch_proj_b  = nullptr; // [1152]
+    __nv_bfloat16* pos_embed     = nullptr; // [2304, 1152]
+    VisionBlockWeights blocks[kVisLayers];
+    __nv_bfloat16* merger_norm_w = nullptr; // [1152]
+    __nv_bfloat16* merger_norm_b = nullptr; // [1152]
+    __nv_bfloat16* merger_fc1_w  = nullptr; // [4608, 4608]
+    __nv_bfloat16* merger_fc1_b  = nullptr; // [4608]
+    __nv_bfloat16* merger_fc2_w  = nullptr; // [2048, 4608]
+    __nv_bfloat16* merger_fc2_b  = nullptr; // [2048]
+};
+
+// Owns all GPU weight slabs + PleDiskReader for Qwen4-35B-A3B-NVFP4 (+ optional DFlash2 + Vision).
 class ModelWeights {
 public:
     ModelWeights() = default;
@@ -149,13 +178,18 @@ public:
               const std::string& dflash2_dir,
               const std::string& lora_dir,
               DenseDType dense_dtype,
-              std::string& err);
+              std::string& err,
+              bool load_vision = true);
+
+    // Standalone loader for model.visual.* only (works on full model dir OR shard 6 file directly!)
+    bool load_vision_only(const std::string& path, std::string& err);
 
     __nv_bfloat16* embed_tokens = nullptr; // [248320, 2048] BF16
     DenseMat lm_head;                      // [248320, 2048] BF16 or FP8
     HC4Weights final_hc;                   // hyper_connection_mixer (no inject)
     LayerWeights layers[kLayers];
     DFlash2Weights dflash2;
+    VisionWeights vision;
     PleDiskReader ple_disk;
     int ablate_layers_loaded = 0;
 

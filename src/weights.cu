@@ -121,7 +121,8 @@ bool ModelWeights::load(const std::string& target_dir,
                         const std::string& dflash2_dir,
                         const std::string& lora_dir,
                         DenseDType dense_dtype,
-                        std::string& err) {
+                        std::string& err,
+                        bool load_vision) {
     auto t0 = std::chrono::steady_clock::now();
     dense_dtype_ = dense_dtype;
 
@@ -433,6 +434,53 @@ bool ModelWeights::load(const std::string& target_dir,
             }
         }
 
+        // Load optional Vision Encoder (333 BF16 tensors in model.visual.*)
+        if (load_vision && repo.find("model.visual.patch_embed.proj.weight") != nullptr) {
+            const size_t vram_before = vram_bytes_;
+            const std::string vp = "model.visual.";
+            vision.patch_proj_w = load_bf16_raw(vp + "patch_embed.proj.weight", (size_t)kVisHidden * kVisPatchDim);
+            vision.patch_proj_b = load_bf16_raw(vp + "patch_embed.proj.bias",   kVisHidden);
+            vision.pos_embed    = load_bf16_raw(vp + "pos_embed.weight",        (size_t)kVisPosEmbeds * kVisHidden);
+            if (!vision.patch_proj_w || !vision.patch_proj_b || !vision.pos_embed) {
+                cleanup(); return false;
+            }
+            for (int i = 0; i < kVisLayers; ++i) {
+                VisionBlockWeights& vb = vision.blocks[i];
+                const std::string bp = vp + "blocks." + std::to_string(i) + ".";
+                vb.norm1_w = load_bf16_raw(bp + "norm1.weight",         kVisHidden);
+                vb.norm1_b = load_bf16_raw(bp + "norm1.bias",           kVisHidden);
+                vb.norm2_w = load_bf16_raw(bp + "norm2.weight",         kVisHidden);
+                vb.norm2_b = load_bf16_raw(bp + "norm2.bias",           kVisHidden);
+                vb.qkv_w   = load_bf16_raw(bp + "attn.qkv.weight",      (size_t)3 * kVisHidden * kVisHidden);
+                vb.qkv_b   = load_bf16_raw(bp + "attn.qkv.bias",        (size_t)3 * kVisHidden);
+                vb.proj_w  = load_bf16_raw(bp + "attn.proj.weight",     (size_t)kVisHidden * kVisHidden);
+                vb.proj_b  = load_bf16_raw(bp + "attn.proj.bias",       kVisHidden);
+                vb.fc1_w   = load_bf16_raw(bp + "mlp.linear_fc1.weight",(size_t)kVisFF * kVisHidden);
+                vb.fc1_b   = load_bf16_raw(bp + "mlp.linear_fc1.bias",  kVisFF);
+                vb.fc2_w   = load_bf16_raw(bp + "mlp.linear_fc2.weight",(size_t)kVisHidden * kVisFF);
+                vb.fc2_b   = load_bf16_raw(bp + "mlp.linear_fc2.bias",  kVisHidden);
+                if (!vb.norm1_w || !vb.norm1_b || !vb.norm2_w || !vb.norm2_b ||
+                    !vb.qkv_w || !vb.qkv_b || !vb.proj_w || !vb.proj_b ||
+                    !vb.fc1_w || !vb.fc1_b || !vb.fc2_w || !vb.fc2_b) {
+                    cleanup(); return false;
+                }
+            }
+            vision.merger_norm_w = load_bf16_raw(vp + "merger.norm.weight",       kVisHidden);
+            vision.merger_norm_b = load_bf16_raw(vp + "merger.norm.bias",         kVisHidden);
+            vision.merger_fc1_w  = load_bf16_raw(vp + "merger.linear_fc1.weight", (size_t)kVisMergeDim * kVisMergeDim);
+            vision.merger_fc1_b  = load_bf16_raw(vp + "merger.linear_fc1.bias",   kVisMergeDim);
+            vision.merger_fc2_w  = load_bf16_raw(vp + "merger.linear_fc2.weight", (size_t)kHidden * kVisMergeDim);
+            vision.merger_fc2_b  = load_bf16_raw(vp + "merger.linear_fc2.bias",   kHidden);
+            if (!vision.merger_norm_w || !vision.merger_norm_b ||
+                !vision.merger_fc1_w || !vision.merger_fc1_b ||
+                !vision.merger_fc2_w || !vision.merger_fc2_b) {
+                cleanup(); return false;
+            }
+            vision.loaded = true;
+            fprintf(stderr, "[pico-qwen4] Loaded Vision Encoder (27L ViT + Merger, %.2f MiB BF16)\n",
+                    (double)(vram_bytes_ - vram_before) / (double)(1ull << 20));
+        }
+
         // Load optional DFlash2 drafter directly from its raw BF16 safetensors
         if (!dflash2_dir.empty()) {
             SafetensorsRepo df_repo;
@@ -603,11 +651,98 @@ bool ModelWeights::load(const std::string& target_dir,
 
     cleanup();
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, ablate=%dL)\n",
+    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, vision=%s, ablate=%dL)\n",
             sec, (double)vram_bytes_ / (double)(1ull << 30),
             dense_dtype_ == DenseDType::FP8 ? "fp8" : "bf16",
             dflash2.loaded ? "on" : "off",
+            vision.loaded ? "on" : "off",
             ablate_layers_loaded);
+    return true;
+}
+
+bool ModelWeights::load_vision_only(const std::string& path, std::string& err) {
+    auto t0 = std::chrono::steady_clock::now();
+    SafetensorsRepo repo;
+    if (!repo.open(path, err)) return false;
+    if (repo.find("model.visual.patch_embed.proj.weight") == nullptr) {
+        err = "no model.visual.* tensors found in " + path;
+        return false;
+    }
+    FileCache fc(repo.files());
+    constexpr size_t kBounceBytes = 64ull << 20;
+    uint8_t* h_bounce = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&h_bounce, kBounceBytes, cudaHostAllocDefault));
+    auto cleanup = [&]() { if (h_bounce) cudaFreeHost(h_bounce); };
+
+    auto load_bf16_raw = [&](const std::string& name, size_t expected_elems) -> __nv_bfloat16* {
+        const TensorEntry& t = repo.require(name);
+        if ((size_t)t.numel() != expected_elems || t.dtype != DType::BF16) {
+            err = "shape/dtype mismatch for " + name;
+            return nullptr;
+        }
+        auto* p = static_cast<__nv_bfloat16*>(alloc_gpu(t.nbytes));
+        uint64_t rem = t.nbytes, off = 0;
+        while (rem > 0) {
+            size_t chunk = (size_t)std::min<uint64_t>(rem, kBounceBytes);
+            if (!pread_all(fc.fds[t.file_idx], h_bounce, chunk, t.file_offset + off)) {
+                err = "pread failed for " + name;
+                return nullptr;
+            }
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(p) + off, h_bounce, chunk, cudaMemcpyHostToDevice));
+            off += chunk;
+            rem -= chunk;
+        }
+        return p;
+    };
+
+    try {
+        const std::string vp = "model.visual.";
+        vision.patch_proj_w = load_bf16_raw(vp + "patch_embed.proj.weight", (size_t)kVisHidden * kVisPatchDim);
+        vision.patch_proj_b = load_bf16_raw(vp + "patch_embed.proj.bias",   kVisHidden);
+        vision.pos_embed    = load_bf16_raw(vp + "pos_embed.weight",        (size_t)kVisPosEmbeds * kVisHidden);
+        if (!vision.patch_proj_w || !vision.patch_proj_b || !vision.pos_embed) { cleanup(); return false; }
+        for (int i = 0; i < kVisLayers; ++i) {
+            VisionBlockWeights& vb = vision.blocks[i];
+            const std::string bp = vp + "blocks." + std::to_string(i) + ".";
+            vb.norm1_w = load_bf16_raw(bp + "norm1.weight",         kVisHidden);
+            vb.norm1_b = load_bf16_raw(bp + "norm1.bias",           kVisHidden);
+            vb.norm2_w = load_bf16_raw(bp + "norm2.weight",         kVisHidden);
+            vb.norm2_b = load_bf16_raw(bp + "norm2.bias",           kVisHidden);
+            vb.qkv_w   = load_bf16_raw(bp + "attn.qkv.weight",      (size_t)3 * kVisHidden * kVisHidden);
+            vb.qkv_b   = load_bf16_raw(bp + "attn.qkv.bias",        (size_t)3 * kVisHidden);
+            vb.proj_w  = load_bf16_raw(bp + "attn.proj.weight",     (size_t)kVisHidden * kVisHidden);
+            vb.proj_b  = load_bf16_raw(bp + "attn.proj.bias",       kVisHidden);
+            vb.fc1_w   = load_bf16_raw(bp + "mlp.linear_fc1.weight",(size_t)kVisFF * kVisHidden);
+            vb.fc1_b   = load_bf16_raw(bp + "mlp.linear_fc1.bias",  kVisFF);
+            vb.fc2_w   = load_bf16_raw(bp + "mlp.linear_fc2.weight",(size_t)kVisHidden * kVisFF);
+            vb.fc2_b   = load_bf16_raw(bp + "mlp.linear_fc2.bias",  kVisHidden);
+            if (!vb.norm1_w || !vb.norm1_b || !vb.norm2_w || !vb.norm2_b ||
+                !vb.qkv_w || !vb.qkv_b || !vb.proj_w || !vb.proj_b ||
+                !vb.fc1_w || !vb.fc1_b || !vb.fc2_w || !vb.fc2_b) {
+                cleanup(); return false;
+            }
+        }
+        vision.merger_norm_w = load_bf16_raw(vp + "merger.norm.weight",       kVisHidden);
+        vision.merger_norm_b = load_bf16_raw(vp + "merger.norm.bias",         kVisHidden);
+        vision.merger_fc1_w  = load_bf16_raw(vp + "merger.linear_fc1.weight", (size_t)kVisMergeDim * kVisMergeDim);
+        vision.merger_fc1_b  = load_bf16_raw(vp + "merger.linear_fc1.bias",   kVisMergeDim);
+        vision.merger_fc2_w  = load_bf16_raw(vp + "merger.linear_fc2.weight", (size_t)kHidden * kVisMergeDim);
+        vision.merger_fc2_b  = load_bf16_raw(vp + "merger.linear_fc2.bias",   kHidden);
+        if (!vision.merger_norm_w || !vision.merger_norm_b ||
+            !vision.merger_fc1_w || !vision.merger_fc1_b ||
+            !vision.merger_fc2_w || !vision.merger_fc2_b) {
+            cleanup(); return false;
+        }
+        vision.loaded = true;
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        cleanup();
+        return false;
+    }
+    cleanup();
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[pico-qwen4] Loaded Vision-Only weights in %.2fs (%.2f MiB BF16)\n",
+            sec, (double)vram_bytes_ / (double)(1ull << 20));
     return true;
 }
 

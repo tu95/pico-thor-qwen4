@@ -29,11 +29,13 @@ void print_usage(const char* prog) {
         "  --dflash2 DIR          Raw HF Qwen4-35B-A3B-Dflash2 directory (optional)\n"
         "  --lora DIR             Optional abliteration LoRA adapter dir or safetensors file\n"
         "  --no-dflash            Disable DFlash2 speculative decoding\n"
+        "  --no-vision            Skip loading model.visual.* vision encoder weights\n"
         "  --dense-dtype bf16|fp8 Dense projection dtype in VRAM (default: bf16)\n"
         "  --kv-dtype fp8|bf16    QSA KV cache dtype (default: fp8)\n"
         "  --max-slots N          Max concurrent slots 1..4 (default: 4)\n"
         "  --max-context N        Max context per slot (default: 262144)\n"
         "  --test-kernels         Run sm_110a PTX kernel self-tests only\n"
+        "  --test-vision PATH     Verify Vision Encoder BF16 parity vs Golden binary file (loads vision weights only)\n"
         "  --test-prefix-cache    Verify 100%% bit-exact GPU prefix cache (Tip + Anchor + Cancel-Resume)\n"
         "  --test-parity          Verify 100%% greedy token parity DFlash2 ON vs OFF\n"
         "  --test-batch4          Verify 4-way concurrent batched parity & measure agg tok/s\n"
@@ -111,17 +113,172 @@ bool write_all_fd(int fd, const std::string& s) {
     return true;
 }
 
-struct PendingClient {
-    int fd = -1;
-    std::string in_buf;
-};
-
 struct QueuedReq {
     int fd = -1;
     std::string req_id;
     pico::SamplingParams sp;
     std::vector<int32_t> prompt_ids;
+    std::vector<pico::VisionImageInput> images;
+    std::vector<pico::CachedImageSpan> image_spans;
 };
+
+struct PendingClient {
+    int fd = -1;
+    std::string in_buf;
+    bool awaiting_mm_payload = false;
+    size_t expected_payload_bytes = 0;
+    QueuedReq mm_req;
+};
+
+bool parse_mm_meta(const std::string& meta_str, int n_images,
+                   std::vector<pico::VisionImageInput>& out_imgs,
+                   size_t& out_payload_bytes) {
+    out_imgs.clear();
+    out_payload_bytes = 0;
+    if (n_images == 0) return true;
+    if (n_images < 0 || n_images > 64 || meta_str == "-") return false;
+
+    size_t start = 0;
+    for (int i = 0; i < n_images; ++i) {
+        size_t semi = meta_str.find(';', start);
+        std::string part = (semi == std::string::npos) ? meta_str.substr(start) : meta_str.substr(start, semi - start);
+        int gt = 0, gh = 0, gw = 0;
+        unsigned long long hash_v = 0;
+        if (std::sscanf(part.c_str(), "%d,%d,%d,%llx", &gt, &gh, &gw, &hash_v) != 4) return false;
+        if (gt <= 0 || gh <= 0 || gw <= 0 || (gh % pico::kVisMergeSize) != 0 || (gw % pico::kVisMergeSize) != 0) return false;
+        pico::VisionImageInput img;
+        img.grid_t = gt;
+        img.grid_h = gh;
+        img.grid_w = gw;
+        img.content_hash = (uint64_t)hash_v;
+        const size_t n_el = (size_t)gt * gh * gw * pico::kVisPatchDim;
+        out_payload_bytes += n_el * sizeof(uint16_t);
+        out_imgs.push_back(std::move(img));
+        if (semi == std::string::npos) {
+            if (i + 1 != n_images) return false;
+        } else {
+            start = semi + 1;
+        }
+    }
+    return true;
+}
+
+int run_vision_golden_test(const std::string& model_path, const std::string& golden_path) {
+    pico::ModelWeights weights;
+    std::string err;
+    if (!weights.load_vision_only(model_path, err)) {
+        fprintf(stderr, "[test-vision] failed to load vision weights: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::ifstream ifs(golden_path, std::ios::binary);
+    if (!ifs) {
+        fprintf(stderr, "[test-vision] cannot open golden file: %s\n", golden_path.c_str());
+        return 1;
+    }
+    auto read_u32 = [&](uint32_t& v) -> bool {
+        return (bool)ifs.read(reinterpret_cast<char*>(&v), sizeof(v));
+    };
+
+    uint32_t magic = 0, n_cases = 0;
+    if (!read_u32(magic) || magic != 0x50564731u || !read_u32(n_cases)) {
+        fprintf(stderr, "[test-vision] invalid golden magic/header (got 0x%08x)\n", magic);
+        return 1;
+    }
+
+    cublasHandle_t cublas = nullptr;
+    cudaStream_t stream = nullptr;
+    CUBLAS_CHECK(cublasCreate(&cublas));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUBLAS_CHECK(cublasSetStream(cublas, stream));
+
+    auto compare_vec = [](const char* stage, const std::vector<float>& ref, const std::vector<float>& got,
+                          double min_cos) -> bool {
+        if (ref.size() != got.size() || ref.empty()) {
+            fprintf(stderr, "  [FAIL] %s size mismatch ref=%zu got=%zu\n", stage, ref.size(), got.size());
+            return false;
+        }
+        double dot = 0.0, n1 = 0.0, n2 = 0.0, sum_abs = 0.0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i])) {
+                fprintf(stderr, "  [FAIL] %s non-finite value at %zu\n", stage, i);
+                return false;
+            }
+            float d = std::fabs(ref[i] - got[i]);
+            max_abs = std::max(max_abs, d);
+            sum_abs += d;
+            dot += (double)ref[i] * (double)got[i];
+            n1  += (double)ref[i] * (double)ref[i];
+            n2  += (double)got[i] * (double)got[i];
+        }
+        double cos_sim = dot / (std::sqrt(n1 * n2) + 1e-12);
+        double mae = sum_abs / (double)ref.size();
+        bool ok = (cos_sim >= min_cos);
+        fprintf(stderr, "  [%s] %-16s | cos=%.6f  mae=%.5f  max_abs=%.5f  (n=%zu)\n",
+                ok ? "PASS" : "FAIL", stage, cos_sim, mae, max_abs, ref.size());
+        return ok;
+    };
+
+    bool all_ok = true;
+    for (uint32_t ci = 0; ci < n_cases; ++ci) {
+        uint32_t name_len = 0, n_images = 0, tot_patches = 0, tot_merged = 0;
+        if (!read_u32(name_len)) { all_ok = false; break; }
+        std::string cname(name_len, '\0');
+        ifs.read(cname.data(), name_len);
+        if (!read_u32(n_images)) { all_ok = false; break; }
+
+        std::vector<pico::VisionImageInput> imgs(n_images);
+        for (uint32_t ii = 0; ii < n_images; ++ii) {
+            int32_t thw[3];
+            ifs.read(reinterpret_cast<char*>(thw), sizeof(thw));
+            imgs[ii].grid_t = thw[0];
+            imgs[ii].grid_h = thw[1];
+            imgs[ii].grid_w = thw[2];
+        }
+        if (!read_u32(tot_patches) || !read_u32(tot_merged)) { all_ok = false; break; }
+
+        for (uint32_t ii = 0; ii < n_images; ++ii) {
+            size_t n_el = (size_t)imgs[ii].num_patches() * pico::kVisPatchDim;
+            imgs[ii].pixel_values_bf16.resize(n_el);
+            ifs.read(reinterpret_cast<char*>(imgs[ii].pixel_values_bf16.data()),
+                     (std::streamsize)(n_el * sizeof(uint16_t)));
+        }
+
+        std::vector<float> ref_patch((size_t)tot_patches * pico::kVisHidden);
+        std::vector<float> ref_blk0((size_t)tot_patches * pico::kVisHidden);
+        std::vector<float> ref_merged((size_t)tot_merged * pico::kHidden);
+        ifs.read(reinterpret_cast<char*>(ref_patch.data()), (std::streamsize)(ref_patch.size() * sizeof(float)));
+        ifs.read(reinterpret_cast<char*>(ref_blk0.data()), (std::streamsize)(ref_blk0.size() * sizeof(float)));
+        ifs.read(reinterpret_cast<char*>(ref_merged.data()), (std::streamsize)(ref_merged.size() * sizeof(float)));
+        if (!ifs) {
+            fprintf(stderr, "[test-vision] truncated golden file at case %u (%s)\n", ci, cname.c_str());
+            all_ok = false;
+            break;
+        }
+
+        pico::GpuBuf d_out;
+        pico::VisionDebugOutputs dbg;
+        auto t0 = std::chrono::steady_clock::now();
+        bool ran = pico::vision_encode_images(cublas, weights.vision, imgs, d_out, stream, &dbg);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[test-vision] Case %u/%u '%s': imgs=%u patches=%u merged=%u time=%.1fms\n",
+                ci + 1, n_cases, cname.c_str(), n_images, tot_patches, tot_merged, ms);
+        if (!ran) {
+            all_ok = false;
+            continue;
+        }
+        bool ok1 = compare_vec("after_patch_pos", ref_patch, dbg.after_patch_pos, 0.9999);
+        bool ok2 = compare_vec("after_block0",    ref_blk0,  dbg.after_block0,    0.9995);
+        bool ok3 = compare_vec("merged_out",      ref_merged, dbg.merged_out,     0.9990);
+        if (!ok1 || !ok2 || !ok3) all_ok = false;
+    }
+
+    cublasDestroy(cublas);
+    cudaStreamDestroy(stream);
+    fprintf(stderr, "[test-vision] %s\n", all_ok ? "ALL CASES PASS" : "FAILED");
+    return all_ok ? 0 : 2;
+}
 
 struct RunningJob {
     int fd = -1;
@@ -193,52 +350,125 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         break;
                     }
                 }
-                size_t nl = c.in_buf.find('\n');
-                if (nl != std::string::npos) {
-                    std::string line = c.in_buf.substr(0, nl);
-                    if (!line.empty() && line.back() == '\r') line.pop_back();
-                    if (line == "PING") {
-                        write_all_fd(c.fd, "PONG\n");
-                        ::close(c.fd);
-                        c.fd = -1;
-                    } else if (line.rfind("REQ ", 0) == 0) {
-                        std::istringstream iss(line.substr(4));
-                        QueuedReq qr;
-                        std::string stop_csv, prompt_csv;
-                        if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
-                                  >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv)) {
-                            write_all_fd(c.fd, "ERR bad_request\n");
+                if (!c.awaiting_mm_payload) {
+                    size_t nl = c.in_buf.find('\n');
+                    if (nl != std::string::npos) {
+                        std::string line = c.in_buf.substr(0, nl);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        c.in_buf.erase(0, nl + 1);
+                        if (line == "PING") {
+                            write_all_fd(c.fd, "PONG\n");
                             ::close(c.fd);
                             c.fd = -1;
-                        } else {
-                            if (stop_csv != "-") qr.sp.stop_token_ids = parse_csv_ids(stop_csv);
-                            qr.prompt_ids = parse_csv_ids(prompt_csv);
-                            if (qr.prompt_ids.empty()) {
-                                write_all_fd(c.fd, "ERR empty_prompt\n");
-                                ::close(c.fd);
-                                c.fd = -1;
-                            } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
-                                char ebuf[160];
-                                int n = std::snprintf(ebuf, sizeof(ebuf),
-                                                      "ERR context_length_exceeded prompt=%zu max_context=%d\n",
-                                                      qr.prompt_ids.size(), eng.config().max_context - ctx_margin);
-                                write_all_fd(c.fd, std::string(ebuf, (size_t)n));
+                        } else if (line.rfind("REQ ", 0) == 0) {
+                            std::istringstream iss(line.substr(4));
+                            QueuedReq qr;
+                            std::string stop_csv, prompt_csv;
+                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv)) {
+                                write_all_fd(c.fd, "ERR bad_request\n");
                                 ::close(c.fd);
                                 c.fd = -1;
                             } else {
-                                qr.fd = c.fd;
-                                c.fd = -1; // ownership transferred to queue
-                                queue.push_back(std::move(qr));
+                                if (stop_csv != "-") qr.sp.stop_token_ids = parse_csv_ids(stop_csv);
+                                qr.prompt_ids = parse_csv_ids(prompt_csv);
+                                if (qr.prompt_ids.empty()) {
+                                    write_all_fd(c.fd, "ERR empty_prompt\n");
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
+                                    char ebuf[160];
+                                    int n = std::snprintf(ebuf, sizeof(ebuf),
+                                                          "ERR context_length_exceeded prompt=%zu max_context=%d\n",
+                                                          qr.prompt_ids.size(), eng.config().max_context - ctx_margin);
+                                    write_all_fd(c.fd, std::string(ebuf, (size_t)n));
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else {
+                                    qr.fd = c.fd;
+                                    c.fd = -1; // ownership transferred to queue
+                                    queue.push_back(std::move(qr));
+                                }
                             }
+                        } else if (line.rfind("REQ_MM ", 0) == 0) {
+                            std::istringstream iss(line.substr(7));
+                            QueuedReq qr;
+                            std::string stop_csv, meta_str, prompt_csv;
+                            int n_images = 0;
+                            size_t payload_bytes = 0;
+                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv
+                                      >> n_images >> meta_str >> prompt_csv) ||
+                                !parse_mm_meta(meta_str, n_images, qr.images, payload_bytes)) {
+                                write_all_fd(c.fd, "ERR bad_mm_request\n");
+                                ::close(c.fd);
+                                c.fd = -1;
+                            } else if (n_images > 0 && !eng.weights().vision.loaded) {
+                                write_all_fd(c.fd, "ERR vision_not_loaded\n");
+                                ::close(c.fd);
+                                c.fd = -1;
+                            } else {
+                                if (stop_csv != "-") qr.sp.stop_token_ids = parse_csv_ids(stop_csv);
+                                qr.prompt_ids = parse_csv_ids(prompt_csv);
+                                if (qr.prompt_ids.empty()) {
+                                    write_all_fd(c.fd, "ERR empty_prompt\n");
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
+                                    char ebuf[160];
+                                    int n = std::snprintf(ebuf, sizeof(ebuf),
+                                                          "ERR context_length_exceeded prompt=%zu max_context=%d\n",
+                                                          qr.prompt_ids.size(), eng.config().max_context - ctx_margin);
+                                    write_all_fd(c.fd, std::string(ebuf, (size_t)n));
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else {
+                                    std::vector<int32_t> tmp_p3d, tmp_idx, tmp_rd;
+                                    std::string lerr;
+                                    if (n_images > 0 &&
+                                        !pico::Engine::build_multimodal_layout(qr.prompt_ids, qr.images,
+                                                                               tmp_p3d, tmp_idx, tmp_rd,
+                                                                               qr.image_spans, lerr)) {
+                                        write_all_fd(c.fd, "ERR bad_mm_layout " + lerr + "\n");
+                                        ::close(c.fd);
+                                        c.fd = -1;
+                                    } else {
+                                        c.awaiting_mm_payload = true;
+                                        c.expected_payload_bytes = payload_bytes;
+                                        c.mm_req = std::move(qr);
+                                    }
+                                }
+                            }
+                        } else {
+                            write_all_fd(c.fd, "ERR unknown_cmd\n");
+                            ::close(c.fd);
+                            c.fd = -1;
                         }
-                    } else {
-                        write_all_fd(c.fd, "ERR unknown_cmd\n");
+                    } else if (eof) {
                         ::close(c.fd);
                         c.fd = -1;
                     }
-                } else if (eof) {
-                    ::close(c.fd);
-                    c.fd = -1;
+                }
+                if (c.fd >= 0 && c.awaiting_mm_payload) {
+                    if (c.in_buf.size() >= c.expected_payload_bytes) {
+                        size_t off = 0;
+                        for (auto& img : c.mm_req.images) {
+                            size_t n_el = (size_t)img.num_patches() * pico::kVisPatchDim;
+                            size_t n_b  = n_el * sizeof(uint16_t);
+                            img.pixel_values_bf16.resize(n_el);
+                            std::memcpy(img.pixel_values_bf16.data(), c.in_buf.data() + off, n_b);
+                            off += n_b;
+                        }
+                        c.in_buf.clear();
+                        c.in_buf.shrink_to_fit();
+                        c.mm_req.fd = c.fd;
+                        c.fd = -1;
+                        c.awaiting_mm_payload = false;
+                        queue.push_back(std::move(c.mm_req));
+                    } else if (eof) {
+                        ::close(c.fd);
+                        c.fd = -1;
+                    }
                 }
             }
             for (size_t i = 0; i < pending.size(); ) {
@@ -314,7 +544,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
         while (!queue.empty() && (int)running.size() < eng.config().max_slots) {
             QueuedReq qr = std::move(queue.front());
             queue.pop_front();
-            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids);
+            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids, qr.image_spans.empty() ? nullptr : &qr.image_spans);
             if (sid < 0) {
                 queue.push_front(std::move(qr));
                 break;
@@ -324,7 +554,8 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
             job->fd = qr.fd;
             job->req_id = std::move(qr.req_id);
             job->sess.prompt_ids = std::move(qr.prompt_ids);
-            job->sess.params = std::move(qr.sp);
+            job->sess.images     = std::move(qr.images);
+            job->sess.params     = std::move(qr.sp);
             RunningJob* raw_job = job.get();
             job->sess.on_token = [raw_job](int32_t tok) -> bool {
                 char buf[128];
@@ -406,6 +637,7 @@ int main(int argc, char** argv) {
     std::string prompt_csv;
     std::string prompt_file;
     std::string serve_sock;
+    std::string test_vision_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -417,6 +649,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2")     cfg.dflash2_dir = need("--dflash2");
         else if (a == "--lora")        cfg.lora_dir = need("--lora");
         else if (a == "--no-dflash")   cfg.enable_dflash = false;
+        else if (a == "--no-vision")   cfg.enable_vision = false;
         else if (a == "--dense-dtype") {
             std::string v = need("--dense-dtype");
             cfg.dense_dtype = (v == "fp8") ? pico::DenseDType::FP8 : pico::DenseDType::BF16;
@@ -427,6 +660,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-slots")    cfg.max_slots = std::stoi(need("--max-slots"));
         else if (a == "--max-context")  cfg.max_context = std::stoi(need("--max-context"));
         else if (a == "--test-kernels") test_kernels = true;
+        else if (a == "--test-vision")  test_vision_path = need("--test-vision");
         else if (a == "--test-prefix-cache") test_prefix = true;
         else if (a == "--test-parity")  test_parity = true;
         else if (a == "--test-batch4")  test_batch4 = true;
@@ -447,6 +681,10 @@ int main(int argc, char** argv) {
     if (cfg.target_dir.empty()) {
         print_usage(argv[0]);
         return 1;
+    }
+
+    if (!test_vision_path.empty()) {
+        return run_vision_golden_test(cfg.target_dir, test_vision_path);
     }
 
     pico::Engine eng;

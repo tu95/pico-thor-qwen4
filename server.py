@@ -9,27 +9,221 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import importlib.util
+import io
 import json
+import math
 import os
 import re
 import socket
+import struct
 import sys
 import time
+import urllib.request
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from PIL import Image, ImageOps
 import tiktoken
 
 # Official Qwen4 special token IDs (from tokenizer_config.json)
-TOK_ENDOFTEXT = 248044
-TOK_IM_START  = 248045
-TOK_IM_END    = 248046
-TOK_TOOL_O    = 248058
-TOK_TOOL_C    = 248059
-TOK_THINK_O   = 248068
-TOK_THINK_C   = 248069
+TOK_ENDOFTEXT   = 248044
+TOK_IM_START    = 248045
+TOK_IM_END      = 248046
+TOK_VISION_S    = 248053
+TOK_VISION_E    = 248054
+TOK_IMAGE_PAD   = 248056
+TOK_VIDEO_PAD   = 248057
+TOK_TOOL_O      = 248058
+TOK_TOOL_C      = 248059
+TOK_THINK_O     = 248068
+TOK_THINK_C     = 248069
+
+VIS_PATCH_SIZE      = 16
+VIS_MERGE_SIZE      = 2
+VIS_TEMPORAL_PATCH  = 2
+VIS_FACTOR          = VIS_PATCH_SIZE * VIS_MERGE_SIZE  # 32
+VIS_DEFAULT_MIN_PX  = 65536
+VIS_DEFAULT_MAX_PX  = int(os.environ.get("PICO_MAX_PIXELS", "4194304"))  # 4M px = 4096 visual tokens (up to 16.7M)
+
+
+@dataclass
+class PreprocessedImage:
+    grid_t: int
+    grid_h: int
+    grid_w: int
+    content_hash: str   # 16 hex chars (64-bit)
+    pixel_bf16: bytes   # [grid_t * grid_h * grid_w, 1536] little-endian uint16 BF16
+
+    @property
+    def num_merged_tokens(self) -> int:
+        return (self.grid_t * self.grid_h * self.grid_w) // (VIS_MERGE_SIZE * VIS_MERGE_SIZE)
+
+
+def qwen4_smart_resize(
+    height: int,
+    width: int,
+    factor: int = VIS_FACTOR,
+    min_pixels: int = VIS_DEFAULT_MIN_PX,
+    max_pixels: int = VIS_DEFAULT_MAX_PX,
+) -> tuple[int, int]:
+    """Exact match to transformers Qwen2VLImageProcessor smart_resize (factor=32)."""
+    if min(height, width) <= 0:
+        raise ValueError(f"invalid image dimensions: {width}x{height}")
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(f"aspect ratio must be <= 200, got {max(height, width) / min(height, width):.1f}")
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return h_bar, w_bar
+
+
+def _f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+    """Exact IEEE round-to-nearest-even FP32 -> BF16 uint16 bytes."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = f32.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    rounded = u32 + np.uint32(0x7FFF) + lsb
+    bf16 = (rounded >> np.uint32(16)).astype(np.uint16)
+    return bf16.tobytes()
+
+
+def _load_image_bytes(source: Any) -> bytes:
+    """Decode image bytes from OpenAI image_url (data URI / http(s)) or Anthropic source dict."""
+    if isinstance(source, dict):
+        if "url" in source:
+            source = source["url"]
+        elif source.get("type") == "base64" and "data" in source:
+            try:
+                return base64.b64decode(source["data"], validate=False)
+            except Exception as e:
+                raise InvalidRequestError(f"invalid base64 image data: {e}") from e
+        elif source.get("type") == "url" and "url" in source:
+            source = source["url"]
+    if not isinstance(source, str) or not source:
+        raise InvalidRequestError("unsupported image source format")
+    if source.startswith("data:"):
+        comma = source.find(",")
+        if comma < 0:
+            raise InvalidRequestError("malformed data URI for image")
+        try:
+            return base64.b64decode(source[comma + 1 :], validate=False)
+        except Exception as e:
+            raise InvalidRequestError(f"invalid base64 data URI: {e}") from e
+    if source.startswith(("http://", "https://")):
+        try:
+            req = urllib.request.Request(source, headers={"User-Agent": "pico-thor-qwen4/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.read()
+        except Exception as e:
+            raise InvalidRequestError(f"failed to fetch image URL: {e}") from e
+    if os.environ.get("PICO_ALLOW_LOCAL_IMAGES") == "1":
+        path_str = source[7:] if source.startswith("file://") else source
+        p = Path(path_str)
+        if p.is_file():
+            return p.read_bytes()
+    # Fallback: raw base64 string without data: prefix
+    try:
+        return base64.b64decode(source, validate=False)
+    except Exception as e:
+        raise InvalidRequestError(f"invalid image payload: {e}") from e
+
+
+def preprocess_qwen4_image(
+    source: Any,
+    min_pixels: int = VIS_DEFAULT_MIN_PX,
+    max_pixels: int = VIS_DEFAULT_MAX_PX,
+) -> PreprocessedImage:
+    """Pure PIL+NumPy image preprocessor matching Qwen2VLImageProcessorFast 1:1."""
+    raw_bytes = _load_image_bytes(source)
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            orig_w, orig_h = im.size
+            h_bar, w_bar = qwen4_smart_resize(orig_h, orig_w, VIS_FACTOR, min_pixels, max_pixels)
+            if (w_bar, h_bar) != (orig_w, orig_h):
+                im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+            # [H, W, 3] -> [3, H, W], rescale 1/255, normalize mean=0.5 std=0.5
+            arr = np.asarray(im, dtype=np.float32) * (1.0 / 255.0)
+            arr = (arr - 0.5) * 2.0
+            chw = np.transpose(arr, (2, 0, 1))
+    except InvalidRequestError:
+        raise
+    except Exception as e:
+        raise InvalidRequestError(f"failed to decode image: {e}") from e
+
+    grid_h = h_bar // VIS_PATCH_SIZE
+    grid_w = w_bar // VIS_PATCH_SIZE
+    # Block-major patchify matching Qwen2VLImageProcessor.patchify:
+    # [C, gh/2, 2, 16, gw/2, 2, 16] -> [gh/2, gw/2, 2, 2, C, 16, 16] -> dup temporal=2 -> [gh*gw, 1536]
+    patches = chw.reshape(
+        3,
+        grid_h // VIS_MERGE_SIZE,
+        VIS_MERGE_SIZE,
+        VIS_PATCH_SIZE,
+        grid_w // VIS_MERGE_SIZE,
+        VIS_MERGE_SIZE,
+        VIS_PATCH_SIZE,
+    )
+    patches = patches.transpose(1, 4, 2, 5, 0, 3, 6)  # [gh/2, gw/2, 2, 2, 3, 16, 16]
+    patches = np.repeat(patches[:, :, :, :, :, None, :, :], VIS_TEMPORAL_PATCH, axis=5)
+    flat = patches.reshape(grid_h * grid_w, 3 * VIS_TEMPORAL_PATCH * VIS_PATCH_SIZE * VIS_PATCH_SIZE)
+    px_bytes = _f32_to_bf16_bytes(flat)
+    h64 = hashlib.blake2b(px_bytes + struct.pack("<iii", 1, grid_h, grid_w), digest_size=8).hexdigest()
+    return PreprocessedImage(grid_t=1, grid_h=grid_h, grid_w=grid_w, content_hash=h64, pixel_bf16=px_bytes)
+
+
+def extract_images_from_messages(
+    messages: list[dict],
+    min_pixels: int = VIS_DEFAULT_MIN_PX,
+    max_pixels: int = VIS_DEFAULT_MAX_PX,
+) -> list[PreprocessedImage]:
+    """Harvest and preprocess images in exact rendering order matching encoding_qwen4.py."""
+    out: list[PreprocessedImage] = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url":
+                out.append(preprocess_qwen4_image(part.get("image_url"), min_pixels, max_pixels))
+            elif ptype == "image":
+                src = part.get("source") or part.get("image") or part.get("image_url") or part.get("url") or part.get("path")
+                out.append(preprocess_qwen4_image(src, min_pixels, max_pixels))
+    return out
+
+
+def expand_image_pad_tokens(raw_ids: list[int], images: list[PreprocessedImage]) -> list[int]:
+    """Expand each single <|image_pad|> placeholder in token space to mh * mw tokens (preserves anti-injection)."""
+    if not images:
+        return raw_ids
+    expanded: list[int] = []
+    img_i = 0
+    for tid in raw_ids:
+        if tid == TOK_IMAGE_PAD:
+            if img_i >= len(images):
+                raise ValueError("more <|image_pad|> placeholders than images in messages")
+            expanded.extend([TOK_IMAGE_PAD] * images[img_i].num_merged_tokens)
+            img_i += 1
+        else:
+            expanded.append(tid)
+    if img_i != len(images):
+        raise ValueError(f"image count mismatch: rendered {img_i} placeholders for {len(images)} images")
+    return expanded
 
 QWEN4_PAT_STR = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
@@ -136,6 +330,10 @@ class ContextLengthError(ValueError):
     """Raised when prompt length exceeds engine max_context."""
 
 
+class InvalidRequestError(ValueError):
+    """Raised on malformed client inputs (e.g. invalid image data)."""
+
+
 def _opt_float(val: Any, default: float) -> float:
     if val is None:
         return default
@@ -210,13 +408,21 @@ class PicoEngineClient:
         stop_ids: list[int],
         cancel_event: asyncio.Event | None = None,
         keepalive_sec: float = 4.0,
+        images: list[PreprocessedImage] | None = None,
     ):
         req_id = uuid.uuid4().hex[:12]
 
         def _build_cmd() -> bytes:
             stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
             prompt_csv = ",".join(map(str, prompt_ids))
-            return f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
+            if not images:
+                return f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
+            meta = ";".join(f"{im.grid_t},{im.grid_h},{im.grid_w},{im.content_hash}" for im in images)
+            hdr = (
+                f"REQ_MM {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} "
+                f"{stop_csv} {len(images)} {meta} {prompt_csv}\n"
+            ).encode("ascii")
+            return b"".join([hdr] + [im.pixel_bf16 for im in images])
 
         cmd_bytes = await asyncio.to_thread(_build_cmd)
         if cancel_event is not None and cancel_event.is_set():
@@ -353,8 +559,20 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
                 entry["tool_calls"] = tcalls
             msgs.append(entry)
         else:
-            # user message may contain text and/or tool_result blocks
-            user_texts = []
+            # user message may contain text, image (Claude Code pasted screenshots!), and/or tool_result blocks
+            def _anth_img_to_openai(blk: dict[str, Any]) -> dict[str, Any] | None:
+                src = blk.get("source")
+                if not isinstance(src, dict):
+                    return None
+                if src.get("type") == "base64" and src.get("data"):
+                    mt = src.get("media_type") or "image/png"
+                    return {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{src['data']}"}}
+                if src.get("type") == "url" and src.get("url"):
+                    return {"type": "image_url", "image_url": {"url": src["url"]}}
+                return None
+
+            user_parts: list[dict[str, Any]] = []
+            has_user_img = False
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
@@ -362,18 +580,44 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
                 if bt == "tool_result":
                     rc = blk.get("content", "")
                     if isinstance(rc, list):
-                        rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
+                        tool_parts: list[dict[str, Any]] = []
+                        tool_has_img = False
+                        for x in rc:
+                            if not isinstance(x, dict):
+                                continue
+                            xt = x.get("type")
+                            if xt == "text":
+                                tool_parts.append({"type": "text", "text": x.get("text", "")})
+                            elif xt == "image":
+                                conv = _anth_img_to_openai(x)
+                                if conv is not None:
+                                    tool_parts.append(conv)
+                                    tool_has_img = True
+                        if tool_has_img:
+                            tool_content: Any = tool_parts
+                        else:
+                            tool_content = "\n".join(p["text"] for p in tool_parts)
+                    else:
+                        tool_content = str(rc)
                     msgs.append(
                         {
                             "role": "tool",
                             "tool_call_id": blk.get("tool_use_id", ""),
-                            "content": str(rc),
+                            "content": tool_content,
                         }
                     )
                 elif bt == "text":
-                    user_texts.append(blk.get("text", ""))
-            if user_texts:
-                msgs.append({"role": "user", "content": "".join(user_texts)})
+                    user_parts.append({"type": "text", "text": blk.get("text", "")})
+                elif bt == "image":
+                    conv = _anth_img_to_openai(blk)
+                    if conv is not None:
+                        user_parts.append(conv)
+                        has_user_img = True
+            if user_parts:
+                if has_user_img:
+                    msgs.append({"role": "user", "content": user_parts})
+                else:
+                    msgs.append({"role": "user", "content": "".join(p["text"] for p in user_parts)})
 
     tools_out = None
     if body.get("tools"):
@@ -563,12 +807,12 @@ class PicoHttpServer:
             elif method == "POST" and path == "/v1/messages/count_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = anthropic_to_openai_messages(body)
-                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+                prompt_ids, _ = await asyncio.to_thread(self.render_prompt, messages, tools, body)
                 await self.send_json(writer, 200, {"input_tokens": len(prompt_ids)})
             elif method == "POST" and path == "/v1/responses/input_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = responses_input_to_openai_messages(body)
-                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+                prompt_ids, _ = await asyncio.to_thread(self.render_prompt, messages, tools, body)
                 await self.send_json(writer, 200, {"object": "response.input_tokens", "input_tokens": len(prompt_ids)})
             else:
                 await self.send_json(writer, 404, {"error": f"not found: {method} {path}"})
@@ -581,6 +825,16 @@ class PicoHttpServer:
                         writer,
                         400,
                         {"error": {"message": str(e), "type": "invalid_request_error", "code": "context_length_exceeded"}},
+                    )
+                except Exception:
+                    pass
+        except (InvalidRequestError, json.JSONDecodeError) as e:
+            if not sse_started:
+                try:
+                    await self.send_json(
+                        writer,
+                        400,
+                        {"error": {"message": str(e), "type": "invalid_request_error"}},
                     )
                 except Exception:
                     pass
@@ -642,7 +896,9 @@ class PicoHttpServer:
         }
         return alias.get(s)
 
-    def render_prompt(self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]) -> list[int]:
+    def render_prompt(
+        self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]
+    ) -> tuple[list[int], list[PreprocessedImage]]:
         enable_thinking = body.get("enable_thinking")
         chat_kw = body.get("chat_template_kwargs") or {}
         if enable_thinking is None and "enable_thinking" in chat_kw:
@@ -696,14 +952,17 @@ class PicoHttpServer:
         else:
             reasoning_effort = None
 
+        images = extract_images_from_messages(messages)
         enc = self.enc_mod.Qwen4ChatEncoder(self.tok)
-        return enc.render_tokens(
+        raw_ids = enc.render_tokens(
             messages,
             tools,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
         )
+        prompt_ids = expand_image_pad_tokens(raw_ids, images)
+        return prompt_ids, images
 
     def _validate_prompt_len(self, prompt_ids: list[int]):
         max_prompt = self.max_context - 8
@@ -724,7 +983,7 @@ class PicoHttpServer:
         t0 = time.perf_counter()
         messages = body.get("messages") or []
         tools = body.get("tools")
-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        prompt_ids, images = await asyncio.to_thread(self.render_prompt, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
 
         raw_max = body.get("max_completion_tokens")
@@ -754,7 +1013,7 @@ class PicoHttpServer:
 
             async for ev, payload in self.engine.stream_generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-                cancel_event=cancel_event, keepalive_sec=4.0,
+                cancel_event=cancel_event, keepalive_sec=4.0, images=images,
             ):
                 if ev == "keepalive":
                     await self._send_sse_keepalive(writer)
@@ -852,7 +1111,7 @@ class PicoHttpServer:
         end_stats = {}
         async for ev, payload in self.engine.stream_generate(
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-            cancel_event=cancel_event, keepalive_sec=0.0,
+            cancel_event=cancel_event, keepalive_sec=0.0, images=images,
         ):
             if ev == "tok":
                 gen_ids.append(payload)
@@ -981,7 +1240,7 @@ class PicoHttpServer:
     ) -> bool:
         t0 = time.perf_counter()
         messages, tools = anthropic_to_openai_messages(body)
-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        prompt_ids, images = await asyncio.to_thread(self.render_prompt, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
 
         max_tokens = max(1, _opt_int(body.get("max_tokens"), 4096))
@@ -1000,7 +1259,7 @@ class PicoHttpServer:
             end_stats: dict[str, Any] = {}
             async for ev, payload in self.engine.stream_generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-                cancel_event=cancel_event, keepalive_sec=0.0,
+                cancel_event=cancel_event, keepalive_sec=0.0, images=images,
             ):
                 if ev == "tok":
                     gen_ids.append(payload)
@@ -1106,7 +1365,7 @@ class PicoHttpServer:
 
         async for ev, payload in self.engine.stream_generate(
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-            cancel_event=cancel_event, keepalive_sec=4.0,
+            cancel_event=cancel_event, keepalive_sec=4.0, images=images,
         ):
             if ev == "keepalive":
                 await send_ev("ping", {"type": "ping"})
