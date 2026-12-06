@@ -99,12 +99,18 @@ public:
 
     float weight_scale() const { return weight_scale_; }
     int64_t shard_rows() const { return shard_rows_; }
+    size_t cache_bytes() const { return cache_data_.size(); }
 
 private:
     struct ShardLoc {
         int fd_idx = -1;
         uint64_t file_offset = 0; // byte offset of shard_i.weight[0,0] in its safetensors file
     };
+
+    bool cache_probe(int64_t global_row, uint8_t out_fp8[128]) const;
+    void cache_insert(int64_t global_row, const uint8_t fp8[128], bool is_demand) const;
+    void backfill_page_to_cache(int64_t shard_id, uint64_t aligned_off, size_t valid_len,
+                                const uint8_t* bounce, int64_t demand_row) const;
 
     std::vector<int> fds_;
     std::vector<bool> fd_direct_;
@@ -117,11 +123,14 @@ private:
     float weight_scale_ = 1.0f;
     uint16_t fp8_to_bf16_lut_[256] = {};
 
-    // Fixed-size 64 MiB userspace direct-mapped FP8 row cache (zero OS page cache bloat!)
-    static constexpr size_t kCacheSlots   = 1ull << 19; // 524,288 rows * 128 B = 64 MiB
-    static constexpr size_t kCacheStripes = 256;
-    mutable std::vector<int64_t> cache_tags_;
-    mutable std::vector<uint8_t> cache_data_;
+    // Configurable 2-way set-associative userspace FP8 row cache (default 2048 MiB via PICO_PLE_CACHE_MB;
+    // zero OS page cache bloat + 4 KiB full-page 32-row non-polluting neighbor backfill!)
+    static constexpr size_t kCacheWays    = 2;
+    static constexpr size_t kCacheStripes = 1024;
+    size_t cache_sets_ = 0;               // power of 2 (0 = disabled)
+    mutable std::vector<int64_t> cache_tags_;   // [cache_sets_ * 2]
+    mutable std::vector<uint8_t> cache_lru_;    // [cache_sets_] (0 or 1 = MRU way)
+    mutable std::vector<uint8_t> cache_data_;   // [cache_sets_ * 2 * 128]
     mutable std::atomic_flag cache_locks_[kCacheStripes] = {};
 };
 
