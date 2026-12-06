@@ -2691,7 +2691,11 @@ void moe_forward(cublasHandle_t cublas,
     k_moe_router_topk8<<<T, 256, 0, stream>>>(ws.router_logits, ws.topk_ids, ws.topk_weights);
 
     // 2) Dispatch optimal sm_110a NVFP4 Routed MoE + Shared Expert path!
-    if (T >= 64 && shared_big_ws != nullptr && ws.h_meta_pinned != nullptr) {
+    //    Note: tcgen05 prefill uses cudaEventSynchronize for dynamic expert counts (illegal during CUDA Graph capture);
+    //    guard T > 64 && !capturing so B=1..8 x blk=1..8 (T <= 64) stays 100% static-CUDA-Graph safe!
+    cudaStreamCaptureStatus cs_cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cs_cap) == cudaSuccess && cs_cap != cudaStreamCaptureStatusNone);
+    if (T > 64 && !capturing && shared_big_ws != nullptr && ws.h_meta_pinned != nullptr) {
         // Blackwell 5th-Gen tcgen05 Native NVFP4 (336 TFLOPS) + overlapped Shared Expert + zero-atomic combine!
         run_moe_prefill_tcgen05_nvfp4(cublas, w, ws, x_in, fp8_scratch, true, out, shared_big_ws, T, stream);
         return;
@@ -2728,8 +2732,8 @@ void moe_forward(cublasHandle_t cublas,
         ws.topk_ids, ws.topk_weights, ws.exp_cur, ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, n_pairs);
 
     const int max_act = std::min(kExperts, n_pairs);
-    if (T <= 32) {
-        // Zero-SMEM Zero-Atomic uint4 Tensor Core MMA (single-pass weight reuse for T = 2..32!)
+    if (T <= 64) {
+        // Zero-SMEM Zero-Atomic uint4 Tensor Core MMA (single-pass weight reuse for T = 2..64!)
         __half* inter_f16 = reinterpret_cast<__half*>(ws.inter);
         const int n_u4 = T * (kHidden / 8);
         k_bf16_to_f16_clamped_u4<<<(n_u4 + 255) / 256, 256, 0, stream>>>(x_in, ws.x_f16, n_u4);

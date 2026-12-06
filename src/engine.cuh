@@ -1,5 +1,5 @@
 #pragma once
-// pico-thor-qwen4 Inference Engine: continuous batching (up to 4 slots, up to 262K ctx),
+// pico-thor-qwen4 Inference Engine: continuous batching (up to 8 slots, up to 262K ctx),
 // direct HF safetensors, exact GDN/QSA/PLE/HC4/NVFP4 MoE, and overlapped DFlash2 speculation!
 
 #include "common.cuh"
@@ -290,6 +290,9 @@ private:
 
     EngineConfig cfg_;
     ModelWeights weights_;
+    int          slot_tip_ckpts_    = kSlotTipCkpts;
+    int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
+    int          slot_total_ckpts_  = kSlotTotalCkpts;
     uint64_t     cache_lru_clock_ = 1;
 
     cublasHandle_t cublas_main_ = nullptr;

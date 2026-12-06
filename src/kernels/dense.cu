@@ -3714,22 +3714,32 @@ void lt_warmup_prefill_plans() {
     m.ensure_init();
     // Pre-cache all common Blackwell tcgen05 FP8 dense & QSA sparse plans (eliminates cold first-request JIT!)
     const int dense_shapes[][3] = {
+        {64,   8192, 256},  // hc.up (B=8, blk=8 CUDA Graph!)
         {2048, 8192, 256},  // hc.up (2048)
         {4096, 8192, 256},  // hc.up (4096)
+        {64,   8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj (B=8, blk=8)
         {2048, 8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj
         {4096, 8192, 2048},
+        {64,   4096, 2048}, // gdn.in_proj_z (B=8, blk=8)
         {2048, 4096, 2048}, // gdn.in_proj_z
         {4096, 4096, 2048},
         {2048, 512,  2048}, // qsa.k_proj, qsa.v_proj (shared pre-quantized FP8 X!)
         {4096, 512,  2048},
         {2048, 640,  2048}, // qsa.idx_qk_proj (shared pre-quantized FP8 X!)
         {4096, 640,  2048},
+        {64,   2048, 4096}, // gdn.out_proj, qsa.o_proj (B=8, blk=8)
         {2048, 2048, 4096}, // gdn.out_proj, qsa.o_proj
         {4096, 2048, 4096},
+        {64,   8192, 1024}, // ple.key_proj (B=8, blk=8)
         {2048, 8192, 1024}, // ple.key_proj
         {4096, 8192, 1024},
+        {64,   2048, 1024}, // ple.value_proj (B=8, blk=8)
         {2048, 2048, 1024}, // ple.value_proj
         {4096, 2048, 1024},
+        {64,   2048, 2048}, // dflash2.q_proj, o_proj (B=8, blk=8)
+        {64,   6144, 2048}, // dflash2.gate_proj, up_proj (B=8, blk=8)
+        {64,   2048, 6144}, // dflash2.down_proj (B=8, blk=8)
+        {64,   2048, 10240}, // dflash2.fc (B=8, blk=8)
         {2048, 2048, 10240}, // dflash2.fc
         {4096, 2048, 10240},
     };

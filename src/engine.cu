@@ -213,9 +213,14 @@ Engine::~Engine() {
 bool Engine::init(const EngineConfig& cfg, std::string& err) {
     cfg_ = cfg;
     if (cfg_.max_slots < 1 || cfg_.max_slots > kMaxSlots) {
-        err = "max_slots must be in 1..4";
+        err = "max_slots must be in 1..8";
         return false;
     }
+    // For >4 slots (e.g., true 8 x 262K static allocation on 64 GB Thor), use 1 Tip + 1 Anchor per slot
+    // (saves 2.00 GiB GPU VRAM vs 2 Tip + 4 Anchor with zero KV precision loss and full Tip+Anchor prefix caching!).
+    slot_tip_ckpts_    = (cfg_.max_slots > 4) ? 1 : kSlotTipCkpts;
+    slot_anchor_ckpts_ = (cfg_.max_slots > 4) ? 1 : kSlotAnchorCkpts;
+    slot_total_ckpts_  = slot_tip_ckpts_ + slot_anchor_ckpts_;
     if (cfg_.max_context < 1024 || (cfg_.max_context % 4) != 0) {
         err = "max_context must be >= 1024 and divisible by 4";
         return false;
@@ -293,11 +298,11 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         }
         sl.pen_ids.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
         sl.pen_freqs.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
-        // Pre-allocate in-slot GPU prefix cache checkpoints (2 Tip with DFlash2 ring + 4 Anchor without ring)
-        for (int c = 0; c < kSlotTotalCkpts; ++c) {
+        // Pre-allocate in-slot GPU prefix cache checkpoints (Tip with DFlash2 ring + Anchor without ring)
+        for (int c = 0; c < slot_total_ckpts_; ++c) {
             PrefixCheckpoint& ck = sl.ckpts[c];
             ck.pos = 0;
-            ck.has_df_ring = (c < kSlotTipCkpts) && weights_.dflash2.loaded;
+            ck.has_df_ring = (c < slot_tip_ckpts_) && weights_.dflash2.loaded;
             ck.df_ring_populated = false;
             ck.gdn_S.alloc(sl.gdn_S.bytes);
             ck.gdn_conv.alloc(sl.gdn_conv.bytes);
@@ -518,9 +523,10 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
 
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[pico-qwen4] Engine ready: %d slots x %d ctx (kv=%s, slots=%.2f GiB), GPU free=%.2f / %.2f GiB\n",
+    fprintf(stderr, "[pico-qwen4] Engine ready: %d slots x %d ctx (kv=%s, ckpts=%d+%d, slots=%.2f GiB), GPU free=%.2f / %.2f GiB\n",
             cfg_.max_slots, cfg_.max_context,
             cfg_.kv_dtype == KvDType::FP8 ? "fp8" : "bf16",
+            slot_tip_ckpts_, slot_anchor_ckpts_,
             (double)total_slot_vram / (double)(1ull << 30),
             (double)free_b / (double)(1ull << 30),
             (double)total_b / (double)(1ull << 30));
@@ -1878,7 +1884,7 @@ int Engine::find_best_checkpoint(const SlotState& slot, const std::vector<int32_
 
     int best_idx = -1;
     int best_pos = 0;
-    for (int c = 0; c < kSlotTotalCkpts; ++c) {
+    for (int c = 0; c < slot_total_ckpts_; ++c) {
         const PrefixCheckpoint& ck = slot.ckpts[c];
         if (ck.pos <= 0 || ck.pos > lcp) continue;
         if (use_df2) {
@@ -1895,39 +1901,39 @@ int Engine::find_best_checkpoint(const SlotState& slot, const std::vector<int32_
 }
 
 int Engine::pick_tip_ckpt_slot(const SlotState& slot) const {
-    for (int c = 0; c < kSlotTipCkpts; ++c) {
+    for (int c = 0; c < slot_tip_ckpts_; ++c) {
         if (slot.ckpts[c].pos == 0) return c;
     }
     int best = 0;
-    for (int c = 1; c < kSlotTipCkpts; ++c) {
+    for (int c = 1; c < slot_tip_ckpts_; ++c) {
         if (slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
     }
     return best;
 }
 
 int Engine::pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const {
-    for (int c = kSlotTipCkpts; c < kSlotTotalCkpts; ++c) {
+    for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
         if (slot.ckpts[c].pos == new_pos) return c;
     }
-    for (int c = kSlotTipCkpts; c < kSlotTotalCkpts; ++c) {
+    for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
         if (slot.ckpts[c].pos == 0) return c;
     }
     // Keep anchor 0 sticky when it marks an early system+tools prefix (8K..32K); rotate remaining anchors LRU!
-    const int sticky = kSlotTipCkpts;
-    const bool protect_sticky = (kSlotAnchorCkpts >= 2 &&
+    const int sticky = slot_tip_ckpts_;
+    const bool protect_sticky = (slot_anchor_ckpts_ >= 2 &&
                                  slot.ckpts[sticky].pos >= 8192 &&
                                  slot.ckpts[sticky].pos <= 32768 &&
                                  new_pos > 32768);
-    int start_c = protect_sticky ? (kSlotTipCkpts + 1) : kSlotTipCkpts;
+    int start_c = protect_sticky ? (slot_tip_ckpts_ + 1) : slot_tip_ckpts_;
     int best = start_c;
-    for (int c = start_c + 1; c < kSlotTotalCkpts; ++c) {
+    for (int c = start_c + 1; c < slot_total_ckpts_; ++c) {
         if (slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
     }
     return best;
 }
 
 void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from) {
-    if (ckpt_idx < 0 || ckpt_idx >= kSlotTotalCkpts || pos <= 0) return;
+    if (ckpt_idx < 0 || ckpt_idx >= slot_total_ckpts_ || pos <= 0) return;
     PrefixCheckpoint& ck = slot.ckpts[ckpt_idx];
     CUDA_CHECK(cudaMemcpyAsync(ck.gdn_S.ptr, slot.gdn_S.ptr, slot.gdn_S.bytes,
                                cudaMemcpyDeviceToDevice, stream_main_));
@@ -2003,7 +2009,7 @@ int Engine::alloc_slot() {
 
 int Engine::slot_max_ckpt_pos(const SlotState& slot) const {
     int mp = 0;
-    for (int c = 0; c < kSlotTotalCkpts; ++c) {
+    for (int c = 0; c < slot_total_ckpts_; ++c) {
         if (slot.ckpts[c].pos > mp) mp = slot.ckpts[c].pos;
     }
     return mp;
@@ -2012,7 +2018,7 @@ int Engine::slot_max_ckpt_pos(const SlotState& slot) const {
 void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring) {
     const PrefixCheckpoint& ck = src.ckpts[ckpt_idx];
     const int pos = ck.pos;
-    for (int c = 0; c < kSlotTotalCkpts; ++c) {
+    for (int c = 0; c < slot_total_ckpts_; ++c) {
         dst.ckpts[c].pos = 0;
         dst.ckpts[c].df_ring_populated = false;
         dst.ckpts[c].df_valid_from = 0;
@@ -2207,7 +2213,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
         const int restore_pos = slot.ckpts[ck_idx].pos;
         const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - restore_pos) < kDfWindow);
         // Invalidate any checkpoints strictly beyond restore_pos before overwriting qsa_cache[restore_pos..]
-        for (int c = 0; c < kSlotTotalCkpts; ++c) {
+        for (int c = 0; c < slot_total_ckpts_; ++c) {
             if (slot.ckpts[c].pos > restore_pos) {
                 slot.ckpts[c].pos = 0;
                 slot.ckpts[c].df_ring_populated = false;
@@ -2238,7 +2244,7 @@ void Engine::cancel_session(ActiveSession& s) {
         SlotState& slot = slots_[s.slot_id];
         if ((int)slot.cached_tokens.size() == s.prefill_off) {
             bool has_recent = false;
-            for (int c = 0; c < kSlotTotalCkpts; ++c) {
+            for (int c = 0; c < slot_total_ckpts_; ++c) {
                 if (slot.ckpts[c].pos > 0 && s.prefill_off - slot.ckpts[c].pos < 4096 &&
                     slot.ckpts[c].pos <= s.prefill_off) {
                     has_recent = true;
@@ -2307,7 +2313,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         // Save lightweight GPU Anchor checkpoint (0.45ms D2D) at pre-tail boundary or every 16K tokens!
         const int rem = L - s.prefill_off;
         int max_ck_pos = 0;
-        for (int c = 0; c < kSlotTotalCkpts; ++c) {
+        for (int c = 0; c < slot_total_ckpts_; ++c) {
             if (slot.ckpts[c].pos <= s.prefill_off && slot.ckpts[c].pos > max_ck_pos) {
                 max_ck_pos = slot.ckpts[c].pos;
             }
@@ -4216,26 +4222,25 @@ void Engine::run_profile(int prefill_len) {
         double g_dec1 = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_decode1_[0][1], stream_main_)); }, 10);
         fprintf(stderr, "[profile] CUDA_GRAPH_B1 DECODE_T1=%5.2fms (%.1f tok/s)\n", g_dec1, 1000.0 / g_dec1);
 
-        // 2) True B=4 (T=4) per-operator breakdown + CUDA Graph wall-clock (when max_slots >= 4)
-        if (cfg_.max_slots >= 4) {
-            int sids[4] = {0, 1, 2, 3};
-            int pos4[4] = {prefill_len, prefill_len, prefill_len, prefill_len};
-            int32_t tok4[4] = {101, 202, 303, 404};
-            for (int b = 0; b < 4; ++b) {
+        // 2) True B=4 & B=8 per-operator breakdown + CUDA Graph wall-clock!
+        auto profile_batch_pure = [&](int Bp) {
+            int sids[kMaxSlots] = {};
+            int32_t toks[kMaxSlots] = {};
+            for (int b = 0; b < Bp; ++b) {
+                sids[b] = b;
+                toks[b] = 101 + b * 101;
                 slots_[b].reset(stream_main_);
                 slots_[b].qsa_kv_pool.zero(stream_main_);
-                h_batch_meta_->pos_start[b] = pos4[b];
+                h_batch_meta_->pos_start[b] = prefill_len;
                 h_batch_meta_->greedy[b] = 1;
             }
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
-            fill_batch_meta_pointers(*h_batch_meta_, 4, sids);
-            clear_batch_penalties(4);
+            fill_batch_meta_pointers(*h_batch_meta_, Bp, sids);
+            clear_batch_penalties(Bp);
 
-            // Warmup B=4 blk=1 graph
-            launch_target_batch_graph(4, sids, tok4, 1, true, true);
+            launch_target_batch_graph(Bp, sids, toks, 1, true, true);
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
-            // Per-operator breakdown at B=4, blk=1 (T_tot=4)
             const BatchStepMeta* dm = d_batch_meta_.as<BatchStepMeta>();
             double ms_embed = 0, ms_ple = 0, ms_hc4 = 0, ms_gdn = 0, ms_qsa = 0, ms_moe = 0, ms_lm = 0;
             auto mark0 = [&]() { CUDA_CHECK(cudaEventRecord(e0, stream_main_)); };
@@ -4245,7 +4250,7 @@ void Engine::run_profile(int prefill_len) {
                 acc += ev_ms(e0, e1);
             };
             mark0();
-            embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(), ws_hyper_.as<__nv_bfloat16>(), 4, true, stream_main_);
+            embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(), ws_hyper_.as<__nv_bfloat16>(), Bp, true, stream_main_);
             mark1(ms_embed);
             bool attn_mixed_ready = false;
             for (int l = 0; l < kLayers; ++l) {
@@ -4256,7 +4261,7 @@ void Engine::run_profile(int prefill_len) {
                                            ws_hyper_.as<__nv_bfloat16>(), dm,
                                            ws_ple_key_.as<__nv_bfloat16>(), ws_ple_val_.as<__nv_bfloat16>(),
                                            ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_.as<__nv_bfloat16>(),
-                                           fp8_scr, 4, 1, true, stream_main_);
+                                           fp8_scr, Bp, 1, true, stream_main_);
                     mark1(ms_ple);
                     attn_mixed_ready = false;
                 }
@@ -4264,7 +4269,7 @@ void Engine::run_profile(int prefill_len) {
                     mark0();
                     hc4_mix(cublas_main_, lw.attn_hc, ws_hyper_.as<__nv_bfloat16>(), ws_mixed_.as<__nv_bfloat16>(),
                             ws_inject_w_.as<float>(), ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(),
-                            ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, 4, stream_main_, false);
+                            ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, Bp, stream_main_, false);
                     mark1(ms_hc4);
                 }
                 if (!lw.is_qsa) {
@@ -4273,7 +4278,7 @@ void Engine::run_profile(int prefill_len) {
                                            dm, gdn_idx_of(l), ws_gdn_qkv_raw_.as<__nv_bfloat16>(), ws_gdn_qkv_act_.as<__nv_bfloat16>(),
                                            ws_gdn_z_.as<__nv_bfloat16>(), ws_gdn_a_.as<float>(), ws_gdn_b_.as<float>(),
                                            ws_gdn_outv_.as<__nv_bfloat16>(), fp8_scr, ws_shared_big_.ptr,
-                                           4, 1, true, stream_main_);
+                                           Bp, 1, true, stream_main_);
                     mark1(ms_gdn);
                 } else {
                     mark0();
@@ -4283,18 +4288,18 @@ void Engine::run_profile(int prefill_len) {
                                            ws_qsa_v_.as<__nv_bfloat16>(), ws_qsa_iqk_.as<__nv_bfloat16>(),
                                            ws_qsa_attn_.as<__nv_bfloat16>(), ws_shared_big_.ptr,
                                            ws_qsa_topk_.as<int32_t>(), ws_qsa_split_o_.as<float>(),
-                                           ws_qsa_split_ml_.as<float>(), fp8_scr, 4, 1, false, stream_main_);
+                                           ws_qsa_split_ml_.as<float>(), fp8_scr, Bp, 1, false, stream_main_);
                     mark1(ms_qsa);
                 }
                 mark0();
                 hc4_inject_and_mix(cublas_main_, lw.mlp_hc, ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
                                    ws_mixed_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(),
                                    ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(),
-                                   ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, 4, stream_main_, nullptr);
+                                   ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, Bp, stream_main_, nullptr);
                 mark1(ms_hc4);
                 mark0();
                 moe_forward(cublas_main_, lw.moe, moe_ws_, ws_mixed_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
-                            fp8_scr, ws_shared_big_.ptr, 4, stream_main_);
+                            fp8_scr, ws_shared_big_.ptr, Bp, stream_main_);
                 mark1(ms_moe);
                 mark0();
                 if (l + 1 < kLayers && !weights_.layers[l + 1].has_ple) {
@@ -4302,11 +4307,11 @@ void Engine::run_profile(int prefill_len) {
                                        ws_block_out_.as<__nv_bfloat16>(), ws_mixed_.as<__nv_bfloat16>(),
                                        ws_inject_w_.as<float>(), ws_hc_xn_.as<__nv_bfloat16>(),
                                        ws_hc_down_.as<__nv_bfloat16>(), ws_hc_up_.as<__nv_bfloat16>(),
-                                       fp8_scr, 4, stream_main_, nullptr);
+                                       fp8_scr, Bp, stream_main_, nullptr);
                     attn_mixed_ready = true;
                 } else {
                     hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
-                                   ws_inject_w_.as<float>(), 4, stream_main_);
+                                   ws_inject_w_.as<float>(), Bp, stream_main_);
                     attn_mixed_ready = false;
                 }
                 mark1(ms_hc4);
@@ -4314,24 +4319,27 @@ void Engine::run_profile(int prefill_len) {
             mark0();
             hc4_mix(cublas_main_, weights_.final_hc, ws_hyper_.as<__nv_bfloat16>(), ws_mixed_.as<__nv_bfloat16>(), nullptr,
                     ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(), ws_hc_up_.as<__nv_bfloat16>(),
-                    fp8_scr, 4, stream_main_);
+                    fp8_scr, Bp, stream_main_);
             lm_head_f32(cublas_main_, weights_.lm_head, ws_mixed_.as<__nv_bfloat16>(), ws_logits_f32_.as<float>(),
-                        4, fp8_scr, stream_main_);
-            argmax_rows_f32(ws_logits_f32_.as<float>(), ws_argmax_out_.as<int32_t>(), 4, kVocab, stream_main_);
+                        Bp, fp8_scr, stream_main_);
+            argmax_rows_f32(ws_logits_f32_.as<float>(), ws_argmax_out_.as<int32_t>(), Bp, kVocab, stream_main_);
             mark1(ms_lm);
-            double b4_tot = ms_embed + ms_ple + ms_hc4 + ms_gdn + ms_qsa + ms_moe + ms_lm;
+            double tot = ms_embed + ms_ple + ms_hc4 + ms_gdn + ms_qsa + ms_moe + ms_lm;
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "BATCH%d_T%d", Bp, Bp);
             fprintf(stderr,
                 "[profile] %-14s T=%4d | GPU=%6.2fms (%5.0f agg) | embed=%4.2f PLE=%4.2f HC4=%5.2f GDN30=%6.2f QSA10=%5.2f MoE40=%6.2f LM=%5.2f\n",
-                "BATCH4_T4", 4, b4_tot, 4000.0 / std::max(b4_tot, 1e-6),
+                lbl, Bp, tot, (double)Bp * 1000.0 / std::max(tot, 1e-6),
                 ms_embed, ms_ple, ms_hc4, ms_gdn, ms_qsa, ms_moe, ms_lm);
 
-            // End-to-end static CUDA Graph B=4, blk=1 wall-clock latency (10 iters)!
-            double g_b4 = bench_graph([&]() {
-                launch_target_batch_graph(4, sids, tok4, 1, true, true);
+            double g_bp = bench_graph([&]() {
+                launch_target_batch_graph(Bp, sids, toks, 1, true, true);
             }, 10);
-            fprintf(stderr, "[profile] CUDA_GRAPH_B4 DECODE_T4=%5.2fms (%.1f agg tok/s, %.1f/slot)\n",
-                    g_b4, 4000.0 / g_b4, 1000.0 / g_b4);
-        }
+            fprintf(stderr, "[profile] CUDA_GRAPH_B%d DECODE_T%d=%5.2fms (%.1f agg tok/s, %.1f/slot)\n",
+                    Bp, Bp, g_bp, (double)Bp * 1000.0 / g_bp, 1000.0 / g_bp);
+        };
+        if (cfg_.max_slots >= 4) profile_batch_pure(4);
+        if (cfg_.max_slots >= 8) profile_batch_pure(8);
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));
     }
@@ -4398,21 +4406,24 @@ void Engine::run_profile(int prefill_len) {
             "[profile] CUDA_GRAPH    DECODE_T1=%5.2fms (%.1f tok/s) | VERIFY_T8=%5.2fms | DFlash2_draft7=%5.2fms | VERIFY+DRAFT=%5.2fms\n",
             g_dec1, 1000.0 / g_dec1, g_ver8, g_df7, g_ver8 + g_df7);
 
-        // Measure Unified Split Static CUDA Graphs for B=1 and B=4 (P0+P1+P2)!
-        if (cfg_.max_slots >= 4) {
-            int sids[4] = {0, 1, 2, 3};
-            int pstarts[4] = {prefill_len + 1, prefill_len + 1, prefill_len + 1, prefill_len + 1};
-            int ncoms[4] = {4, 4, 4, 4};
-            int32_t vflat[4 * kDfBlock];
-            for (int i = 0; i < 4 * kDfBlock; ++i) vflat[i] = 100 + (i * 37) % 1000;
-            for (int s = 1; s < 4; ++s) {
-                slots_[s].reset(stream_main_);
-                slots_[s].qsa_kv_pool.zero(stream_main_);
-                slots_[s].df_ring.ctx_len = prefill_len + 4;
+        // Measure Unified Split Static CUDA Graphs for B=4 and B=8!
+        auto profile_batch_spec = [&](int Bp) {
+            int sids[kMaxSlots] = {}, pstarts[kMaxSlots] = {}, ncoms[kMaxSlots] = {};
+            int32_t vflat[kMaxSlots * kDfBlock] = {};
+            for (int i = 0; i < Bp * kDfBlock; ++i) vflat[i] = 100 + (i * 37) % 1000;
+            for (int s = 0; s < Bp; ++s) {
+                sids[s] = s;
+                pstarts[s] = prefill_len + 1;
+                ncoms[s] = 4;
+                if (s > 0) {
+                    slots_[s].reset(stream_main_);
+                    slots_[s].qsa_kv_pool.zero(stream_main_);
+                    slots_[s].df_ring.ctx_len = prefill_len + 4;
+                }
             }
-            fill_batch_meta_pointers(*h_batch_meta_, 4, sids);
+            fill_batch_meta_pointers(*h_batch_meta_, Bp, sids);
             h_batch_meta_->max_top_k = 20;
-            for (int b = 0; b < 4; ++b) {
+            for (int b = 0; b < Bp; ++b) {
                 h_batch_meta_->pos_start[b]    = prefill_len + 1;
                 h_batch_meta_->anchor_token[b] = 100 + b;
                 h_batch_meta_->temperature[b]  = 1.0f;
@@ -4422,40 +4433,41 @@ void Engine::run_profile(int prefill_len) {
                 for (int k = 0; k < kDfDrafts; ++k) h_batch_meta_->df_u[b][k] = 0.5f;
                 for (int k = 0; k < kDfBlock;  ++k) { h_batch_meta_->u_acc[b][k] = 0.5f; h_batch_meta_->u_res[b][k] = 0.5f; }
             }
-            // Capture all Batch-4 graphs cleanly
-            launch_target_batch_graph(4, sids, vflat, 1, true,  true);
-            launch_target_batch_graph(4, sids, vflat, 4, false, true);
-            launch_target_batch_graph(4, sids, vflat, 6, false, true);
-            launch_target_batch_graph(4, sids, vflat, 8, false, true);
-            launch_target_batch_graph(4, sids, vflat, 8, false, false); // stochastic GPU Radix verify!
-            launch_df2_draft_batch_graph(4, 4);
-            launch_df2_draft_batch_graph(4, 6);
-            launch_df2_draft_batch_graph(4, 8);
-            commit_verify_states_batch_meta(4, sids, pstarts, ncoms, 8, stream_main_);
+            launch_target_batch_graph(Bp, sids, vflat, 1, true,  true);
+            launch_target_batch_graph(Bp, sids, vflat, 4, false, true);
+            launch_target_batch_graph(Bp, sids, vflat, 6, false, true);
+            launch_target_batch_graph(Bp, sids, vflat, 8, false, true);
+            launch_target_batch_graph(Bp, sids, vflat, 8, false, false);
+            launch_df2_draft_batch_graph(Bp, 4);
+            launch_df2_draft_batch_graph(Bp, 6);
+            launch_df2_draft_batch_graph(Bp, 8);
+            commit_verify_states_batch_meta(Bp, sids, pstarts, ncoms, 8, stream_main_);
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
             auto bench_split = [&](int bi, int ui, int gi) {
                 return bench_graph([&]() {
-                    CUDA_CHECK(cudaGraphLaunch(graph_fwd_l0_[3][bi][ui], stream_main_));
-                    CUDA_CHECK(cudaGraphLaunch(graph_fwd_l1_39_[3][bi][ui][gi], stream_main_));
+                    CUDA_CHECK(cudaGraphLaunch(graph_fwd_l0_[Bp - 1][bi][ui], stream_main_));
+                    CUDA_CHECK(cudaGraphLaunch(graph_fwd_l1_39_[Bp - 1][bi][ui][gi], stream_main_));
                 }, 5);
             };
-            double b4_d1   = bench_split(0, 1, 1);
-            double b4_v4   = bench_split(1, 0, 1);
-            double b4_v6   = bench_split(2, 0, 1);
-            double b4_v8g  = bench_split(3, 0, 1);
-            double b4_v8s  = bench_split(3, 0, 0);
-            double b4_df4  = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[3][0], stream_main_)); }, 5);
-            double b4_df6  = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[3][1], stream_main_)); }, 5);
-            double b4_df8  = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[3][2], stream_main_)); }, 5);
-            double b4_com  = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit_batch_[3][2], stream_main_)); }, 5);
+            double bd1  = bench_split(0, 1, 1);
+            double bv4  = bench_split(1, 0, 1);
+            double bv6  = bench_split(2, 0, 1);
+            double bv8g = bench_split(3, 0, 1);
+            double bv8s = bench_split(3, 0, 0);
+            double bdf4 = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[Bp - 1][0], stream_main_)); }, 5);
+            double bdf6 = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[Bp - 1][1], stream_main_)); }, 5);
+            double bdf8 = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_df2_batch_[Bp - 1][2], stream_main_)); }, 5);
+            double bcom = bench_graph([&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit_batch_[Bp - 1][2], stream_main_)); }, 5);
             fprintf(stderr,
-                "[profile] BATCH4_GRAPH  DEC1(T=4)=%5.2fms (%.0f agg) | VER4(T=16)=%5.2f+DF4=%4.2f=%5.2fms | VER6(T=24)=%5.2f+DF6=%4.2f=%5.2fms\n",
-                b4_d1, 4000.0 / b4_d1, b4_v4, b4_df4, b4_v4 + b4_df4, b4_v6, b4_df6, b4_v6 + b4_df6);
+                "[profile] BATCH%d_GRAPH  DEC1(T=%d)=%5.2fms (%.0f agg) | VER4(T=%d)=%5.2f+DF4=%4.2f=%5.2fms | VER6(T=%d)=%5.2f+DF6=%4.2f=%5.2fms\n",
+                Bp, Bp, bd1, (double)Bp * 1000.0 / bd1, Bp * 4, bv4, bdf4, bv4 + bdf4, Bp * 6, bv6, bdf6, bv6 + bdf6);
             fprintf(stderr,
-                "[profile] BATCH4_GRAPH  VER8_G(T=32)=%5.2fms | VER8_STOCH(T=32)=%5.2fms (+%.2fms GPU topk) | DF8=%4.2fms | COMMIT4=%4.2fms\n",
-                b4_v8g, b4_v8s, b4_v8s - b4_v8g, b4_df8, b4_com);
-        }
+                "[profile] BATCH%d_GRAPH  VER8_G(T=%d)=%5.2fms | VER8_STOCH(T=%d)=%5.2fms (+%.2fms GPU topk) | DF8=%4.2fms | COMMIT%d=%4.2fms\n",
+                Bp, Bp * 8, bv8g, Bp * 8, bv8s, bv8s - bv8g, bdf8, Bp, bcom);
+        };
+        if (cfg_.max_slots >= 4) profile_batch_spec(4);
+        if (cfg_.max_slots >= 8) profile_batch_spec(8);
 
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));

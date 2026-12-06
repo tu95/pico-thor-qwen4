@@ -31,12 +31,13 @@ void print_usage(const char* prog) {
         "  --no-dflash            Disable DFlash2 speculative decoding\n"
         "  --dense-dtype bf16|fp8 Dense projection dtype in VRAM (default: bf16)\n"
         "  --kv-dtype fp8|bf16    QSA KV cache dtype (default: fp8)\n"
-        "  --max-slots N          Max concurrent slots 1..4 (default: 4)\n"
+        "  --max-slots N          Max concurrent slots 1..8 (default: 4)\n"
         "  --max-context N        Max context per slot (default: 262144)\n"
         "  --test-kernels         Run sm_110a PTX kernel self-tests only\n"
         "  --test-prefix-cache    Verify 100%% bit-exact GPU prefix cache (Tip + Anchor + Cancel-Resume)\n"
         "  --test-parity          Verify 100%% greedy token parity DFlash2 ON vs OFF\n"
         "  --test-batch4          Verify 4-way concurrent batched parity & measure agg tok/s\n"
+        "  --test-batch8          Verify 8-way concurrent batched parity & measure agg tok/s\n"
         "  --profile              Print per-component CUDA event timing breakdown (prefill/T=1/T=8/DFlash2)\n"
         "  --prompt-ids CSV       Comma-separated prompt token IDs for --bench / --test-parity\n"
         "  --prompt-file PATH     File containing comma-separated prompt token IDs (for 24K-150K prompts)\n"
@@ -468,6 +469,7 @@ int main(int argc, char** argv) {
     bool test_prefix  = false;
     bool test_parity  = false;
     bool test_batch4  = false;
+    bool test_batch8  = false;
     bool do_bench     = false;
     bool do_profile   = false;
     int max_tokens    = 128;
@@ -498,6 +500,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-prefix-cache") test_prefix = true;
         else if (a == "--test-parity")  test_parity = true;
         else if (a == "--test-batch4")  test_batch4 = true;
+        else if (a == "--test-batch8")  test_batch8 = true;
         else if (a == "--profile")      do_profile = true;
         else if (a == "--bench")        do_bench = true;
         else if (a == "--max-tokens")   max_tokens = std::stoi(need("--max-tokens"));
@@ -583,13 +586,16 @@ int main(int argc, char** argv) {
         return pass ? 0 : 2;
     }
 
-    if (test_batch4) {
+    if (test_batch4 || test_batch8) {
+        const int NB = test_batch8 ? 8 : 4;
+        const char* tag = test_batch8 ? "batch8" : "batch4";
         if (std::getenv("PICO_BATCH_BLK") == nullptr) {
-            ::setenv("PICO_BATCH_BLK", "8", 0);
-            fprintf(stderr, "[batch4] PICO_BATCH_BLK unset -> defaulting to blk=8 for same-geometry 4/4 bit-exact verification (override via PICO_BATCH_BLK=auto|1|4|8)\n");
+            ::setenv("PICO_BATCH_BLK", eng.config().enable_dflash ? "8" : "1", 0);
+            fprintf(stderr, "[%s] PICO_BATCH_BLK unset -> defaulting to blk=%s (override via PICO_BATCH_BLK=auto|1|4|6|8)\n",
+                    tag, std::getenv("PICO_BATCH_BLK"));
         }
-        // 4 DISTINCT prompts to verify 100% cross-slot isolation & measure real 4-way batched throughput!
-        std::vector<std::vector<int32_t>> prompts = {
+        // Up to 8 DISTINCT prompts to verify 100% cross-slot isolation & measure real batched throughput!
+        std::vector<std::vector<int32_t>> all_prompts = {
             {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
              248045, 846, 198, 7985, 264, 10815, 315, 264, 4888, 297, 13027, 13, 248046, 198,
              248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
@@ -602,22 +608,34 @@ int main(int argc, char** argv) {
             {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
              248045, 846, 198, 14924, 1265, 264, 4888, 297, 2997, 264, 5960, 13, 248046, 198,
              248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
+            {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+             248045, 846, 198, 3710, 369, 220, 18, 20, 348, 220, 19, 17, 30, 21134, 25899, 13, 248046, 198,
+             248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
+            {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+             248045, 846, 198, 7985, 264, 10815, 315, 264, 5960, 297, 13027, 13, 248046, 198,
+             248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
+            {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+             248045, 846, 198, 3710, 369, 220, 24, 16, 348, 220, 16, 21, 30, 21134, 25899, 13, 248046, 198,
+             248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
+            {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+             248045, 846, 198, 14924, 1265, 264, 5960, 297, 2997, 264, 4888, 13, 248046, 198,
+             248045, 74455, 198, 248068, 198, 198, 248069, 198, 198},
         };
         pico::SamplingParams sp;
         sp.temperature = 0.0f;
         sp.max_tokens = max_tokens;
 
         // 1) Reference solo outputs
-        std::vector<std::vector<int32_t>> ref_toks(4);
-        for (int i = 0; i < 4; ++i) {
-            eng.generate_one(0, prompts[i], sp, [&](int32_t t) { ref_toks[i].push_back(t); return true; });
+        std::vector<std::vector<int32_t>> ref_toks(NB);
+        for (int i = 0; i < NB; ++i) {
+            eng.generate_one(0, all_prompts[i], sp, [&](int32_t t) { ref_toks[i].push_back(t); return true; });
         }
 
-        // 2) True 4-way batched concurrent run!
-        std::vector<pico::Engine::BatchReq> breqs(4);
-        std::vector<std::vector<int32_t>> got_toks(4);
-        for (int i = 0; i < 4; ++i) {
-            breqs[i].prompt_ids = prompts[i];
+        // 2) True NB-way batched concurrent run!
+        std::vector<pico::Engine::BatchReq> breqs(NB);
+        std::vector<std::vector<int32_t>> got_toks(NB);
+        for (int i = 0; i < NB; ++i) {
+            breqs[i].prompt_ids = all_prompts[i];
             breqs[i].params = sp;
             breqs[i].on_token = [&, i](int32_t t) { got_toks[i].push_back(t); return true; };
         }
@@ -627,23 +645,23 @@ int main(int argc, char** argv) {
 
         int tot_toks = 0;
         bool all_exact = true;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < NB; ++i) {
             tot_toks += breqs[i].stats.completion_tokens;
             bool ok = (got_toks[i] == ref_toks[i]);
             if (!ok) {
                 all_exact = false;
                 size_t mm = 0;
                 while (mm < got_toks[i].size() && mm < ref_toks[i].size() && got_toks[i][mm] == ref_toks[i][mm]) ++mm;
-                fprintf(stderr, "  [batch4] slot %d DIFF at pos %zu (ref=%zu got=%zu)\n",
-                        i, mm, ref_toks[i].size(), got_toks[i].size());
+                fprintf(stderr, "  [%s] slot %d DIFF at pos %zu (ref=%zu got=%zu)\n",
+                        tag, i, mm, ref_toks[i].size(), got_toks[i].size());
             } else {
-                fprintf(stderr, "  [batch4] slot %d EXACT (%zu/%zu toks, AL=%.2f)\n",
-                        i, got_toks[i].size(), ref_toks[i].size(),
+                fprintf(stderr, "  [%s] slot %d EXACT (%zu/%zu toks, AL=%.2f)\n",
+                        tag, i, got_toks[i].size(), ref_toks[i].size(),
                         (double)breqs[i].stats.completion_tokens / std::max(breqs[i].stats.verify_steps, 1));
             }
         }
-        fprintf(stderr, "[batch4] %s | wall=%.2fs tot_toks=%d agg=%.1f tok/s\n",
-                all_exact ? "PASS 4/4 100% BIT-EXACT" : "FAIL", wall_s, tot_toks, tot_toks / std::max(wall_s, 1e-6));
+        fprintf(stderr, "[%s] %s (%d/%d) | wall=%.2fs tot_toks=%d agg=%.1f tok/s\n",
+                tag, all_exact ? "PASS 100% BIT-EXACT" : "FAIL", NB, NB, wall_s, tot_toks, tot_toks / std::max(wall_s, 1e-6));
         return all_exact ? 0 : 2;
     }
 

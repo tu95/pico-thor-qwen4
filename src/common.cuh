@@ -99,7 +99,7 @@ constexpr int kDfNumTaps     = 5;
 constexpr int kDfTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
 
 // Runtime limits
-constexpr int kMaxSlots      = 4;
+constexpr int kMaxSlots      = 8;
 constexpr int kMaxChunk      = 4096;
 constexpr int kQsaSplits     = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kDfSplits      = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
@@ -157,7 +157,7 @@ struct VerifyResult {
     int32_t bonus_tok;
 };
 
-// Unified device-side batch metadata for 100% static CUDA Graphs across ANY slot permutation (B = 1..4)!
+// Unified device-side batch metadata for 100% static CUDA Graphs across ANY slot permutation (B = 1..8)!
 constexpr int kMaxPenaltyToks = 4096;
 
 struct BatchStepMeta {

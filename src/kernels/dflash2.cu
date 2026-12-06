@@ -684,11 +684,12 @@ __global__ void k_df_selector_walk(const __nv_bfloat16* __restrict__ pred_cb,   
 __global__ void k_df_fill_block_ids_batch_meta(int32_t* __restrict__ block_ids,
                                                const BatchStepMeta* __restrict__ meta,
                                                int B, int blk) {
-    int i = threadIdx.x;
-    if (i >= B * blk) return;
-    int b = i / blk;
-    int j = i % blk;
-    block_ids[i] = (j == 0) ? meta->anchor_token[b] : kDfMaskToken;
+    const int tot = B * blk;
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) {
+        int b = i / blk;
+        int j = i % blk;
+        block_ids[i] = (j == 0) ? meta->anchor_token[b] : kDfMaskToken;
+    }
 }
 
 __global__ void k_df_qk_norm_rope_batch(__nv_bfloat16* __restrict__ q_buf,
@@ -1356,7 +1357,7 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
     const int T_tot = B * blk;
     const int P_tot = B * n_drafts;
 
-    k_df_fill_block_ids_batch_meta<<<1, 32, 0, stream>>>(ws.block_ids, d_meta, B, blk);
+    k_df_fill_block_ids_batch_meta<<<1, 64, 0, stream>>>(ws.block_ids, d_meta, B, blk);
     embed_lookup_bf16(target_embed, ws.block_ids, ws.residual, T_tot, false, stream);
 
     rmsnorm_plain_bf16(ws.residual, df.layers[0].input_norm, ws.normed, T_tot, kHidden, stream);
