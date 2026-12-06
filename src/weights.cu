@@ -563,9 +563,10 @@ bool ModelWeights::load(const std::string& target_dir,
             };
 
             const bool df2_allow_fp8 = (std::getenv("PICO_DF2_BF16") == nullptr);
+            // Default PICO_DF2_NVFP4=0 (FP8 drafter + shared FP8 lm_head: higher AL, faster B=4/8, -250 MiB VRAM, zero extra quant!)
             const char* df2_nv4_env  = std::getenv("PICO_DF2_NVFP4");
             const bool df2_use_nvfp4 = (dense_dtype == DenseDType::FP8) && df2_allow_fp8 &&
-                                       (!df2_nv4_env || std::strcmp(df2_nv4_env, "0") != 0);
+                                       (df2_nv4_env && df2_nv4_env[0] != '\0' && std::strcmp(df2_nv4_env, "0") != 0);
             const char* lm_nv4_env   = std::getenv("PICO_DF2_LM_HEAD_NVFP4");
             const bool df2_lm_nvfp4  = df2_use_nvfp4 &&
                                        (!lm_nv4_env || std::strcmp(lm_nv4_env, "0") != 0);

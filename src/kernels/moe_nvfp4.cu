@@ -156,7 +156,7 @@ __global__ void k_moe_scatter_pairs(const int32_t* __restrict__ topk_ids,
     if (pair_to_sorted) pair_to_sorted[i] = pos;
 }
 
-// Fused 1-CTA TopK-8 + Count + Prefix + Scatter for T = 2..32 (replaces 3 launches -> 1, -80 launches/step!):
+// Fused 1-CTA TopK-8 + Count + Prefix + Scatter for T = 2..64 (replaces 3 launches -> 1, -80 launches/step!):
 // Uses 1 warp per token (zero block barriers in topk!), SMEM warp+block scan (2 barriers), and SMEM atomic scatter!
 __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits, // [T, 256]
                                                 int32_t* __restrict__ topk_ids,   // [T, 8]
@@ -176,8 +176,8 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
 
     __shared__ int32_t sm_cnt[256];
     __shared__ int32_t sm_cur[256];
-    __shared__ int32_t sm_ids[256]; // T <= 32 -> T*8 <= 256!
-    __shared__ float   sm_w[256];
+    __shared__ int32_t sm_ids[512]; // T <= 64 -> T*8 <= 512!
+    __shared__ float   sm_w[512];
     __shared__ int32_t sm_wc[8], sm_wa[8], sm_woc[8], sm_woa[8];
 
     sm_cnt[tid] = 0;
@@ -286,15 +286,15 @@ __global__ void k_moe_topk8_count_scatter_fused(const float* __restrict__ logits
 
     // Step 3: SMEM atomic scatter (0 global atomic contention!)
     const int n_pairs = T * kTopK;
-    if (tid < n_pairs) {
-        const int e = sm_ids[tid];
-        const float w = sm_w[tid];
-        topk_ids[tid] = e;
-        topk_w[tid]   = w;
+    for (int idx = tid; idx < n_pairs; idx += 256) {
+        const int e = sm_ids[idx];
+        const float w = sm_w[idx];
+        topk_ids[idx] = e;
+        topk_w[idx]   = w;
         const int pos = atomicAdd(&sm_cur[e], 1);
-        sorted_tok[pos] = tid >> 3;
+        sorted_tok[pos] = idx >> 3;
         sorted_w[pos]   = w;
-        if (pair_to_sorted) pair_to_sorted[tid] = pos;
+        if (pair_to_sorted) pair_to_sorted[idx] = pos;
     }
 }
 
@@ -3063,7 +3063,15 @@ void moe_forward(cublasHandle_t cublas,
     } else {
         bf16_linear_f32out(cublas, w.router_gate, x_in, ws.router_logits, T, kExperts, kHidden, stream);
     }
-    k_moe_router_topk8<<<T, 256, 0, stream>>>(ws.router_logits, ws.topk_ids, ws.topk_weights);
+    const bool use_fused_sort = (T >= 2 && T <= 64 && moe_decode_use_v8());
+    if (use_fused_sort) {
+        k_moe_topk8_count_scatter_fused<<<1, 256, 0, stream>>>(
+            ws.router_logits, ws.topk_ids, ws.topk_weights,
+            ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
+            ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, T);
+    } else {
+        k_moe_router_topk8<<<T, 256, 0, stream>>>(ws.router_logits, ws.topk_ids, ws.topk_weights);
+    }
 
     // 2) Dispatch optimal sm_110a NVFP4 Routed MoE + Shared Expert path!
     //    Note: tcgen05 prefill uses cudaEventSynchronize for dynamic expert counts (illegal during CUDA Graph capture);
@@ -3101,10 +3109,12 @@ void moe_forward(cublasHandle_t cublas,
     }
 
     const int n_pairs = T * kTopK;
-    k_moe_count_and_prefix<<<1, 256, 0, stream>>>(
-        ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
-    k_moe_scatter_pairs<<<(n_pairs + 255) / 256, 256, 0, stream>>>(
-        ws.topk_ids, ws.topk_weights, ws.exp_cur, ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, n_pairs);
+    if (!use_fused_sort) {
+        k_moe_count_and_prefix<<<1, 256, 0, stream>>>(
+            ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
+        k_moe_scatter_pairs<<<(n_pairs + 255) / 256, 256, 0, stream>>>(
+            ws.topk_ids, ws.topk_weights, ws.exp_cur, ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, n_pairs);
+    }
 
     const int max_act = std::min(kExperts, n_pairs);
     if (T <= 64) {

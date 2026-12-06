@@ -2420,10 +2420,13 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 if (s->blk1_steps >= 24) probe_due = true;
             }
             const float mean_al = sum_al / (float)K;
-            // Empirically optimal Thor sm_110a cutoffs (VER4+DF4=35.6ms @ M_TILES=2 vs VER8+DF8=64.4ms @ M_TILES=4):
-            //   - blk=4 dominates blk=6 everywhere and beats blk=8 unless AL(8) > 1.81 * AL(4) (~6.5+ tok/step)!
-            //   - blk=1 (20.2ms) beats blk=4 (35.6ms) when mean_al < 1.65!
-            if (mean_al < 1.65f) {
+            // Empirically calibrated Thor sm_110a cutoffs (with FP8 DFlash2 + cuBLASLt M>=48):
+            //   K=3..4: DEC1=19.4ms, VER4+DF4=35.0ms (1.80x), VER8+DF8~60ms  -> blk1 < 1.65, blk8 >= 6.50
+            //   K=5..6: DEC1~22.5ms, VER4+DF4~51ms   (2.25x), VER8+DF8~71ms  -> blk1 < 2.25, blk8 >= 4.60
+            //   K=7..8: DEC1=26.0ms, VER4+DF4=66.8ms (2.57x), VER8+DF8~86ms  -> blk1 < 2.60, blk8 >= 4.30
+            const float low_cut  = (K <= 4) ? 1.65f : (K <= 6 ? 2.25f : 2.60f);
+            const float high_cut = (K <= 4) ? 6.50f : (K <= 6 ? 4.60f : 4.30f);
+            if (mean_al < low_cut) {
                 if (probe_due) {
                     desired = 4;
                     if (allow_probe_reset) {
@@ -2432,7 +2435,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 } else {
                     desired = 1;
                 }
-            } else if (mean_al >= 6.5f) {
+            } else if (mean_al >= high_cut) {
                 desired = 8;
             } else {
                 desired = 4;

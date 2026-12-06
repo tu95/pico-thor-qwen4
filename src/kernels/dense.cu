@@ -3714,31 +3714,45 @@ void lt_warmup_prefill_plans() {
     m.ensure_init();
     // Pre-cache all common Blackwell tcgen05 FP8 dense & QSA sparse plans (eliminates cold first-request JIT!)
     const int dense_shapes[][3] = {
+        {48,   8192, 256},  // hc.up (B=6, blk=8 CUDA Graph!)
         {64,   8192, 256},  // hc.up (B=8, blk=8 CUDA Graph!)
         {2048, 8192, 256},  // hc.up (2048)
         {4096, 8192, 256},  // hc.up (4096)
+        {48,   8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj (B=6, blk=8)
         {64,   8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj (B=8, blk=8)
         {2048, 8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj
         {4096, 8192, 2048},
+        {48,   4096, 2048}, // gdn.in_proj_z (B=6, blk=8)
         {64,   4096, 2048}, // gdn.in_proj_z (B=8, blk=8)
         {2048, 4096, 2048}, // gdn.in_proj_z
         {4096, 4096, 2048},
+        {48,   512,  2048}, // qsa.k_proj, qsa.v_proj (B=6, blk=8)
+        {64,   512,  2048}, // qsa.k_proj, qsa.v_proj (B=8, blk=8)
         {2048, 512,  2048}, // qsa.k_proj, qsa.v_proj (shared pre-quantized FP8 X!)
         {4096, 512,  2048},
+        {48,   640,  2048}, // qsa.idx_qk_proj (B=6, blk=8)
+        {64,   640,  2048}, // qsa.idx_qk_proj (B=8, blk=8)
         {2048, 640,  2048}, // qsa.idx_qk_proj (shared pre-quantized FP8 X!)
         {4096, 640,  2048},
+        {48,   2048, 4096}, // gdn.out_proj, qsa.o_proj (B=6, blk=8)
         {64,   2048, 4096}, // gdn.out_proj, qsa.o_proj (B=8, blk=8)
         {2048, 2048, 4096}, // gdn.out_proj, qsa.o_proj
         {4096, 2048, 4096},
+        {48,   8192, 1024}, // ple.key_proj (B=6, blk=8)
         {64,   8192, 1024}, // ple.key_proj (B=8, blk=8)
         {2048, 8192, 1024}, // ple.key_proj
         {4096, 8192, 1024},
+        {48,   2048, 1024}, // ple.value_proj (B=6, blk=8)
         {64,   2048, 1024}, // ple.value_proj (B=8, blk=8)
         {2048, 2048, 1024}, // ple.value_proj
         {4096, 2048, 1024},
+        {48,   2048, 2048}, // dflash2.q_proj, o_proj (B=6, blk=8)
         {64,   2048, 2048}, // dflash2.q_proj, o_proj (B=8, blk=8)
+        {48,   6144, 2048}, // dflash2.gate_proj, up_proj (B=6, blk=8)
         {64,   6144, 2048}, // dflash2.gate_proj, up_proj (B=8, blk=8)
+        {48,   2048, 6144}, // dflash2.down_proj (B=6, blk=8)
         {64,   2048, 6144}, // dflash2.down_proj (B=8, blk=8)
+        {48,   2048, 10240}, // dflash2.fc (B=6, blk=8)
         {64,   2048, 10240}, // dflash2.fc (B=8, blk=8)
         {2048, 2048, 10240}, // dflash2.fc
         {4096, 2048, 10240},
@@ -3881,7 +3895,7 @@ bool dense_linear(cublasHandle_t cublas,
     // Blackwell tcgen05 cuBLASLt FP8 (249 TFLOPS!) for compute-heavy matrices (or skip_row_scale large N).
     // Roofline check: avoid quantizing huge X when W is tiny (e.g. hc.down [256, 8192] or shared_expert [512, 2048]).
     const bool use_lt_fp8 =
-        (M >= 64) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
+        (M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
         (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048));
 
     if (use_lt_fp8 && fp8_dequant_scratch != nullptr) {
@@ -3934,7 +3948,7 @@ bool dense_quantize_x_fp8(const __nv_bfloat16* X,
                           Fp8QuantAct& out,
                           cudaStream_t stream) {
     out = Fp8QuantAct{};
-    if (M < 64 || (K & 15) != 0 || fp8_scratch == nullptr) return false;
+    if (M < 48 || (K & 15) != 0 || fp8_scratch == nullptr) return false;
     const int M_pad = (M + 15) & ~15;
     const size_t x_fp8_bytes = ((size_t)M_pad * K + 255ull) & ~255ull;
     constexpr size_t kScratchCap = 96ull << 20;
@@ -3968,7 +3982,7 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
                                bool skip_row_scale) {
     if (qx.M <= 0) return false;
     const bool use_lt_fp8 =
-        (qx.M >= 64) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
+        (qx.M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
         (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048));
     if (use_lt_fp8 && W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr && W.K == qx.K) {
         const bool direct_out = (qx.M == qx.M_pad) && !accumulate;

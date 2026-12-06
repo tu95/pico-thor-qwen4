@@ -1663,130 +1663,9 @@ __global__ void k_qsa_idx_tile_merge_topk_fast(const __nv_bfloat16* __restrict__
 // Blackwell 5th-Gen tcgen05 FP8/BF16 Indexer + Lazy Survivor Buffering Merge!
 // - Lazy Survivor Buffering (kRunCap=2048, max_cand=6144 -> 36 KiB SMEM = 6 CTAs/SM):
 //   Appends survivors k > min_key across tiles without re-running radix top-512 until buffer > 2048 or is_final!
-//   Cuts 128K radix merges from 8 -> 2-3 (100% BIT-EXACT in BF16 mode)!
-// - FP8->FP8 mode (IS_FP8=true): 2x smaller 8 MiB L2-resident s_tile + 16-group/thread cvt.rn.f16x2.e4m3x2!
+//   Cuts 128K radix merges from 8 -> 2-3 (100% BIT-EXACT BF16)!
 // ============================================================================
 constexpr int kIdxLazyRunCap = 2048;
-
-__global__ void k_qsa_idx_amax_bf16_u4(const __nv_bfloat16* __restrict__ src,
-                                       float* __restrict__ part_amax,
-                                       size_t n_u4) {
-    float mx = 0.0f;
-    const uint4* p = reinterpret_cast<const uint4*>(src);
-    const size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n_u4; i += stride) {
-        const uint4 v = __ldg(p + i);
-        const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&v);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 f = __bfloat1622float2(hp[j]);
-            mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
-        }
-    }
-    __shared__ float sm[8];
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    mx = warp_reduce_max(mx);
-    if (lane == 0) sm[wid] = mx;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
-        v = warp_reduce_max(v);
-        if (lane == 0) part_amax[blockIdx.x] = v;
-    }
-}
-
-__global__ void k_qsa_idx_amax_q_u4(const __nv_bfloat16* __restrict__ scratch_iqk,
-                                    float* __restrict__ d_q_scale,
-                                    int t0, int tc) {
-    float mx = 0.0f;
-    const int total_u4 = tc * 64; // 512 BF16 / 8 = 64 uint4 per token
-    for (int idx = threadIdx.x; idx < total_u4; idx += 256) {
-        const int tl = idx >> 6;
-        const int u  = idx & 63;
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(scratch_iqk + (size_t)(t0 + tl) * kIdxProjDim) + u);
-        const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&v);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 f = __bfloat1622float2(hp[j]);
-            mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
-        }
-    }
-    __shared__ float sm[8];
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    mx = warp_reduce_max(mx);
-    if (lane == 0) sm[wid] = mx;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
-        v = warp_reduce_max(v);
-        if (lane == 0) *d_q_scale = (v > 1e-12f) ? (v / 448.0f) : 1.0f;
-    }
-}
-
-__global__ void k_qsa_idx_reduce_scale(const float* __restrict__ part_amax,
-                                       float* __restrict__ d_scale,
-                                       int n_blocks) {
-    const int lane = threadIdx.x;
-    float mx = 0.0f;
-    for (int i = lane; i < n_blocks; i += 32) mx = fmaxf(mx, part_amax[i]);
-    mx = warp_reduce_max(mx);
-    if (lane == 0) *d_scale = (mx > 1e-12f) ? (mx / 448.0f) : 1.0f;
-}
-
-__global__ void k_qsa_idx_quant_k_fp8(const __nv_bfloat16* __restrict__ idx_k_comp,
-                                      uint8_t* __restrict__ k_fp8,
-                                      const float* __restrict__ d_k_scale,
-                                      int max_groups, int max_groups_pad) {
-    const float inv = 1.0f / __ldg(d_k_scale);
-    const size_t total_u4 = (size_t)max_groups_pad * 16; // 128 elems / 8 = 16 uint4 per row
-    const size_t valid_u4 = (size_t)max_groups * 16;
-    const uint4* src = reinterpret_cast<const uint4*>(idx_k_comp);
-    uint2*       dst = reinterpret_cast<uint2*>(k_fp8);
-    const size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total_u4; i += stride) {
-        if (i < valid_u4) {
-            const uint4 v = __ldg(src + i);
-            const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&v);
-            float2 f0 = __bfloat1622float2(hp[0]), f1 = __bfloat1622float2(hp[1]);
-            float2 f2 = __bfloat1622float2(hp[2]), f3 = __bfloat1622float2(hp[3]);
-            uint16_t a0 = f32x2_to_fp8x2_u16(f0.x * inv, f0.y * inv);
-            uint16_t a1 = f32x2_to_fp8x2_u16(f1.x * inv, f1.y * inv);
-            uint16_t a2 = f32x2_to_fp8x2_u16(f2.x * inv, f2.y * inv);
-            uint16_t a3 = f32x2_to_fp8x2_u16(f3.x * inv, f3.y * inv);
-            dst[i] = make_uint2((uint32_t)a0 | ((uint32_t)a1 << 16),
-                                (uint32_t)a2 | ((uint32_t)a3 << 16));
-        } else {
-            dst[i] = make_uint2(0u, 0u);
-        }
-    }
-}
-
-__global__ void k_qsa_idx_pack_quant_q_fp8(const __nv_bfloat16* __restrict__ scratch_iqk,
-                                           uint8_t* __restrict__ q_fp8,
-                                           const float* __restrict__ d_q_scale,
-                                           int t0, int tc, int m_pad) {
-    const int row = blockIdx.x; // 0..m_pad-1 (each row = 128 elems = 16 uint4)
-    const int u   = threadIdx.x; // 0..15
-    uint2* dst = reinterpret_cast<uint2*>(q_fp8 + (size_t)row * 128);
-    const int tl = row >> 2;
-    const int h  = row & 3;
-    if (tl < tc) {
-        const float inv = 1.0f / __ldg(d_q_scale);
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-            scratch_iqk + (size_t)(t0 + tl) * kIdxProjDim + (size_t)h * 128) + u);
-        const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&v);
-        float2 f0 = __bfloat1622float2(hp[0]), f1 = __bfloat1622float2(hp[1]);
-        float2 f2 = __bfloat1622float2(hp[2]), f3 = __bfloat1622float2(hp[3]);
-        uint16_t a0 = f32x2_to_fp8x2_u16(f0.x * inv, f0.y * inv);
-        uint16_t a1 = f32x2_to_fp8x2_u16(f1.x * inv, f1.y * inv);
-        uint16_t a2 = f32x2_to_fp8x2_u16(f2.x * inv, f2.y * inv);
-        uint16_t a3 = f32x2_to_fp8x2_u16(f3.x * inv, f3.y * inv);
-        dst[u] = make_uint2((uint32_t)a0 | ((uint32_t)a1 << 16),
-                            (uint32_t)a2 | ((uint32_t)a3 << 16));
-    } else {
-        dst[u] = make_uint2(0u, 0u);
-    }
-}
 
 template <bool IS_FP8>
 __global__ void k_qsa_idx_tile_merge_topk_lazy(const void* __restrict__ s_tile_raw,
@@ -2154,20 +2033,17 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
     //   1 = fast merge @ tc=256, gc=4096 (BF16 bit-exact)
     //   2 = fast merge @ tc=512, gc=4096 (BF16 bit-exact)
     //   3 = fast merge @ tc=256, gc=8192 (BF16 bit-exact)
-    //   6 = Lazy Survivor Buffering (2-3 merges vs 8!) @ tc=512, gc=4096 (100% BF16 BIT-EXACT!)
-    //   7 = Blackwell 5th-Gen tcgen05 FP8->BF16 + Lazy Merge @ tc=512, gc=4096
-    //   8 = Blackwell 5th-Gen tcgen05 FP8->FP8 (8 MiB L2 s_tile!) + 16-elem FP16x2 Lazy Merge @ tc=512, gc=4096!
+    //   6 = Lazy Survivor Buffering (2-3 merges vs 8!) @ tc=512, gc=4096 (100% BF16 BIT-EXACT, default)
     static const int idx_mode = []() {
         const char* e = std::getenv("PICO_QSA_IDX_MODE");
-        return e ? std::atoi(e) : 6;
+        int v = e ? std::atoi(e) : 6;
+        return (v >= 6) ? 6 : v; // Strictly 100% bit-exact BF16 indexing (zero lossy FP8 indexing)
     }();
 
-    // Lazy Survivor Buffering path (modes 6, 7, 8):
-    if (!force_legacy_full && idx_mode >= 6 && max_groups > kIdxTileG && scratch_idx_bytes >= (26ull << 20)) {
-        // For IDX=8 (FP8->FP8, 1B/elem), tile_t=1024 x tile_g=4096 gives the EXACT 16 MiB L2-resident s_tile
-        // with 36 KiB SMEM (6 CTAs/SM max occupancy!) while HALVING GEMM & Merge launches (256 -> 128)!
-        const int tile_t       = (idx_mode == 8 && scratch_idx_bytes >= (40ull << 20)) ? 1024 : 512;
-        constexpr int tile_g   = kIdxTileG; // 4096 (keeps 36 KiB SMEM = 6 CTAs/SM & 40 regs!)
+    // 100% Bit-Exact BF16 Lazy Survivor Buffering path (mode 6):
+    if (!force_legacy_full && idx_mode == 6 && max_groups > kIdxTileG && scratch_idx_bytes >= (26ull << 20)) {
+        constexpr int tile_t       = 512;
+        constexpr int tile_g       = kIdxTileG; // 4096 (36 KiB SMEM = 6 CTAs/SM & 40 regs!)
         constexpr int max_cand_cap = kIdxLazyRunCap + tile_g; // 6144
         constexpr int dyn_smem     = max_cand_cap * (int)(sizeof(int32_t) + sizeof(uint16_t)); // 36,864 B (< 48 KiB!)
 
@@ -2188,102 +2064,41 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
         auto m1 = [&](double& a) { if (do_sp) { cudaEventRecord(ev1, stream); cudaEventSynchronize(ev1); cudaEventElapsedTime(&dt, ev0, ev1); a += dt; } };
         if (do_sp) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
 
-        if (idx_mode == 6) {
-            // 100% BIT-EXACT BF16 cublasGemmEx + Lazy Survivor Buffering!
-            __nv_bfloat16* q_packed = reinterpret_cast<__nv_bfloat16*>(base + off); off += align256_sz((size_t)tile_t * 512 * 2);
-            __nv_bfloat16* s_tile   = reinterpret_cast<__nv_bfloat16*>(base + off);
+        // 100% BIT-EXACT BF16 cublasGemmEx + Lazy Survivor Buffering!
+        __nv_bfloat16* q_packed = reinterpret_cast<__nv_bfloat16*>(base + off); off += align256_sz((size_t)tile_t * 512 * 2);
+        __nv_bfloat16* s_tile   = reinterpret_cast<__nv_bfloat16*>(base + off);
 
-            for (int t0 = 0; t0 < T; t0 += tile_t) {
-                const int tc = std::min(tile_t, T - t0);
-                const int max_g_tc = (pos_start + t0 + tc) >> 2;
-                if (max_g_tc <= kIdxTopBlocks) continue;
+        for (int t0 = 0; t0 < T; t0 += tile_t) {
+            const int tc = std::min(tile_t, T - t0);
+            const int max_g_tc = (pos_start + t0 + tc) >> 2;
+            if (max_g_tc <= kIdxTopBlocks) continue;
 
-                m0();
-                k_qsa_pack_idx_q<<<tc, 64, 0, stream>>>(scratch_iqk, q_packed, t0);
-                m1(t_pack);
-                for (int g0 = 0; g0 < max_g_tc; g0 += tile_g) {
-                    const int gc  = std::min(tile_g, max_g_tc - g0);
-                    const int ldc = (gc + 15) & ~15;
-                    m0();
-                    CUBLAS_CHECK(cublasGemmEx(
-                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                        gc, tc * 4, 128,
-                        &alpha,
-                        idx_k_comp + (size_t)g0 * 128, CUDA_R_16BF, 128,
-                        q_packed,                      CUDA_R_16BF, 128,
-                        &beta,
-                        s_tile,                        CUDA_R_16BF, ldc,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    m1(t_gemm);
-                    m0();
-                    k_qsa_idx_tile_merge_topk_lazy<false><<<tc, 256, dyn_smem, stream>>>(
-                        s_tile, run_idx, run_key, run_cnt, run_min_key, topk_out,
-                        pos_start, t0, g0, gc, ldc, max_cand_cap);
-                    m1(t_merge);
-                }
-            }
-        } else {
-            // Blackwell 5th-Gen tcgen05 FP8 Indexer (mode 7 = FP8->BF16, mode 8 = FP8->FP8 8 MiB L2 s_tile!)
-            const bool fp8_out = (idx_mode == 8);
-            const int max_groups_pad = (max_groups + 15) & ~15;
-            float*   d_k_scale = reinterpret_cast<float*>(base + off);   off += 256;
-            float*   d_q_scale = reinterpret_cast<float*>(base + off);   off += 256;
-            uint8_t* k_fp8     = base + off;                             off += align256_sz((size_t)max_groups_pad * 128);
-            uint8_t* q_fp8     = base + off;                             off += align256_sz((size_t)((tile_t * 4 + 15) & ~15) * 128);
-            void*    s_tile    = base + off;
-
-            LtContext& ltc = lt_context();
             m0();
-            const size_t k_u4 = (size_t)max_groups * 16;
-            const int am_blk = std::min(128, (int)((k_u4 + 255) / 256));
-            k_qsa_idx_amax_bf16_u4<<<am_blk, 256, 0, stream>>>(idx_k_comp, ltc.d_part_amax, k_u4);
-            k_qsa_idx_reduce_scale<<<1, 32, 0, stream>>>(ltc.d_part_amax, d_k_scale, am_blk);
-            k_qsa_idx_quant_k_fp8<<<std::min(256, (int)(((size_t)max_groups_pad * 16 + 255) / 256)), 256, 0, stream>>>(
-                idx_k_comp, k_fp8, d_k_scale, max_groups, max_groups_pad);
+            k_qsa_pack_idx_q<<<tc, 64, 0, stream>>>(scratch_iqk, q_packed, t0);
             m1(t_pack);
-
-            for (int t0 = 0; t0 < T; t0 += tile_t) {
-                const int tc       = std::min(tile_t, T - t0);
-                const int m_pad    = (tc * 4 + 15) & ~15;
-                const int max_g_tc = (pos_start + t0 + tc) >> 2;
-                if (max_g_tc <= kIdxTopBlocks) continue;
-
+            for (int g0 = 0; g0 < max_g_tc; g0 += tile_g) {
+                const int gc  = std::min(tile_g, max_g_tc - g0);
+                const int ldc = (gc + 15) & ~15;
                 m0();
-                k_qsa_idx_amax_q_u4<<<1, 256, 0, stream>>>(scratch_iqk, d_q_scale, t0, tc);
-                k_qsa_idx_pack_quant_q_fp8<<<m_pad, 16, 0, stream>>>(scratch_iqk, q_fp8, d_q_scale, t0, tc, m_pad);
-                m1(t_pack);
-
-                for (int g0 = 0; g0 < max_g_tc; g0 += tile_g) {
-                    const int gc     = std::min(tile_g, max_g_tc - g0);
-                    const int gc_pad = (gc + 15) & ~15;
-                    m0();
-                    if (fp8_out) {
-                        lt_fp8_gemm_fp8out(
-                            k_fp8 + (size_t)g0 * 128, q_fp8, static_cast<uint8_t*>(s_tile),
-                            d_k_scale, d_q_scale, ltc.d_one, m_pad, gc_pad, 128, stream);
-                    } else {
-                        lt_fp8_gemm_bf16out(
-                            k_fp8 + (size_t)g0 * 128, q_fp8, static_cast<__nv_bfloat16*>(s_tile),
-                            d_k_scale, d_q_scale, m_pad, gc_pad, 128, stream);
-                    }
-                    m1(t_gemm);
-                    m0();
-                    if (fp8_out) {
-                        k_qsa_idx_tile_merge_topk_lazy<true><<<tc, 256, dyn_smem, stream>>>(
-                            s_tile, run_idx, run_key, run_cnt, run_min_key, topk_out,
-                            pos_start, t0, g0, gc, gc_pad, max_cand_cap);
-                    } else {
-                        k_qsa_idx_tile_merge_topk_lazy<false><<<tc, 256, dyn_smem, stream>>>(
-                            s_tile, run_idx, run_key, run_cnt, run_min_key, topk_out,
-                            pos_start, t0, g0, gc, gc_pad, max_cand_cap);
-                    }
-                    m1(t_merge);
-                }
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    gc, tc * 4, 128,
+                    &alpha,
+                    idx_k_comp + (size_t)g0 * 128, CUDA_R_16BF, 128,
+                    q_packed,                      CUDA_R_16BF, 128,
+                    &beta,
+                    s_tile,                        CUDA_R_16BF, ldc,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                m1(t_gemm);
+                m0();
+                k_qsa_idx_tile_merge_topk_lazy<false><<<tc, 256, dyn_smem, stream>>>(
+                    s_tile, run_idx, run_key, run_cnt, run_min_key, topk_out,
+                    pos_start, t0, g0, gc, ldc, max_cand_cap);
+                m1(t_merge);
             }
         }
         if (do_sp) {
-            fprintf(stderr, "[subprof QSA_IDX_SPLIT m=%d (%s) x10 pos=%d] total=%.2fms | pack=%.2f gemm=%.2f merge=%.2f\n",
-                    idx_mode, idx_mode == 6 ? "BF16+LAZY" : (idx_mode == 7 ? "FP8->BF16+LAZY" : "FP8->FP8+LAZY"),
+            fprintf(stderr, "[subprof QSA_IDX_SPLIT m=6 (BF16+LAZY) x10 pos=%d] total=%.2fms | pack=%.2f gemm=%.2f merge=%.2f\n",
                     pos_start, 10*(t_pack+t_gemm+t_merge), 10*t_pack, 10*t_gemm, 10*t_merge);
             cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         }
