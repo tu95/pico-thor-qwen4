@@ -1,26 +1,26 @@
 ![pico-thor-qwen4 banner](assets/banner.png)
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.2">Release v0.2</a>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.2.1">Release v0.2.1</a>
 </p>
 
 # pico-thor-qwen4
 
 A from-scratch, zero-PyTorch, zero-`transformers`, pure CUDA C++ / PTX (`sm_110a`) inference engine and production HTTP server for **`Qwen4-35B-A3B-NVFP4` + `DFlash2`** on **NVIDIA DRIVE Thor** (Blackwell embedded SoC), loading raw Hugging Face Safetensors directly with zero disk weight conversion.
 
-### What's New in `v0.2` (100% Lossless Defaults)
+### What's New in `v0.2.1` (Zero-Compromise Lossless Defaults)
 
-- **5,000+ tok/s Long-Context Prefill with 100.00% Bit-Exact BF16 Indexing (Default)**: Powered by Blackwell `sm_110a` 5th-gen **`tcgen05` UMMA + TMEM Flash-Sparse-4 V4** (full FP32 TMEM accumulator, `max_err = 0.00073`), direct zero-hash/zero-sort union construction (`9.6×` faster), a 4-stream L2-resident `tcgen05` NVFP4 MoE pipeline, and true Layer-0 overlapped PLE NVMe prefetch. **With default 100.00% bit-exact BF16 Indexer (`512/512` recall)**:
-  - Real 128K non-repetitive cold prefill breaks **`5,020.9 tok/s`** (**`+91.7%`** over `v0.1`'s `2,618.8 tok/s`);
+- **5,000+ tok/s Long-Context Prefill with Unconditional 100.00% Bit-Exact BF16 Indexing**: Powered by Blackwell `sm_110a` 5th-gen **`tcgen05` UMMA + TMEM Flash-Sparse-4 V4** (full FP32 TMEM accumulator, `max_err = 0.00073`), direct zero-hash/zero-sort union construction (`9.6×` faster), a 4-stream L2-resident `tcgen05` NVFP4 MoE pipeline, and true Layer-0 overlapped PLE NVMe prefetch. **With 100.00% bit-exact BF16 Indexer (`512/512` recall)**:
+  - Real 128K–146K non-repetitive cold prefill reaches **`5,020.9–5,134.5 tok/s`** (**`+91.7%`** over `v0.1`'s `2,618.8 tok/s`);
   - End-to-end HTTP cold prefill reaches **`5,774.9 / 5,404.4 / 5,183.6 tok/s`** at 24K / 96K / 140K;
-  - Full 260K cold prefill hits **`4,757.5 tok/s`** (`54.7 s` TTFT), with **260K decode jumping to `60.6 tok/s` pure target (`+25.2%`) and `105.7 tok/s` with DFlash2**!
-- **Zero Extra Quantization / Strictly Lossless Defaults**: Target weights (MoE NVFP4, Dense, GDN, HC4, LM Head) and the DFlash2 drafter remain at original precision. Default `PICO_QSA_IDX_MODE=6` guarantees **100.00% exact BF16 top-512 recall**; lossy FP8 indexing (`PICO_QSA_IDX_MODE=8`, 94.60% recall) is strictly opt-in and never enabled by default.
-- **Near-Ceiling Blackwell `sm_110a` Bandwidth + Fused `v8` Decode**: Native 256-bit `ld/st.global.v8.u32` saturates Thor's **`263.2 GB/s`** LPDDR5X ceiling, paired with 1-CTA fused MoE TopK+Scatter and `v8` GateUp for **`164.3–206.6 tok/s`** single-stream, **`226.9–311.7 agg tok/s`** at 4-way concurrency, and **`309 agg tok/s`** pure-target floor at 8-way concurrency.
-- **Up to `8 × 262,144` Static Concurrent Context (`2.1M` Total Positions)**: In-slot GPU Prefix Cache + cross-slot D2D prefix clone + 3-tier eviction protection (`7/7` tests at `max_logit_diff = 0.000000`), `BREQ` binary IPC, OpenAI `/v1/chat/completions` + `/v1/responses`, GPU penalty sampling, and native **Claude Code** (`/v1/messages`) support.
+  - Full 260K cold prefill hits **`4,757.5 tok/s`** (`54.7 s` TTFT), with **260K solo decode at `60.6 tok/s` pure (`+25.2%`) / `105.7 tok/s` with DFlash2**; **100% overlapped `2 × 146K` concurrent Code decode hits `176.9 agg tok/s` (`79.2 + 97.7 tok/s`), virtually zero degradation vs short context**!
+- **Zero-Compromise Precision & Lower VRAM**: Removed all lossy sparse-index approximations (unconditional 100% bit-exact BF16 indexing). Defaulted to **FP8 DFlash2 + shared FP8 `lm_head`** (`PICO_DF2_NVFP4=0`), avoiding extra NVFP4 drafter quantization while running faster across every workload and saving **`170 MiB` VRAM**. Verified on standard local LLM benchmarks (thinking OFF): **HumanEval 164/164 `93.90% Pass@1` (`210.7 tok/s`)** and **GSM8K 100 `98.0%` (`164.7 tok/s`)**.
+- **Hardware-Ceiling DRAM Bandwidth + Tuned `4/6/8`-Way Concurrency**: Native 256-bit `ld/st.global.v8.u32` saturates Thor's **`263.2 GB/s`** LPDDR5X ceiling (`96–98%` utilization at `B=4/8` without DFlash2). Lowered `cuBLASLt` `tcgen05` FP8 to `M>=48` (`VER6 -17.1%`), extended 1-CTA fused MoE TopK+Scatter to `T<=64`, and calibrated `B=5..8` adaptive `blk`: pure Code 4/6/8-way hits **`254.8 / 252.8 / 278.0 agg tok/s`**, 8-way JSON hits **`433.8 agg tok/s`**, and 8-way realistic Pi Coding Agent (`~16K` ctx + 6 tools + `99.4%` cache hit) sustains **`271.5 agg tok/s` (`0.50 s` TTFT)**.
+- **Up to `8 × 262,144` Static Concurrent Context (`2.1M` Total Positions)**: In-slot GPU Prefix Cache + cross-slot D2D prefix clone + 3-tier eviction protection (`7/7` tests at `max_logit_diff = 0.000000`), leaving **`2.81 / 48.00 GiB` GPU free** at `8×262K`, with `BREQ` binary IPC, OpenAI `/v1/chat/completions` + `/v1/responses`, GPU penalty sampling, and native **Claude Code** (`/v1/messages`) support.
 
 ---
 
-## Benchmarks on NVIDIA DRIVE Thor (`v0.2`)
+## Benchmarks on NVIDIA DRIVE Thor (`v0.2.1`)
 
 ### Hardware & Default Service Configuration
 
@@ -52,34 +52,82 @@ Measured via `scripts/thor_bench.py` against the live `v0.2` HTTP server:
 
 *\*`prefill_260k` measured directly on the engine over a real 260K corpus (HTTP E2E cold prefill on the same corpus: `4,698.0 tok/s`, TTFT `55.4 s`).*
 
-### 2. Long-Context Prefill & 260K Decode Scaling (Full Recall Transparency)
+### 2. Multi-Slot Code, Pi Coding Agent & `2 × 146K` Heavy-Context Concurrency (`v0.2.1`, Isolated `8×262K`)
 
-| Workload | `v0.1` Baseline | `v0.2` Default (BF16 `IDX=6`, **`100.00%` Recall**) | `v0.2` Opt-in FP8 Indexer (`PICO_QSA_IDX_MODE=8`, `94.60%` Recall) | Speedup (Lossless Default) |
-| --- | ---: | ---: | ---: | ---: |
-| **128K Real Non-Repetitive Cold Prefill** (`131,072` tok) | `2,618.8 tok/s` (`50.05 s`) | **`5,020.9 tok/s`** (`26.11 s`) | `5,177.2 tok/s` (`25.32 s`) | **`+91.7%`** |
-| **260K Real Cold Prefill** (`260,280` tok) | `~2,500 tok/s` (`>100 s`) | **`4,757.5 tok/s`** (`54.71 s`) | `4,928.4 tok/s` (`52.82 s`) | **`~+90%`** |
-| **260K Pure Target Decode** (`B=1`, `--no-dflash`) | `48.4 tok/s` (`20.6 ms/tok`) | **`60.6 tok/s`** (`16.5 ms/tok`) | — | **`+25.2%`** |
-| **260K DFlash2 Speculative Decode** (`B=1`, `64 tok`) | — | **`105.7 tok/s`** (`AL=3.368`) | — | **100+ tok/s @ 260K** |
+Measured on an isolated localhost-only `8×262K` instance (FP8 DFlash2 + LoRA + `PICO_PLE_CACHE_MB=1024`, `2.81 / 48.00 GiB` GPU free, zero external traffic):
 
-> **Precision Policy**: `PICO_QSA_IDX_MODE=8` (FP8 sparse indexing) measures `94.60%` Top-512 recall (min `477/512`), so it is **never enabled by default** and exists purely as an opt-in environment variable. Default `PICO_QSA_IDX_MODE=6` is **100.00% bit-exact BF16 (512/512 recall)**.
+**(a) Pure Code Concurrency (`512` output tokens/slot, `temp=0.0`)**
 
-### 3. Static CUDA Graph Kernel Profiler (`--profile`, `v0.1` vs `v0.2`)
+| Concurrency | Mode | Aggregate Decode (`tok/s`) | End-to-End Wall (`tok/s`) | Per-Slot Median (`tok/s`) | TTFT p50 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **2-way** | No-Thinking | **`164.3`** | `136.9` | **`82.2`** | `0.27 s` |
+| **4-way** | No-Thinking | **`254.8`** | `235.9` | **`64.1`** | `0.26 s` |
+| **6-way** | No-Thinking | **`252.8`** | `234.1` | **`40.8`** | `0.32 s` |
+| **8-way** | No-Thinking | **`278.0`** | `257.5` | **`35.0`** | `0.39 s` |
+| **4 / 6 / 8-way** | Thinking ON | **`218.8 / 211.8 / 241.0`** | `205.2 / 202.6 / 229.2` | **`54.3 / 34.9 / 30.0`** | `0.25–0.39 s` |
+| **8-way JSON** | No-Thinking (`256 tok`) | **`433.8`** | `386.4` | **`54.6`** | `0.46 s` |
 
-| Stage | `v0.1` | **`v0.2` (Current)** | Notes |
+**(b) Realistic Pi Coding Agent Concurrency (`~16K` repo context + 6 real tool schemas per agent)**
+
+Turn 1 validates 100% tool calling (`4/4`, `6/6`, `8/8`); Turn 2 hits **`99.1%–99.4%`** GPU prefix cache and streams `512` tokens of complete C++20 patches & unit tests:
+
+| Concurrent Agents | Sampling Mode | Prefix Cache Hit | TTFT p50 | Aggregate Decode (`tok/s`) | Per-Agent Median (`tok/s`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **4 Agents** | Greedy / No-Thinking | `99.1%` | **`0.43 s`** | **`224.0`** | **`55.9`** |
+| **6 Agents** | Greedy / No-Thinking | `99.4%` | **`0.42 s`** | **`239.5`** | **`37.2`** |
+| **8 Agents** | Greedy / No-Thinking | `99.4%` | **`0.50 s`** | **`271.5`** | **`32.5`** |
+| **8 Agents (Prod)** | `temp=0.6` / Thinking ON | `99.4%` | **`0.51 s`** | **`233.9`** | **`29.0`** |
+
+**(c) True 100% Overlapped `2 × 146K` (>128K) Concurrent Decode**
+
+Both slots load independent ~146K repository contexts first (cold prefill **`5,134 tok/s`**, `28.5 s`/slot), then launch `512`-token generation simultaneously so both decode concurrently at `146K` context:
+
+| Workload | Slot 0 (`146.2K` ctx) | Slot 1 (`146.8K` ctx) | Aggregate Decode | vs Short-Context 2-Way |
+| --- | ---: | ---: | ---: | --- |
+| **2 × 146K Pure Code** (No-Thinking) | **`79.2 tok/s`** (TTFT `0.19 s`) | **`97.7 tok/s`** (TTFT `0.41 s`) | **`176.9 tok/s`** (`~88.5`/slot) | **~Zero degradation** (`82.2`/slot short) |
+| **2 × 146K Prose / Analysis** (No-Thinking) | **`53.3 tok/s`** | **`48.1 tok/s`** | **`101.4 tok/s`** (`~50.7`/slot) | QSA Top-512 sparse + $O(1)$ GDN state |
+
+### 3. Long-Context Prefill & 260K Decode Scaling (100.00% Lossless Precision)
+
+| Workload | `v0.1` Baseline | **`v0.2` (Exact BF16 Indexer, `100.00%` 512/512 Recall)** | Speedup |
+| --- | ---: | ---: | ---: |
+| **128K Real Non-Repetitive Cold Prefill** (`131,072` tok) | `2,618.8 tok/s` (`50.05 s`) | **`5,020.9 tok/s`** (`26.11 s`) | **`+91.7%`** |
+| **260K Real Cold Prefill** (`260,280` tok) | `~2,500 tok/s` (`>100 s`) | **`4,757.5 tok/s`** (`54.71 s`) | **`~+90%`** |
+| **260K Pure Target Decode** (`B=1`, `--no-dflash`) | `48.4 tok/s` (`20.6 ms/tok`) | **`60.6 tok/s`** (`16.5 ms/tok`) | **`+25.2%`** |
+| **260K DFlash2 Speculative Decode** (`B=1`, `64 tok`) | — | **`105.7 tok/s`** (`AL=3.368`) | **100+ tok/s @ 260K** |
+
+> **Zero-Compromise Precision Policy**: This engine strictly prioritizes lossless accuracy with no lossy sparse-index approximations or extra weight down-quantization. Sparse indexing is unconditionally **100.00% bit-exact BF16 (`512/512` Top-512 recall)**, and `tcgen05` Flash-Sparse-4 V4 accumulates in full FP32 TMEM (`max_err = 0.00073`).
+
+### 4. Hardware Memory-Bandwidth Roofline (Pure Decode Without Speculative Decoding)
+
+Without speculative decoding (`--no-dflash`), decoding is strictly bound by NVIDIA DRIVE Thor's measured 256-bit LPDDR5X ceiling (**`263.2 GB/s`**). The table below compares exact per-step memory traffic against measured CUDA Graph latencies — **4-way and 8-way concurrency already reach `96–98%` of physical DRAM bandwidth**, leaving virtually no further headroom for pure non-speculative decoding:
+
+| Concurrency | Bytes Read / Step (Weights + GDN State) | `263.2 GB/s` Physical Ceiling | Measured (`--profile`) | DRAM Utilization | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`B=1` Solo** | **`~3.05 GB`** (dense/LM `2.35` + 8 experts `0.57` + GDN `0.13`) | `11.6 ms` (`86.3 tok/s`) | **`13.51 ms` (`74.0 tok/s`)** | **`85.8%`** | `LM Head 99.6%`, `GDN 98%`; remaining `~1.9 ms` in `HC4×80` & `MoE T=1` |
+| **`B=4` Concurrent** | **`~5.02 GB`** (~30 experts `2.12` + dense/LM `2.40` + 4×GDN `0.50`) | `19.1 ms` (`210 agg`) | **`19.42 ms` (`206 agg`)** | **`98.2%`** | **At hardware bandwidth ceiling** |
+| **`B=8` Concurrent** | **`~7.29 GB`** (~55 experts `3.89` + dense/LM `2.40` + 8×GDN `1.00`) | `~25.0 ms` (`~320 agg`) | **`25.93 ms` (`309 agg`)** | **`~96–98%`** | **At hardware bandwidth ceiling**; higher throughput requires speculative amortization (DFlash2) |
+
+### 5. Static CUDA Graph Kernel Profiler (`--profile`, `v0.1` vs `v0.2.1`)
+
+| Stage | `v0.1` | **`v0.2.1` (Current)** | Notes |
 | --- | ---: | ---: | --- |
 | **`PREFILL_2048`** (`T=2048` full chunk) | `400.33 ms` (`5,116 tok/s`) | **`348.96 ms` (`5,869 tok/s`)** | **`+14.7%`** (`tcgen05` Flash V4 + 4-stream MoE + GDN/HC4) |
-| **`DECODE_T1`** (`B=1` CUDA Graph, no DFlash2) | `13.68 ms` (`73.1 tok/s`) | **`13.51 ms` (`74.0 tok/s`)** | Layer-0 overlapped PLE + full `v8` stack |
-| **`VERIFY_T8 + DFlash2_draft7`** (`B=1`) | `21.09 + 3.46 = 24.55 ms` | **`21.85 + 3.06 = 24.91 ms`** | `DFlash2_draft7` reduced to `3.06 ms` |
-| **`BATCH4 DEC1`** (`B=4, blk=1, T=4`) | `20.22 ms` (`198 agg`) | **`19.42 ms` (`206 agg tok/s`)** | 1-CTA fused MoE TopK+Scatter + `v8` GateUp |
-| **`BATCH4 VER4 + DF4`** (`B=4, blk=4, T=16`) | `31.54 + 4.03 = 35.57 ms` | **`31.05 + 5.27 = 36.32 ms`** | `M_TILES=2` sweet spot (`COMMIT4=2.29 ms` hidden) |
-| **`BATCH4 VER8_G / VER8_STOCH`** (`B=4, T=32`) | `56.67 / 57.16 ms` | **`55.25 / 55.70 ms` (`+0.45 ms` GPU topk)** | `-1.46 ms` vs `v0.1` |
-| **`BATCH8 DEC1`** (`B=8, blk=1, T=8`) | — | **`25.93 ms` (`309 agg tok/s`)** | New in `v0.2` (`8×262K` native static graph) |
-| **`BATCH8 VER8_G / VER8_STOCH`** (`B=8, T=64`) | — | **`75.83 / 76.65 ms` (`+0.82 ms` GPU topk)** | Full 8-way zero-spill static CUDA Graphs |
+| **`DECODE_T1`** (`B=1` CUDA Graph, no DFlash2) | `13.68 ms` (`73.1 tok/s`) | **`13.52 ms` (`74.0 tok/s`)** | Layer-0 overlapped PLE + full `v8` stack |
+| **`VERIFY_T8 + DFlash2_draft7`** (`B=1`) | `21.09 + 3.46 = 24.55 ms` | **`21.82 + 3.43 = 25.25 ms`** | Default lossless FP8 DFlash2 + shared `lm_head` |
+| **`BATCH4 DEC1`** (`B=4, blk=1, T=4`) | `20.22 ms` (`198 agg`) | **`19.39 ms` (`206 agg tok/s`)** | 1-CTA fused MoE TopK+Scatter + `v8` GateUp |
+| **`BATCH4 VER4 + DF4`** (`B=4, blk=4, T=16`) | `31.54 + 4.03 = 35.57 ms` | **`31.04 + 4.18 = 35.22 ms`** | FP8 DFlash2 beats NVFP4 by `-1.1 ms` (`COMMIT4=2.30 ms` hidden) |
+| **`BATCH4 VER8_G / VER8_STOCH`** (`B=4, T=32`) | `56.67 / 57.16 ms` | **`55.12 / 55.56 ms` (`+0.43 ms` GPU topk)** | `DF8` reduced to **`8.71 ms`** (`-1.97 ms`) |
+| **`BATCH8 DEC1`** (`B=8, blk=1, T=8`) | — | **`25.94 ms` (`308 agg tok/s`)** | `8×262K` native static graph (`96–98%` DRAM ceiling) |
+| **`BATCH8 VER4 + DF4` / `VER6 + DF6`** | — | **`66.77 ms` / `76.66 ms`** | `cuBLASLt M>=48` cuts `VER6` `79.96→66.25 ms` (`-17.1%`) |
+| **`BATCH8 VER8_G / VER8_STOCH`** (`B=8, T=64`) | — | **`76.72 / 77.56 ms` (`+0.84 ms` GPU topk)** | `DF8 = 10.78 ms` + `T<=64` fused MoE routing |
 
-### 4. Verification & Production Stability
+### 6. Quality Benchmarks, Verification & Production Stability
 
 | Verification / Production Metric | Measured Result |
 | --- | --- |
+| **OpenAI HumanEval (164/164 real Python unit tests)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`154 / 164 = 93.90% Pass@1`**, single-stream avg **`210.7 tok/s`** |
+| **GSM8K (100 problems)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`98 / 100 = 98.0% Exact Match`**, single-stream avg **`164.7 tok/s`** |
 | **`--test-kernels`** (58 `sm_110a` PTX / `tcgen05` / MMA / WY / QSA / NVFP4 / GPU Penalties / HC4 `v2` self-tests) | **58/58 PASS**, 0 compiler warnings, 0 register spills |
 | **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** (11/11 solo, 4/4 concurrent slots bit-exact vs solo) |
 | **`--test-prefix-cache`** (7/7: Aligned Tip, Unaligned `pos%4==1`, Anchor retry, Cancel-Resume, Dense-exact, **Cross-slot D2D clone**, **3-tier eviction**) | **7/7 PASS**, `max_logit_diff = 0.000000`, `cos = 1.00000000` |
@@ -97,7 +145,7 @@ On DRIVE OS RT kernels (`58.68 GiB` usable unified RAM, `2 MiB` HugePages), `nvm
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Lightweight (Single User)** | `1 × 262,144` | **`16384`** | `32.00 GiB` | `~23.8 GiB` | `~8.2 GiB` | `2048` (default) | `~23 GiB` |
 | **Recommended Default** | **`4 × 262,144`** (`1.05M` pos) | **`21760`** | **`42.50 GiB`** | **`33.01 GiB`** (`2 Tip + 4 Anchor`) | **`7.66 GiB`** | `2048` (default) | **`~13.0 GiB`** |
-| **Max Concurrency (2M+ ctx)** | **`8 × 262,144`** (`2.10M` pos) | **`24576`** | **`48.00 GiB`** | **`~45.36 GiB`** (auto `1 Tip + 1 Anchor`) | **`~2.6 GiB`** | **`1024`** (recommended) | **`~7.3 GiB`** |
+| **Max Concurrency (2M+ ctx)** | **`8 × 262,144`** (`2.10M` pos) | **`24576`** | **`48.00 GiB`** | **`~45.19 GiB`** (auto `1 Tip + 1 Anchor`) | **`2.81 GiB`** | **`1024`** (recommended) | **`~7.3 GiB`** |
 
 Apply HugePages in one command (default `4×262K`; use `24576` for `8×262K`):
 
@@ -110,14 +158,14 @@ cat /proc/sys/vm/nr_hugepages && free -h
 
 ## One-Paste Coding Agent Quickstart Prompt
 
-Using **Claude Code / Codex / OpenClaw / Cursor** on your NVIDIA DRIVE Thor? Paste the prompt below directly to automate the entire `v0.2` setup, HugePages configuration, weight download, build, self-tests, and `systemd` service launch:
+Using **Claude Code / Codex / OpenClaw / Cursor** on your NVIDIA DRIVE Thor? Paste the prompt below directly to automate the entire `v0.2.1` setup, HugePages configuration, weight download, build, self-tests, and `systemd` service launch:
 
 ```text
-Please deploy and verify pico-thor-qwen4 v0.2 (Qwen4-35B-A3B-NVFP4 + DFlash2) on this NVIDIA DRIVE Thor (sm_110a) machine step by step:
+Please deploy and verify pico-thor-qwen4 v0.2.1 (Qwen4-35B-A3B-NVFP4 + DFlash2) on this NVIDIA DRIVE Thor (sm_110a) machine step by step:
 
 1. Check environment: verify CUDA (sm_110a support), g++, python3, free disk space (~25 GB needed), and RAM (`free -h`).
 2. Clone & install Python dependency:
-   git clone --branch v0.2 https://github.com/tu95/pico-thor-qwen4.git
+   git clone --branch v0.2.1 https://github.com/tu95/pico-thor-qwen4.git
    cd pico-thor-qwen4
    pip install -r requirements.txt
 3. Download raw Hugging Face Safetensors weights (no conversion needed):
