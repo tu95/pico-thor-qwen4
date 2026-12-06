@@ -23,7 +23,7 @@ struct LtPlan {
 struct LtManager {
     static constexpr int    kNvfp4Slots     = 8;
     static constexpr size_t kNvfp4SlotWs    = 4ull << 20; // 8 * 4 MiB = 32 MiB exact!
-    static constexpr int    kFastMpMax      = 192;        // mp = 16..3072 (step 16)
+    static constexpr int    kFastMpMax      = 256;        // mp = 16..4096 (step 16)
     LtContext ctx{};
     cublasLtMatmulDesc_t nvfp4_slot_desc[kNvfp4Slots] = {};
     LtPlan* nvfp4_gu_fast[kFastMpMax + 1]             = {};
@@ -3741,8 +3741,8 @@ void lt_warmup_prefill_plans() {
             m.get_fp8_plan(mp, 256, nkv);
         }
     }
-    // Native NVFP4 MoE GateUp (N=1024, K=2048) & Down (N=2048, K=512) for M_pad=16..3072
-    for (int mp = 16; mp <= 3072; mp += 16) {
+    // Native NVFP4 MoE GateUp (N=1024, K=2048) & Down (N=2048, K=512) for M_pad=16..4096
+    for (int mp = 16; mp <= 4096; mp += 16) {
         m.get_nvfp4_plan(mp, 2 * kMoeFF, kHidden);
         m.get_nvfp4_plan(mp, kHidden, kMoeFF);
     }

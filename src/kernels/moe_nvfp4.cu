@@ -2039,7 +2039,7 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
     uint8_t* x_tok_scales = base + off0; off0 += align256((size_t)T * (kHidden / 16)); // <= 256 KiB (L2!)
 
     static int sp_moe = 0;
-    const bool do_sp = subprof_enabled() && (T == 2048) && run_shared && (++sp_moe == 20);
+    const bool do_sp = subprof_enabled() && (T == 2048 || T == 4096) && run_shared && (++sp_moe == 20);
     cudaEvent_t ev0 = nullptr, ev1 = nullptr; float dt = 0;
     double t_cs=0, t_qx=0, t_shgu=0, t_shsi=0, t_shdn=0, t_shgs=0, t_h2d=0;
     double t_gath=0, t_gu=0, t_swi=0, t_dn=0, t_comb=0, t_cpu_launch=0;
@@ -2240,7 +2240,7 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
                                   + align256((size_t)total_sf_pad * (kHidden / 16));
         const size_t dn_buf_bytes = align256((size_t)total_m_pad * kHidden * 2);
         const bool use_pipe = (moe_opt_mode >= 3) && (n_st_used >= 1)
-                           && (off0 + x_buf_bytes + dn_buf_bytes + pipe_gu_bytes + pipe_ic_bytes + pipe_is_bytes <= (188ull << 20));
+                           && (off0 + x_buf_bytes + dn_buf_bytes + pipe_gu_bytes + pipe_ic_bytes + pipe_is_bytes <= (236ull << 20));
 
         __nv_bfloat16* dn_out = nullptr;
 

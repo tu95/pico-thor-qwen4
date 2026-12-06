@@ -338,7 +338,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     ws_qsa_v_.alloc((size_t)kMaxChunk * kQsaKVDim * 2);
     ws_qsa_iqk_.alloc((size_t)kMaxChunk * kIdxProjDim * 2);
     ws_qsa_attn_.alloc((size_t)kMaxChunk * kQsaQDim * 2);
-    ws_shared_big_.alloc(192ull << 20); // 192 MiB shared between MoE (<=129 MiB @ T=4096), GDN WY & QSA!
+    ws_shared_big_.alloc(240ull << 20); // 240 MiB shared between MoE (MODE=3 @ T=4096 <=224 MiB), GDN WY & QSA!
     ws_qsa_topk_.alloc((size_t)kMaxChunk * kIdxTopBlocks * 4);
     ws_qsa_split_o_.alloc((size_t)kMaxSlots * kDfBlock * kQsaQHeads * kQsaSplits * kQsaHeadDim * 4);
     ws_qsa_split_ml_.alloc((size_t)kMaxSlots * kDfBlock * kQsaQHeads * kQsaSplits * 2 * 4);
@@ -4173,6 +4173,26 @@ void Engine::run_profile(int prefill_len) {
         slot.qsa_kv_pool.zero(stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
         profile_forward("PREFILL_128K", std::min(prefill_len, kMaxChunk), 129024, true, true, true);
+    }
+    if (cfg_.max_context >= 262144) {
+        slot.qsa_kv_pool.zero(stream_main_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        profile_forward("PREFILL_256K", std::min(prefill_len, kMaxChunk), 258048, true, true, true);
+    }
+    if (const char* p4 = std::getenv("PICO_PROFILE_4K"); p4 && std::atoi(p4) != 0) {
+        slot.qsa_kv_pool.zero(stream_main_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        profile_forward("PREFILL_4K_24K", 4096, 20480, true, true, true);
+        if (cfg_.max_context >= 131072) {
+            slot.qsa_kv_pool.zero(stream_main_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            profile_forward("PREFILL_4K_128K", 4096, 126976, true, true, true);
+        }
+        if (cfg_.max_context >= 262144) {
+            slot.qsa_kv_pool.zero(stream_main_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            profile_forward("PREFILL_4K_256K", 4096, 258048, true, true, true);
+        }
     }
     profile_forward("DECODE_T1", 1, prefill_len, true, false, true);
     profile_forward("VERIFY_T8", 8, prefill_len + 1, false, true, false);
