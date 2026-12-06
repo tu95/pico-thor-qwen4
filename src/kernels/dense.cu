@@ -21,7 +21,13 @@ struct LtPlan {
 };
 
 struct LtManager {
+    static constexpr int    kNvfp4Slots     = 8;
+    static constexpr size_t kNvfp4SlotWs    = 4ull << 20; // 8 * 4 MiB = 32 MiB exact!
+    static constexpr int    kFastMpMax      = 192;        // mp = 16..3072 (step 16)
     LtContext ctx{};
+    cublasLtMatmulDesc_t nvfp4_slot_desc[kNvfp4Slots] = {};
+    LtPlan* nvfp4_gu_fast[kFastMpMax + 1]             = {};
+    LtPlan* nvfp4_dn_fast[kFastMpMax + 1]             = {};
     std::unordered_map<uint64_t, LtPlan> fp8_plans;
     std::unordered_map<uint64_t, LtPlan> fp8_fp8out_plans;
     std::unordered_map<uint64_t, LtPlan> nvfp4_plans;
@@ -36,9 +42,30 @@ struct LtManager {
         CUDA_CHECK(cudaMalloc(&ctx.d_x_scale, sizeof(float)));
         float one = 1.0f;
         CUDA_CHECK(cudaMemcpy(ctx.d_one, &one, sizeof(float), cudaMemcpyHostToDevice));
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        const void* dummy_ptr = ctx.workspace;
+        for (int s = 0; s < kNvfp4Slots; ++s) {
+            CUBLAS_CHECK(cublasLtMatmulDescCreate(&nvfp4_slot_desc[s], CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_slot_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)));
+        }
     }
 
     ~LtManager() {
+        for (int s = 0; s < kNvfp4Slots; ++s) {
+            if (nvfp4_slot_desc[s]) cublasLtMatmulDescDestroy(nvfp4_slot_desc[s]);
+        }
+        for (auto& kv : nvfp4_plans) {
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+            if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
+            if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
+            if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
+        }
         for (auto& kv : fp8_plans) {
             if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
             if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
@@ -51,12 +78,6 @@ struct LtManager {
             if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
             if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
             if (kv.second.D)    cublasLtMatrixLayoutDestroy(kv.second.D);
-        }
-        for (auto& kv : nvfp4_plans) {
-            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
-            if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
-            if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
-            if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
         }
         if (ctx.d_x_scale)   cudaFree(ctx.d_x_scale);
         if (ctx.d_part_amax) cudaFree(ctx.d_part_amax);
@@ -145,42 +166,41 @@ struct LtManager {
 
     LtPlan& get_nvfp4_plan(int M_pad, int N, int K) {
         ensure_init();
+        const int idx = M_pad >> 4;
+        if ((M_pad & 15) == 0 && idx >= 1 && idx <= kFastMpMax) {
+            if (N == 2 * kMoeFF && K == kHidden && nvfp4_gu_fast[idx]) return *nvfp4_gu_fast[idx];
+            if (N == kHidden    && K == kMoeFF  && nvfp4_dn_fast[idx]) return *nvfp4_dn_fast[idx];
+        }
         uint64_t key = plan_key(M_pad, N, K);
         auto it = nvfp4_plans.find(key);
         if (it != nvfp4_plans.end()) return it->second;
 
         LtPlan p{};
-        CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
-        cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode)));
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)));
-        // Heuristic validation requires valid aligned non-null scale pointers on Blackwell!
-        const void* dummy_ptr = ctx.workspace;
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)));
-        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)));
-
         CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.A, CUDA_R_4F_E2M1, K, N, K));
         CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.B, CUDA_R_4F_E2M1, K, M_pad, K));
         CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.C, CUDA_R_16BF,    N, M_pad, N));
 
         cublasLtMatmulPreference_t pref = nullptr;
         CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        const size_t max_ws = kNvfp4SlotWs;
         CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.workspace_bytes, sizeof(ctx.workspace_bytes)));
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)));
         cublasLtMatmulHeuristicResult_t res{};
         int ret = 0;
         CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-            ctx.handle, p.desc, p.A, p.B, p.C, p.C, pref, 1, &res, &ret));
+            ctx.handle, nvfp4_slot_desc[0], p.A, p.B, p.C, p.C, pref, 1, &res, &ret));
         cublasLtMatmulPreferenceDestroy(pref);
         if (ret == 0) {
             fprintf(stderr, "[pico-qwen4] cuBLASLt NVFP4 heuristic failed for M=%d N=%d K=%d\n", M_pad, N, K);
             std::exit(1);
         }
         p.algo = res.algo;
-        return nvfp4_plans.emplace(key, p).first->second;
+        LtPlan& stored = nvfp4_plans.emplace(key, p).first->second;
+        if ((M_pad & 15) == 0 && idx >= 1 && idx <= kFastMpMax) {
+            if (N == 2 * kMoeFF && K == kHidden) nvfp4_gu_fast[idx] = &stored;
+            if (N == kHidden    && K == kMoeFF)  nvfp4_dn_fast[idx] = &stored;
+        }
+        return stored;
     }
 };
 
@@ -3788,22 +3808,36 @@ void lt_nvfp4_gemm_bf16out(const uint8_t* W_codes,
                            __nv_bfloat16* Y_bf16,
                            int M_pad, int N, int K,
                            cudaStream_t stream) {
+    lt_nvfp4_gemm_bf16out_slot(0, W_codes, W_scales, X_codes, X_scales, Y_bf16, M_pad, N, K, stream);
+}
+
+void lt_nvfp4_gemm_bf16out_slot(int slot,
+                                const uint8_t* W_codes,
+                                const uint8_t* W_scales,
+                                const uint8_t* X_codes,
+                                const uint8_t* X_scales,
+                                __nv_bfloat16* Y_bf16,
+                                int M_pad, int N, int K,
+                                cudaStream_t stream) {
     LtManager& m = lt_mgr();
     LtPlan& p = m.get_nvfp4_plan(M_pad, N, K);
+    const int s = slot & (LtManager::kNvfp4Slots - 1);
+    cublasLtMatmulDesc_t desc = m.nvfp4_slot_desc[s];
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-        p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W_scales, sizeof(W_scales)));
+        desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W_scales, sizeof(W_scales)));
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-        p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &X_scales, sizeof(X_scales)));
+        desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &X_scales, sizeof(X_scales)));
+    void* ws_ptr = static_cast<uint8_t*>(m.ctx.workspace) + (size_t)s * LtManager::kNvfp4SlotWs;
     const float alpha = 1.0f, beta = 0.0f;
     CUBLAS_CHECK(cublasLtMatmul(
-        m.ctx.handle, p.desc,
+        m.ctx.handle, desc,
         &alpha,
         W_codes, p.A,
         X_codes, p.B,
         &beta,
         Y_bf16,  p.C,
         Y_bf16,  p.C,
-        &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream));
+        &p.algo, ws_ptr, LtManager::kNvfp4SlotWs, stream));
 }
 
 bool dense_linear(cublasHandle_t cublas,

@@ -53,6 +53,16 @@ void lt_nvfp4_gemm_bf16out(const uint8_t* W_codes,
                            int M_pad, int N, int K,
                            cudaStream_t stream);
 
+// Multi-stream concurrent variant (slot in 0..7 uses isolated MatmulDesc + 4 MiB workspace slice!)
+void lt_nvfp4_gemm_bf16out_slot(int slot,
+                                const uint8_t* W_codes,
+                                const uint8_t* W_scales,
+                                const uint8_t* X_codes,
+                                const uint8_t* X_scales,
+                                __nv_bfloat16* Y_bf16,
+                                int M_pad, int N, int K,
+                                cudaStream_t stream);
+
 // Scratch buffer for FP8 prefill (M > 8): allocate >= 52 MiB once in engine workspace.
 // Returns true ONLY if skip_row_scale==true AND the Blackwell cuBLASLt FP8 path ran without applying W.row_scale
 // (in which case the caller MUST multiply output column n by W.row_scale[n] in its fused consumer kernel!).

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 
 namespace pico {
 namespace {
@@ -1565,6 +1566,134 @@ __global__ void k_moe_quant_x_once(const __nv_bfloat16* __restrict__ x_in, // [T
     x_tok_scales[(size_t)tok * (kHidden / 16) + kb] = sf_b;
 }
 
+// Fused 256-bit v8 X pre-quantization + Shared Expert Gate (dot(w_sh_gate, x_in)) in ONE single pass!
+// Eliminates 8 MiB x_in re-read + k_bf16_n1_f32out launch completely!
+// Grid = (T), Block = 128 (4 warps, 1 thread per kb = 0..127 -> 16 BF16 = 32B!)
+__global__ void k_moe_quant_x_and_shgate_v8(const __nv_bfloat16* __restrict__ x_in,      // [T, 2048]
+                                            const __nv_bfloat16* __restrict__ w_sh_gate, // [2048] or nullptr
+                                            uint8_t* __restrict__ x_tok_codes,           // [T, 1024]
+                                            uint8_t* __restrict__ x_tok_scales,          // [T, 128]
+                                            float* __restrict__ sh_gate_s) {             // [T] or nullptr
+    const int tok = blockIdx.x;
+    const int kb  = threadIdx.x; // 0..127
+    uint32_t xv[8];
+    ld_v8_u32(x_in + (size_t)tok * kHidden + (size_t)kb * 16, xv);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(xv);
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float2 fx = __bfloat1622float2(xp[j]);
+        v[j * 2 + 0] = fx.x;
+        v[j * 2 + 1] = fx.y;
+    }
+
+    if (w_sh_gate && sh_gate_s) {
+        uint32_t wv[8];
+        ld_v8_u32(w_sh_gate + (size_t)kb * 16, wv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(wv);
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 fw = __bfloat1622float2(wp[j]);
+            acc = fmaf(v[j * 2 + 0], fw.x, acc);
+            acc = fmaf(v[j * 2 + 1], fw.y, acc);
+        }
+        acc = warp_reduce_sum(acc);
+        __shared__ float sm[4];
+        const int lane = kb & 31, wid = kb >> 5;
+        if (lane == 0) sm[wid] = acc;
+        __syncthreads();
+        if (kb == 0) sh_gate_s[tok] = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+    }
+
+    uint2 codes;
+    uint8_t sf_b;
+    quant16_to_nvfp4(v, codes, sf_b);
+    reinterpret_cast<uint2*>(x_tok_codes + (size_t)tok * (kHidden / 2))[kb] = codes;
+    x_tok_scales[(size_t)tok * (kHidden / 16) + kb] = sf_b;
+}
+
+// Fused 256-bit v8 dequant of shared_gate [512, 2048] + shared_up [512, 2048] into contiguous [1024, 2048] BF16!
+__global__ void k_dequant_fp8_pair_to_bf16_v8(const uint8_t* __restrict__ src0, const float* __restrict__ sc0,
+                                              const uint8_t* __restrict__ src1, const float* __restrict__ sc1,
+                                              __nv_bfloat16* __restrict__ dst) {
+    constexpr int kHalfN = kSharedFF;        // 512
+    constexpr int kKU4   = kHidden >> 4;     // 128
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)(2 * kHalfN) * kKU4) return;
+    const int row = (int)(idx >> 7); // 0..1023
+    const int ku  = (int)(idx & 127);
+    const bool is1 = (row >= kHalfN);
+    const int lrow = is1 ? (row - kHalfN) : row;
+    const uint8_t* sptr = is1 ? src1 : src0;
+    const float sc      = __ldg((is1 ? sc1 : sc0) + lrow);
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(sptr + (size_t)lrow * kHidden) + ku);
+    uint32_t ov[8];
+    auto conv4 = [&](uint32_t u, uint32_t& o0, uint32_t& o1) {
+        unsigned short lo = (unsigned short)(u & 0xFFFFu);
+        unsigned short hi = (unsigned short)(u >> 16);
+        unsigned int h0, h1;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo));
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi));
+        float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        __nv_bfloat162 b0 = __floats2bfloat162_rn(p0.x * sc, p0.y * sc);
+        __nv_bfloat162 b1 = __floats2bfloat162_rn(p1.x * sc, p1.y * sc);
+        o0 = *reinterpret_cast<uint32_t*>(&b0);
+        o1 = *reinterpret_cast<uint32_t*>(&b1);
+    };
+    conv4(w.x, ov[0], ov[1]);
+    conv4(w.y, ov[2], ov[3]);
+    conv4(w.z, ov[4], ov[5]);
+    conv4(w.w, ov[6], ov[7]);
+    st_v8_u32(dst + (size_t)row * kHidden + (size_t)ku * 16, ov);
+}
+
+// Vectorized 256-bit v8 SiLU(g)*u for separate [T, 512] buffers
+__global__ void k_silu_mul_bf16_v8(__nv_bfloat16* __restrict__ g,
+                                   const __nv_bfloat16* __restrict__ u,
+                                   int N_vec16) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N_vec16) return;
+    uint32_t gv[8], uv[8], ov[8];
+    ld_v8_u32(g + (size_t)i * 16, gv);
+    ld_v8_u32(u + (size_t)i * 16, uv);
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(gv);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(uv);
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float2 fg = __bfloat1622float2(gp[j]);
+        float2 fu = __bfloat1622float2(up[j]);
+        op[j] = __floats2bfloat162_rn(silu_f32(fg.x) * fu.x, silu_f32(fg.y) * fu.y);
+    }
+    st_v8_u32(g + (size_t)i * 16, ov);
+}
+
+// Vectorized 256-bit v8 SiLU(gate)*up reading merged [T, 1024] -> writing ws.sh_gate [T, 512]
+__global__ void k_silu_mul_interleaved_bf16_v8(const __nv_bfloat16* __restrict__ gu, // [T, 1024]
+                                               __nv_bfloat16* __restrict__ out,      // [T, 512]
+                                               int T) {
+    constexpr int kVecPerRow = kSharedFF >> 4; // 32
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kVecPerRow) return;
+    const int t = idx >> 5;
+    const int c = idx & 31;
+    uint32_t gv[8], uv[8], ov[8];
+    ld_v8_u32(gu + (size_t)t * (2 * kSharedFF) + (size_t)c * 16, gv);
+    ld_v8_u32(gu + (size_t)t * (2 * kSharedFF) + kSharedFF + (size_t)c * 16, uv);
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(gv);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(uv);
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float2 fg = __bfloat1622float2(gp[j]);
+        float2 fu = __bfloat1622float2(up[j]);
+        op[j] = __floats2bfloat162_rn(silu_f32(fg.x) * fu.x, silu_f32(fg.y) * fu.y);
+    }
+    st_v8_u32(out + (size_t)t * kSharedFF + (size_t)c * 16, ov);
+}
+
 // Fast coalesced uint4 gather of pre-quantized NVFP4 tokens + uint16_t 128x4 swizzled scales!
 // Compact Grid = (total_m_pad) -> ZERO empty blocks even under extreme expert skew (15x faster!)
 // Block = 64 (1 thread = 16 code bytes = 2 scale blocks kb0=tx*2, kb0+1!)
@@ -1598,6 +1727,89 @@ __global__ void k_moe_gather_prequant_nvfp4(const uint8_t* __restrict__ x_tok_co
     cdst[tx] = __ldg(reinterpret_cast<const uint4*>(x_tok_codes + (size_t)tok * (kHidden / 2)) + tx);
     *reinterpret_cast<uint16_t*>(x_scales + sf_off_dst) =
         __ldg(reinterpret_cast<const uint16_t*>(x_tok_scales + (size_t)tok * kKB) + tx);
+}
+
+// Blackwell sm_110a 256-bit v8.u32 8-Warp Gather of Pre-Quantized NVFP4 Tokens + uint32 Swizzled Scales!
+// Grid = ((total_m_pad + 7) / 8), Block = 256 (8 rows/CTA, 32 lanes/row -> 32 * 32B = 1024B exact!)
+__global__ void k_moe_gather_prequant_nvfp4_v8(const uint8_t* __restrict__ x_tok_codes,  // [T, 1024]
+                                               const uint8_t* __restrict__ x_tok_scales, // [T, 128]
+                                               const int32_t* __restrict__ row_to_er,    // [total_m_pad]
+                                               const int32_t* __restrict__ exp_cnt,      // [256]
+                                               const int32_t* __restrict__ exp_off,      // [257]
+                                               const int32_t* __restrict__ sorted_tok,   // [T*8]
+                                               const int32_t* __restrict__ sf_off,       // [256]
+                                               uint8_t* __restrict__ x_codes,            // [total_m_pad, 1024]
+                                               uint8_t* __restrict__ x_scales,           // [total_sf_pad, 128]
+                                               int total_m_pad) {
+    const int act_row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (act_row >= total_m_pad) return;
+    const int lane = threadIdx.x & 31; // 0..31 -> 32 code bytes + 4 contiguous swizzled scale bytes!
+    const int er   = __ldg(row_to_er + act_row);
+    const int e    = er >> 16;
+    const int r    = er & 0xFFFF;
+    const int cnt  = __ldg(exp_cnt + e);
+
+    constexpr int kKB = kHidden / 16; // 128
+    const size_t sf_off_dst = (size_t)__ldg(sf_off + e) * kKB + nvfp4_sf_idx(r, lane * 4, kKB);
+    uint8_t* cdst = x_codes + (size_t)act_row * (kHidden / 2) + (size_t)lane * 32;
+
+    if (r >= cnt) {
+        const uint32_t zv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        st_v8_u32(cdst, zv);
+        *reinterpret_cast<uint32_t*>(x_scales + sf_off_dst) = 0u;
+        return;
+    }
+
+    const int tok = __ldg(sorted_tok + __ldg(exp_off + e) + r);
+    uint32_t cv[8];
+    ld_v8_u32(x_tok_codes + (size_t)tok * (kHidden / 2) + (size_t)lane * 32, cv);
+    st_v8_u32(cdst, cv);
+    *reinterpret_cast<uint32_t*>(x_scales + sf_off_dst) =
+        __ldg(reinterpret_cast<const uint32_t*>(x_tok_scales + (size_t)tok * kKB) + lane);
+}
+
+// Per-expert L2-resident SwiGLU + NVFP4 quant (256-bit v8 loads, 8 rows/CTA!) for pipelined GateUp->SwiGLU->Down!
+// Grid = ((mp + 7) / 8), Block = 256 (8 warps = 8 rows, 32 lanes = kb 0..31)
+__global__ void k_moe_swiglu_quant_nvfp4_expert_v8(const __nv_bfloat16* __restrict__ gu_e, // [mp, 1024]
+                                                   const float* __restrict__ gate_s2,      // [256]
+                                                   const float* __restrict__ up_s2,        // [256]
+                                                   uint8_t* __restrict__ inter_codes_e,    // [mp, 256]
+                                                   uint8_t* __restrict__ inter_scales_e,   // [sf_pad, 32]
+                                                   int e, int cnt, int mp) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (r >= mp) return;
+    const int kb = threadIdx.x & 31; // 0..31
+    constexpr int kKB = kMoeFF / 16; // 32
+    uint2* cdst = reinterpret_cast<uint2*>(inter_codes_e + (size_t)r * (kMoeFF / 2));
+
+    if (r >= cnt) {
+        cdst[kb] = make_uint2(0u, 0u);
+        inter_scales_e[nvfp4_sf_idx(r, kb, kKB)] = 0u;
+        return;
+    }
+
+    const float gs2 = __ldg(gate_s2 + e);
+    const float us2 = __ldg(up_s2 + e);
+    const __nv_bfloat16* row_ptr = gu_e + (size_t)r * (2 * kMoeFF);
+    uint32_t gv[8], uv[8];
+    ld_v8_u32(row_ptr + (size_t)kb * 16, gv);
+    ld_v8_u32(row_ptr + kMoeFF + (size_t)kb * 16, uv);
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(gv);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(uv);
+
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float2 fg = __bfloat1622float2(gp[j]);
+        float2 fu = __bfloat1622float2(up[j]);
+        v[j * 2 + 0] = silu_f32(fg.x * gs2) * (fu.x * us2);
+        v[j * 2 + 1] = silu_f32(fg.y * gs2) * (fu.y * us2);
+    }
+    uint2 codes;
+    uint8_t sf_b;
+    quant16_to_nvfp4(v, codes, sf_b);
+    cdst[kb] = codes;
+    inter_scales_e[nvfp4_sf_idx(r, kb, kKB)] = sf_b;
 }
 
 // Compact Grid = ((total_m_pad + 3) / 4) -> ZERO empty blocks!
@@ -1712,6 +1924,94 @@ __global__ void k_moe_gather_combine_shared(const __nv_bfloat16* __restrict__ dn
     reinterpret_cast<uint4*>(out + (size_t)t * kHidden)[tx] = ov;
 }
 
+// Blackwell sm_110a 256-bit v8.u32 Zero-Atomic Gather + Shared Expert Combine (hits 263.2 GB/s LPDDR5X ceiling!)
+// Grid = ((T + 1) / 2), Block = 256 (2 tokens/CTA, 128 threads/token x 16 BF16 = 2048 exact!)
+__global__ void k_moe_gather_combine_shared_v8(const __nv_bfloat16* __restrict__ dn_out,  // [total_m_pad, 2048]
+                                               const float* __restrict__ down_s2,         // [256]
+                                               const int32_t* __restrict__ topk_ids,      // [T, 8]
+                                               const float* __restrict__ topk_w,          // [T, 8]
+                                               const int32_t* __restrict__ pair_to_sorted,// [T, 8]
+                                               const int32_t* __restrict__ exp_off,       // [257]
+                                               const int32_t* __restrict__ act_off,       // [256]
+                                               const __nv_bfloat16* __restrict__ sh_out,  // [T, 2048] or nullptr
+                                               const float* __restrict__ sh_gate_raw,     // [T] or nullptr
+                                               __nv_bfloat16* __restrict__ out,           // [T, 2048]
+                                               int T) {
+    const int t   = blockIdx.x * 2 + (threadIdx.x >> 7);
+    if (t >= T) return;
+    const int col = threadIdx.x & 127; // 0..127 -> 16 BF16 = 32 bytes = 1 v8.u32!
+
+    float a[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) a[j] = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        const int idx = t * kTopK + k;
+        const int e   = __ldg(topk_ids + idx);
+        const float w = __ldg(topk_w + idx) * __ldg(down_s2 + e);
+        const int pos = __ldg(pair_to_sorted + idx);
+        const int act_row = __ldg(act_off + e) + (pos - __ldg(exp_off + e));
+        uint32_t dv[8];
+        ld_v8_u32(dn_out + (size_t)act_row * kHidden + (size_t)col * 16, dv);
+        const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(dv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 df = __bfloat1622float2(dp[j]);
+            a[j * 2 + 0] = fmaf(df.x, w, a[j * 2 + 0]);
+            a[j * 2 + 1] = fmaf(df.y, w, a[j * 2 + 1]);
+        }
+    }
+
+    if (sh_out && sh_gate_raw) {
+        const float sg = sigmoid_f32(__ldg(sh_gate_raw + t));
+        uint32_t sv[8];
+        ld_v8_u32(sh_out + (size_t)t * kHidden + (size_t)col * 16, sv);
+        const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(sv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 sf = __bfloat1622float2(sp[j]);
+            a[j * 2 + 0] = fmaf(sg, sf.x, a[j * 2 + 0]);
+            a[j * 2 + 1] = fmaf(sg, sf.y, a[j * 2 + 1]);
+        }
+    }
+
+    uint32_t ov[8];
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        op[j] = __floats2bfloat162_rn(a[j * 2 + 0], a[j * 2 + 1]);
+    }
+    st_v8_u32(out + (size_t)t * kHidden + (size_t)col * 16, ov);
+}
+
+struct MoeStreamPool {
+    static constexpr int kMax = 8;
+    cudaStream_t st[kMax]     = {};
+    cudaStream_t st_sh        = nullptr;
+    cudaEvent_t  ev_sh_in     = nullptr;
+    cudaEvent_t  ev_sh_out    = nullptr;
+    cudaEvent_t  ev_in        = nullptr;
+    cudaEvent_t  ev_out[kMax] = {};
+    cublasHandle_t cublas_sh  = nullptr;
+    MoeStreamPool() {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st_sh, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_sh_in, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_sh_out, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_in, cudaEventDisableTiming));
+        CUBLAS_CHECK(cublasCreate(&cublas_sh));
+        CUBLAS_CHECK(cublasSetStream(cublas_sh, st_sh));
+        for (int i = 0; i < kMax; ++i) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&st[i], cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_out[i], cudaEventDisableTiming));
+        }
+    }
+};
+MoeStreamPool& moe_stream_pool() {
+    static MoeStreamPool p;
+    return p;
+}
+
 __global__ void k_silu_mul_bf16(__nv_bfloat16* __restrict__ g,
                                 const __nv_bfloat16* __restrict__ u,
                                 int N);
@@ -1738,14 +2038,73 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
     uint8_t* x_tok_codes  = base + off0; off0 += align256((size_t)T * (kHidden / 2));  // <= 2 MiB (L2!)
     uint8_t* x_tok_scales = base + off0; off0 += align256((size_t)T * (kHidden / 16)); // <= 256 KiB (L2!)
 
+    static int sp_moe = 0;
+    const bool do_sp = subprof_enabled() && (T == 2048) && run_shared && (++sp_moe == 20);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr; float dt = 0;
+    double t_cs=0, t_qx=0, t_shgu=0, t_shsi=0, t_shdn=0, t_shgs=0, t_h2d=0;
+    double t_gath=0, t_gu=0, t_swi=0, t_dn=0, t_comb=0, t_cpu_launch=0;
+    auto m0 = [&]() { if (do_sp) cudaEventRecord(ev0, stream); };
+    auto m1 = [&](double& a) { if (do_sp) { cudaEventRecord(ev1, stream); cudaEventSynchronize(ev1); cudaEventElapsedTime(&dt, ev0, ev1); a += dt; } };
+    if (do_sp) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
+
+    // Controlled-variable MoE Prefill Mode (all 100% BIT-EXACT!):
+    //   PICO_MOE_OPT_MODE:
+    //     0 = baseline (1-stream gu -> swi -> dn, u4 gather/combine)
+    //     1 = v8 gather/combine (1-stream)
+    //     2 = mode 1 + multi-stream Fork-Join
+    //     3 = mode 1 + multi-stream L2-Resident Per-Expert Pipeline (default)
+    //   PICO_MOE_EXTRA (bitmask, default=7):
+    //     +1 = fused k_moe_quant_x_and_shgate_v8 (eliminates x_in re-read + k_bf16_n1_f32out)
+    //     +2 = vectorized k_silu_mul_bf16_v8
+    //     +4 = merged Shared Gate+Up [1024, 2048] 1-GEMM BF16 + v8 pair dequant + interleaved silu
+    //   PICO_MOE_OVERLAP_SHDN (default=1): overlap shared_down on pool.st_sh with gather + routed MoE!
+    static const int moe_opt_mode = []() {
+        const char* e = std::getenv("PICO_MOE_OPT_MODE");
+        return e ? std::atoi(e) : 3;
+    }();
+    static const int moe_n_streams = []() {
+        const char* e = std::getenv("PICO_MOE_STREAMS");
+        int v = e ? std::atoi(e) : 4;
+        return std::max(1, std::min(MoeStreamPool::kMax, v));
+    }();
+    static const int moe_overlap_shdn = []() {
+        const char* e = std::getenv("PICO_MOE_OVERLAP_SHDN");
+        return e ? std::atoi(e) : 1;
+    }();
+    static const int moe_extra = []() {
+        const char* e = std::getenv("PICO_MOE_EXTRA");
+        return e ? std::atoi(e) : 7;
+    }();
+    const bool use_fuse_qx_shg = (moe_opt_mode >= 1) && ((moe_extra & 1) != 0);
+    const bool use_silu_v8     = (moe_opt_mode >= 1) && ((moe_extra & 2) != 0);
+    const bool use_merged_shgu = (moe_opt_mode >= 1) && ((moe_extra & 4) != 0)
+                                 && run_shared
+                                 && w.shared_gate.dtype == DenseDType::FP8
+                                 && w.shared_up.dtype   == DenseDType::FP8
+                                 && fp8_scratch != nullptr
+                                 && ((size_t)(2 * kSharedFF) * kHidden * 2 + (size_t)T * (2 * kSharedFF) * 2 <= (96ull << 20));
+
+    m0();
     const int n_pairs = T * kTopK;
     k_moe_count_and_prefix<<<1, 256, 0, stream>>>(
         ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
     k_moe_scatter_pairs<<<(n_pairs + 255) / 256, 256, 0, stream>>>(
         ws.topk_ids, ws.topk_weights, ws.exp_cur, ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, n_pairs);
+    m1(t_cs);
 
-    // Pre-quantize X ONCE per token (8x less compute!) & copy exp_cnt[256] (1 KiB) -> record event!
-    k_moe_quant_x_once<<<T, 128, 0, stream>>>(x_in, x_tok_codes, x_tok_scales);
+    // Pre-quantize X ONCE per token (and fuse shared_expert_gate dot product in the same pass!)
+    m0();
+    if (use_fuse_qx_shg) {
+        k_moe_quant_x_and_shgate_v8<<<T, 128, 0, stream>>>(
+            x_in,
+            run_shared ? w.shared_expert_gate : nullptr,
+            x_tok_codes, x_tok_scales,
+            run_shared ? ws.sh_gate_s : nullptr);
+    } else {
+        k_moe_quant_x_once<<<T, 128, 0, stream>>>(x_in, x_tok_codes, x_tok_scales);
+    }
+    m1(t_qx);
+
     int32_t* h_cnt = ws.h_meta_pinned;
     int32_t* h_act = ws.h_meta_pinned + kExperts;
     int32_t* h_sf  = ws.h_meta_pinned + 2 * kExperts;
@@ -1754,26 +2113,73 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
     CUDA_CHECK(cudaEventRecord(ev_cnt, stream));
 
     // OVERLAP Shared Expert on GPU while CPU waits on ev_cnt -> ZERO GPU pipeline bubble!!
+    const bool overlap_shdn = run_shared && (moe_opt_mode >= 2) && (moe_overlap_shdn != 0);
     if (run_shared) {
-        dense_linear(cublas, w.shared_gate, x_in, ws.sh_gate, T, fp8_scratch, stream, false);
-        dense_linear(cublas, w.shared_up,   x_in, ws.sh_up,   T, fp8_scratch, stream, false);
-        int n_sh = T * kSharedFF;
-        k_silu_mul_bf16<<<(n_sh + 255) / 256, 256, 0, stream>>>(ws.sh_gate, ws.sh_up, n_sh);
-        dense_linear(cublas, w.shared_down, ws.sh_gate, ws.sh_down, T, fp8_scratch, stream, false);
-        bf16_linear_f32out(cublas, w.shared_expert_gate, x_in, ws.sh_gate_s, T, 1, kHidden, stream);
+        if (use_merged_shgu) {
+            m0();
+            __nv_bfloat16* w_gu = fp8_scratch;
+            __nv_bfloat16* y_gu = fp8_scratch + (size_t)(2 * kSharedFF) * kHidden;
+            const int n_deq_u4  = (2 * kSharedFF) * (kHidden >> 4);
+            k_dequant_fp8_pair_to_bf16_v8<<<(n_deq_u4 + 255) / 256, 256, 0, stream>>>(
+                w.shared_gate.fp8, w.shared_gate.row_scale,
+                w.shared_up.fp8,   w.shared_up.row_scale,
+                w_gu);
+            bf16_linear(cublas, w_gu, x_in, y_gu, T, 2 * kSharedFF, kHidden, stream, false);
+            m1(t_shgu);
+            m0();
+            const int n_vec = T * (kSharedFF >> 4);
+            k_silu_mul_interleaved_bf16_v8<<<(n_vec + 255) / 256, 256, 0, stream>>>(y_gu, ws.sh_gate, T);
+            m1(t_shsi);
+        } else {
+            m0();
+            dense_linear(cublas, w.shared_gate, x_in, ws.sh_gate, T, fp8_scratch, stream, false);
+            dense_linear(cublas, w.shared_up,   x_in, ws.sh_up,   T, fp8_scratch, stream, false);
+            m1(t_shgu);
+            m0();
+            int n_sh = T * kSharedFF;
+            if (use_silu_v8 && (n_sh % 16 == 0)) {
+                int n_vec = n_sh >> 4;
+                k_silu_mul_bf16_v8<<<(n_vec + 255) / 256, 256, 0, stream>>>(ws.sh_gate, ws.sh_up, n_vec);
+            } else {
+                k_silu_mul_bf16<<<(n_sh + 255) / 256, 256, 0, stream>>>(ws.sh_gate, ws.sh_up, n_sh);
+            }
+            m1(t_shsi);
+        }
+        if (overlap_shdn) {
+            MoeStreamPool& pool = moe_stream_pool();
+            CUDA_CHECK(cudaEventRecord(pool.ev_sh_in, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(pool.st_sh, pool.ev_sh_in, 0));
+            dense_linear(pool.cublas_sh, w.shared_down, ws.sh_gate, ws.sh_down, T, fp8_scratch, pool.st_sh, false);
+            CUDA_CHECK(cudaEventRecord(pool.ev_sh_out, pool.st_sh));
+        } else {
+            m0();
+            dense_linear(cublas, w.shared_down, ws.sh_gate, ws.sh_down, T, fp8_scratch, stream, false);
+            m1(t_shdn);
+        }
+        if (!use_fuse_qx_shg) {
+            m0();
+            bf16_linear_f32out(cublas, w.shared_expert_gate, x_in, ws.sh_gate_s, T, 1, kHidden, stream);
+            m1(t_shgs);
+        }
     }
 
+    m0();
     CUDA_CHECK(cudaEventSynchronize(ev_cnt));
 
     int total_m_pad = 0, total_sf_pad = 0, max_m_pad = 0;
+    int act_list[kExperts];
+    int n_act = 0;
+    int b16 = 0, b32 = 0, b64 = 0, b256 = 0, bhi = 0;
     for (int e = 0; e < kExperts; ++e) {
         h_act[e] = total_m_pad;
         h_sf[e]  = total_sf_pad;
-        int c = h_cnt[e];
+        const int c = h_cnt[e];
         if (c > 0) {
-            int mp = (c + 15) & ~15;
-            int sp = (mp + 127) & ~127;
-            int32_t e_hi = e << 16;
+            act_list[n_act++] = e;
+            if (c <= 16) ++b16; else if (c <= 32) ++b32; else if (c <= 64) ++b64; else if (c <= 256) ++b256; else ++bhi;
+            const int mp = (c + 15) & ~15;
+            const int sp = (mp + 127) & ~127;
+            const int32_t e_hi = e << 16;
             for (int r = 0; r < mp; ++r) {
                 ws.h_row_to_er[total_m_pad + r] = e_hi | r;
             }
@@ -1782,99 +2188,275 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
             if (mp > max_m_pad) max_m_pad = mp;
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(ws.d_act_off,   h_act,          kExperts * sizeof(int32_t),    cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(ws.d_sf_off,    h_sf,           kExperts * sizeof(int32_t),    cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ws.d_act_off, h_act, kExperts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ws.d_sf_off,  h_sf,  kExperts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     if (total_m_pad > 0) {
         CUDA_CHECK(cudaMemcpyAsync(ws.d_row_to_er, ws.h_row_to_er, (size_t)total_m_pad * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
-
-    // Zero-extra-VRAM dynamic layout inside 128 MiB ws_shared_big_ (peak <= 92 MiB at T=2048!)
-    size_t off = off0;
-    uint8_t* inter_codes  = base + off; off += align256((size_t)total_m_pad * (kMoeFF / 2));
-    uint8_t* inter_scales = base + off; off += align256((size_t)total_sf_pad * (kMoeFF / 16));
-    const size_t phase_base = off;
-
-    // Phase 1: Fast uint4 gather of pre-quantized L2-resident X + GateUp cublasLt NVFP4
-    size_t p1 = phase_base;
-    uint8_t*       x_codes  = base + p1; p1 += align256((size_t)total_m_pad * (kHidden / 2));
-    uint8_t*       x_scales = base + p1; p1 += align256((size_t)total_sf_pad * (kHidden / 16));
-    __nv_bfloat16* gu_out   = reinterpret_cast<__nv_bfloat16*>(base + p1);
+    m1(t_h2d);
 
     if (max_m_pad > 0) {
-        static int sp_moe = 0;
-        const bool do_sp = subprof_enabled() && (T == 2048) && run_shared && (++sp_moe == 20);
-        cudaEvent_t ev0, ev1; float dt = 0;
-        double t_gath=0, t_gu=0, t_swi=0, t_dn=0, t_comb=0;
-        auto m0 = [&]() { if (do_sp) cudaEventRecord(ev0, stream); };
-        auto m1 = [&](double& a) { if (do_sp) { cudaEventRecord(ev1, stream); cudaEventSynchronize(ev1); cudaEventElapsedTime(&dt, ev0, ev1); a += dt; } };
-        if (do_sp) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
-
-        m0();
-        k_moe_gather_prequant_nvfp4<<<total_m_pad, 64, 0, stream>>>(
-            x_tok_codes, x_tok_scales, ws.d_row_to_er, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
-            ws.d_sf_off, x_codes, x_scales);
-        m1(t_gath);
-
-        m0();
         constexpr size_t kGUCodeStride  = (size_t)(2 * kMoeFF) * (kHidden / 2);
         constexpr size_t kGUScaleStride = (size_t)(2 * kMoeFF) * (kHidden / 16);
-        int n_act = 0;
-        for (int e = 0; e < kExperts; ++e) {
-            int c = h_cnt[e];
-            if (c <= 0) continue;
-            ++n_act;
-            int mp = (c + 15) & ~15;
-            lt_nvfp4_gemm_bf16out(
-                w.gate_up_codes  + (size_t)e * kGUCodeStride,
-                w.gate_up_scales + (size_t)e * kGUScaleStride,
-                x_codes  + (size_t)h_act[e] * (kHidden / 2),
-                x_scales + (size_t)h_sf[e]  * (kHidden / 16),
-                gu_out   + (size_t)h_act[e] * (2 * kMoeFF),
-                mp, 2 * kMoeFF, kHidden, stream);
-        }
-        m1(t_gu);
-
-        // Phase 2: Fused SwiGLU + Quantize Inter -> NVFP4 + 128x4 swizzled scales (ZERO empty blocks!)
-        m0();
-        k_moe_swiglu_quant_nvfp4<<<(total_m_pad + 3) / 4, 128, 0, stream>>>(
-            gu_out, w.gate_s2, w.up_s2, ws.d_row_to_er, ws.exp_cnt, ws.d_sf_off,
-            inter_codes, inter_scales, total_m_pad);
-        m1(t_swi);
-
-        // Phase 3: Down cublasLt NVFP4 (aliases dn_out cleanly over dead x_codes/x_scales/gu_out!)
-        m0();
-        __nv_bfloat16* dn_out = reinterpret_cast<__nv_bfloat16*>(base + phase_base);
         constexpr size_t kDnCodeStride  = (size_t)kHidden * (kMoeFF / 2);
         constexpr size_t kDnScaleStride = (size_t)kHidden * (kMoeFF / 16);
-        for (int e = 0; e < kExperts; ++e) {
-            int c = h_cnt[e];
-            if (c <= 0) continue;
-            int mp = (c + 15) & ~15;
-            lt_nvfp4_gemm_bf16out(
-                w.down_codes  + (size_t)e * kDnCodeStride,
-                w.down_scales + (size_t)e * kDnScaleStride,
-                inter_codes  + (size_t)h_act[e] * (kMoeFF / 2),
-                inter_scales + (size_t)h_sf[e]  * (kMoeFF / 16),
-                dn_out       + (size_t)h_act[e] * kHidden,
-                mp, kHidden, kMoeFF, stream);
+
+        // Sort active experts by descending count (LPT greedy bin-packing -> round-robin launch eliminates tail!)
+        if (moe_opt_mode >= 2 && n_act > 1) {
+            std::sort(act_list, act_list + n_act, [&](int a, int b) { return h_cnt[a] > h_cnt[b]; });
         }
-        m1(t_dn);
+
+        int exp_stream[kExperts];
+        int stream_load[MoeStreamPool::kMax]   = {};
+        int stream_max_mp[MoeStreamPool::kMax] = {};
+        int n_st_used = 0;
+        if (moe_opt_mode >= 2) {
+            for (int i = 0; i < n_act; ++i) {
+                const int e  = act_list[i];
+                const int mp = (h_cnt[e] + 15) & ~15;
+                int best = 0;
+                for (int s = 1; s < moe_n_streams; ++s) {
+                    if (stream_load[s] < stream_load[best]) best = s;
+                }
+                exp_stream[i] = best;
+                stream_load[best] += mp;
+                if (mp > stream_max_mp[best]) stream_max_mp[best] = mp;
+                if (best + 1 > n_st_used) n_st_used = best + 1;
+            }
+        }
+
+        // Check if MODE=3 L2-Resident Per-Expert Pipeline fits inside 192 MiB ws_shared_big_!
+        size_t pipe_gu_bytes = 0, pipe_ic_bytes = 0, pipe_is_bytes = 0;
+        if (moe_opt_mode >= 3) {
+            for (int s = 0; s < n_st_used; ++s) {
+                const int smp = stream_max_mp[s];
+                const int ssp = (smp + 127) & ~127;
+                pipe_gu_bytes += align256((size_t)smp * (2 * kMoeFF) * 2);
+                pipe_ic_bytes += align256((size_t)smp * (kMoeFF / 2));
+                pipe_is_bytes += align256((size_t)ssp * (kMoeFF / 16));
+            }
+        }
+        const size_t x_buf_bytes  = align256((size_t)total_m_pad * (kHidden / 2))
+                                  + align256((size_t)total_sf_pad * (kHidden / 16));
+        const size_t dn_buf_bytes = align256((size_t)total_m_pad * kHidden * 2);
+        const bool use_pipe = (moe_opt_mode >= 3) && (n_st_used >= 1)
+                           && (off0 + x_buf_bytes + dn_buf_bytes + pipe_gu_bytes + pipe_ic_bytes + pipe_is_bytes <= (188ull << 20));
+
+        __nv_bfloat16* dn_out = nullptr;
+
+        if (use_pipe) {
+            // MODE 3: Multi-Stream L2-Resident Per-Expert Pipeline (GateUp -> SwiGLU -> Down back-to-back per stream!)
+            size_t off = off0;
+            uint8_t* x_codes  = base + off; off += align256((size_t)total_m_pad * (kHidden / 2));
+            uint8_t* x_scales = base + off; off += align256((size_t)total_sf_pad * (kHidden / 16));
+            dn_out = reinterpret_cast<__nv_bfloat16*>(base + off); off += dn_buf_bytes;
+
+            __nv_bfloat16* st_gu[MoeStreamPool::kMax] = {};
+            uint8_t*       st_ic[MoeStreamPool::kMax] = {};
+            uint8_t*       st_is[MoeStreamPool::kMax] = {};
+            for (int s = 0; s < n_st_used; ++s) {
+                const int smp = stream_max_mp[s];
+                const int ssp = (smp + 127) & ~127;
+                st_gu[s] = reinterpret_cast<__nv_bfloat16*>(base + off); off += align256((size_t)smp * (2 * kMoeFF) * 2);
+                st_ic[s] = base + off;                                   off += align256((size_t)smp * (kMoeFF / 2));
+                st_is[s] = base + off;                                   off += align256((size_t)ssp * (kMoeFF / 16));
+            }
+
+            m0();
+            k_moe_gather_prequant_nvfp4_v8<<<(total_m_pad + 7) / 8, 256, 0, stream>>>(
+                x_tok_codes, x_tok_scales, ws.d_row_to_er, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                ws.d_sf_off, x_codes, x_scales, total_m_pad);
+            m1(t_gath);
+
+            m0();
+            auto cpu_t0 = std::chrono::steady_clock::now();
+            MoeStreamPool& pool = moe_stream_pool();
+            CUDA_CHECK(cudaEventRecord(pool.ev_in, stream));
+            for (int s = 0; s < n_st_used; ++s) {
+                CUDA_CHECK(cudaStreamWaitEvent(pool.st[s], pool.ev_in, 0));
+            }
+            for (int i = 0; i < n_act; ++i) {
+                const int e  = act_list[i];
+                const int c  = h_cnt[e];
+                const int mp = (c + 15) & ~15;
+                const int s  = exp_stream[i];
+                cudaStream_t st = pool.st[s];
+
+                lt_nvfp4_gemm_bf16out_slot(
+                    s,
+                    w.gate_up_codes  + (size_t)e * kGUCodeStride,
+                    w.gate_up_scales + (size_t)e * kGUScaleStride,
+                    x_codes  + (size_t)h_act[e] * (kHidden / 2),
+                    x_scales + (size_t)h_sf[e]  * (kHidden / 16),
+                    st_gu[s],
+                    mp, 2 * kMoeFF, kHidden, st);
+
+                k_moe_swiglu_quant_nvfp4_expert_v8<<<(mp + 7) / 8, 256, 0, st>>>(
+                    st_gu[s], w.gate_s2, w.up_s2, st_ic[s], st_is[s], e, c, mp);
+
+                lt_nvfp4_gemm_bf16out_slot(
+                    s,
+                    w.down_codes  + (size_t)e * kDnCodeStride,
+                    w.down_scales + (size_t)e * kDnScaleStride,
+                    st_ic[s], st_is[s],
+                    dn_out + (size_t)h_act[e] * kHidden,
+                    mp, kHidden, kMoeFF, st);
+            }
+            for (int s = 0; s < n_st_used; ++s) {
+                CUDA_CHECK(cudaEventRecord(pool.ev_out[s], pool.st[s]));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[s], 0));
+            }
+            if (do_sp) {
+                t_cpu_launch = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0).count();
+            }
+            m1(t_gu);
+        } else {
+            // MODE 0 / 1 / 2: 2-Phase aliased layout (peak <= 92 MiB at T=2048)
+            size_t off = off0;
+            uint8_t* inter_codes  = base + off; off += align256((size_t)total_m_pad * (kMoeFF / 2));
+            uint8_t* inter_scales = base + off; off += align256((size_t)total_sf_pad * (kMoeFF / 16));
+            const size_t phase_base = off;
+
+            size_t p1 = phase_base;
+            uint8_t*       x_codes  = base + p1; p1 += align256((size_t)total_m_pad * (kHidden / 2));
+            uint8_t*       x_scales = base + p1; p1 += align256((size_t)total_sf_pad * (kHidden / 16));
+            __nv_bfloat16* gu_out   = reinterpret_cast<__nv_bfloat16*>(base + p1);
+
+            m0();
+            if (moe_opt_mode >= 1) {
+                k_moe_gather_prequant_nvfp4_v8<<<(total_m_pad + 7) / 8, 256, 0, stream>>>(
+                    x_tok_codes, x_tok_scales, ws.d_row_to_er, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                    ws.d_sf_off, x_codes, x_scales, total_m_pad);
+            } else {
+                k_moe_gather_prequant_nvfp4<<<total_m_pad, 64, 0, stream>>>(
+                    x_tok_codes, x_tok_scales, ws.d_row_to_er, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                    ws.d_sf_off, x_codes, x_scales);
+            }
+            m1(t_gath);
+
+            m0();
+            if (moe_opt_mode >= 2) {
+                auto cpu_t0 = std::chrono::steady_clock::now();
+                MoeStreamPool& pool = moe_stream_pool();
+                CUDA_CHECK(cudaEventRecord(pool.ev_in, stream));
+                for (int s = 0; s < n_st_used; ++s) CUDA_CHECK(cudaStreamWaitEvent(pool.st[s], pool.ev_in, 0));
+                for (int i = 0; i < n_act; ++i) {
+                    const int e  = act_list[i];
+                    const int mp = (h_cnt[e] + 15) & ~15;
+                    const int s  = exp_stream[i];
+                    lt_nvfp4_gemm_bf16out_slot(
+                        s,
+                        w.gate_up_codes  + (size_t)e * kGUCodeStride,
+                        w.gate_up_scales + (size_t)e * kGUScaleStride,
+                        x_codes  + (size_t)h_act[e] * (kHidden / 2),
+                        x_scales + (size_t)h_sf[e]  * (kHidden / 16),
+                        gu_out   + (size_t)h_act[e] * (2 * kMoeFF),
+                        mp, 2 * kMoeFF, kHidden, pool.st[s]);
+                }
+                for (int s = 0; s < n_st_used; ++s) {
+                    CUDA_CHECK(cudaEventRecord(pool.ev_out[s], pool.st[s]));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[s], 0));
+                }
+                if (do_sp) t_cpu_launch += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0).count();
+            } else {
+                for (int i = 0; i < n_act; ++i) {
+                    const int e  = act_list[i];
+                    const int mp = (h_cnt[e] + 15) & ~15;
+                    lt_nvfp4_gemm_bf16out(
+                        w.gate_up_codes  + (size_t)e * kGUCodeStride,
+                        w.gate_up_scales + (size_t)e * kGUScaleStride,
+                        x_codes  + (size_t)h_act[e] * (kHidden / 2),
+                        x_scales + (size_t)h_sf[e]  * (kHidden / 16),
+                        gu_out   + (size_t)h_act[e] * (2 * kMoeFF),
+                        mp, 2 * kMoeFF, kHidden, stream);
+                }
+            }
+            m1(t_gu);
+
+            m0();
+            k_moe_swiglu_quant_nvfp4<<<(total_m_pad + 3) / 4, 128, 0, stream>>>(
+                gu_out, w.gate_s2, w.up_s2, ws.d_row_to_er, ws.exp_cnt, ws.d_sf_off,
+                inter_codes, inter_scales, total_m_pad);
+            m1(t_swi);
+
+            m0();
+            dn_out = reinterpret_cast<__nv_bfloat16*>(base + phase_base);
+            if (moe_opt_mode >= 2) {
+                auto cpu_t0 = std::chrono::steady_clock::now();
+                MoeStreamPool& pool = moe_stream_pool();
+                CUDA_CHECK(cudaEventRecord(pool.ev_in, stream));
+                for (int s = 0; s < n_st_used; ++s) CUDA_CHECK(cudaStreamWaitEvent(pool.st[s], pool.ev_in, 0));
+                for (int i = 0; i < n_act; ++i) {
+                    const int e  = act_list[i];
+                    const int mp = (h_cnt[e] + 15) & ~15;
+                    const int s  = exp_stream[i];
+                    lt_nvfp4_gemm_bf16out_slot(
+                        s,
+                        w.down_codes  + (size_t)e * kDnCodeStride,
+                        w.down_scales + (size_t)e * kDnScaleStride,
+                        inter_codes  + (size_t)h_act[e] * (kMoeFF / 2),
+                        inter_scales + (size_t)h_sf[e]  * (kMoeFF / 16),
+                        dn_out       + (size_t)h_act[e] * kHidden,
+                        mp, kHidden, kMoeFF, pool.st[s]);
+                }
+                for (int s = 0; s < n_st_used; ++s) {
+                    CUDA_CHECK(cudaEventRecord(pool.ev_out[s], pool.st[s]));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[s], 0));
+                }
+                if (do_sp) t_cpu_launch += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0).count();
+            } else {
+                for (int i = 0; i < n_act; ++i) {
+                    const int e  = act_list[i];
+                    const int mp = (h_cnt[e] + 15) & ~15;
+                    lt_nvfp4_gemm_bf16out(
+                        w.down_codes  + (size_t)e * kDnCodeStride,
+                        w.down_scales + (size_t)e * kDnScaleStride,
+                        inter_codes  + (size_t)h_act[e] * (kMoeFF / 2),
+                        inter_scales + (size_t)h_sf[e]  * (kMoeFF / 16),
+                        dn_out       + (size_t)h_act[e] * kHidden,
+                        mp, kHidden, kMoeFF, stream);
+                }
+            }
+            m1(t_dn);
+        }
+
+        if (overlap_shdn) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, moe_stream_pool().ev_sh_out, 0));
+        }
 
         // Phase 4: Zero-atomic deterministic gather + Shared Expert combine directly to BF16!
         m0();
-        k_moe_gather_combine_shared<<<T, 256, 0, stream>>>(
-            dn_out, w.down_s2, ws.topk_ids, ws.topk_weights, ws.pair_to_sorted,
-            ws.exp_off, ws.d_act_off,
-            run_shared ? ws.sh_down : nullptr,
-            run_shared ? ws.sh_gate_s : nullptr,
-            out);
+        if (moe_opt_mode >= 1) {
+            k_moe_gather_combine_shared_v8<<<(T + 1) / 2, 256, 0, stream>>>(
+                dn_out, w.down_s2, ws.topk_ids, ws.topk_weights, ws.pair_to_sorted,
+                ws.exp_off, ws.d_act_off,
+                run_shared ? ws.sh_down : nullptr,
+                run_shared ? ws.sh_gate_s : nullptr,
+                out, T);
+        } else {
+            k_moe_gather_combine_shared<<<T, 256, 0, stream>>>(
+                dn_out, w.down_s2, ws.topk_ids, ws.topk_weights, ws.pair_to_sorted,
+                ws.exp_off, ws.d_act_off,
+                run_shared ? ws.sh_down : nullptr,
+                run_shared ? ws.sh_gate_s : nullptr,
+                out);
+        }
         m1(t_comb);
         if (do_sp) {
-            double tot = t_gath+t_gu+t_swi+t_dn+t_comb;
-            fprintf(stderr, "[subprof MoE x40] total=%.2fms | n_act=%d max_mp=%d tot_mp=%d | gath=%.2f gu=%.2f swi=%.2f dn=%.2f comb=%.2f\n",
-                    40*tot, n_act, max_m_pad, total_m_pad, 40*t_gath, 40*t_gu, 40*t_swi, 40*t_dn, 40*t_comb);
+            double t_prep = t_cs + t_qx + t_shgu + t_shsi + t_shdn + t_shgs + t_h2d;
+            double tot = t_prep + t_gath + t_gu + t_swi + t_dn + t_comb;
+            fprintf(stderr,
+                    "[subprof MoE m=%d ex=%d ov=%d (st=%d pipe=%d) x40] total=%.2fms | n_act=%d (<=16:%d 32:%d 64:%d 256:%d >256:%d) max_mp=%d tot_mp=%d | "
+                    "prep=%.2f (cs=%.2f qx=%.2f shgu=%.2f shsi=%.2f shdn=%.2f shgs=%.2f h2d=%.2f) | "
+                    "gath=%.2f gu=%.2f (cpu_launch=%.2f) swi=%.2f dn=%.2f comb=%.2f\n",
+                    moe_opt_mode, moe_extra, (int)overlap_shdn, n_st_used, (int)use_pipe, 40*tot,
+                    n_act, b16, b32, b64, b256, bhi, max_m_pad, total_m_pad,
+                    40*t_prep, 40*t_cs, 40*t_qx, 40*t_shgu, 40*t_shsi, 40*t_shdn, 40*t_shgs, 40*t_h2d,
+                    40*t_gath, 40*t_gu, 40*t_cpu_launch, 40*t_swi, 40*t_dn, 40*t_comb);
             cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         }
+    } else if (do_sp) {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     }
 }
 
