@@ -55,6 +55,12 @@ fi
 if [[ -n "${PICO_EXTRA_LD_LIBRARY_PATH:-}" ]]; then
     ENV_LINES+=("Environment=PICO_EXTRA_LD_LIBRARY_PATH=${PICO_EXTRA_LD_LIBRARY_PATH}")
 fi
+if [[ -n "${PICO_PLE_CACHE_MB:-}" ]]; then
+    ENV_LINES+=("Environment=PICO_PLE_CACHE_MB=${PICO_PLE_CACHE_MB}")
+fi
+if [[ -n "${PICO_EXTRA_ARGS:-}" ]]; then
+    ENV_LINES+=("Environment=PICO_EXTRA_ARGS=${PICO_EXTRA_ARGS}")
+fi
 
 {
     cat <<EOF
