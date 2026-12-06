@@ -450,6 +450,12 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
                  : "=r"(r0), "=r"(r1) : "r"(addr));
 }
 
+__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
 // Blackwell sm_100a/sm_110a native 256-bit (32-byte) global loads & stores!
 // Breaks past 128-bit load issue ceiling (238 GB/s -> 263.2 GB/s on Thor LPDDR5X!).
 __device__ __forceinline__ void ld_v8_u32(const void* ptr, uint32_t (&out)[8]) {
