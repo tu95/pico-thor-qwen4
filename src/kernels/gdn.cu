@@ -2518,6 +2518,17 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
     const int T_tot = B * blk;
     if (T_tot <= 0) return;
 
+    static int sp_gb4 = 0;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const bool do_sp = subprof_enabled() && (B == 4 && blk == 1) &&
+                       (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) && (++sp_gb4 == 15);
+    cudaEvent_t e0, e1; float dt = 0;
+    double t_in=0, t_conv=0, t_rec=0, t_norm=0, t_out=0;
+    auto m0 = [&]() { if (do_sp) cudaEventRecord(e0, stream); };
+    auto m1 = [&](double& a) { if (do_sp) { cudaEventRecord(e1, stream); cudaEventSynchronize(e1); cudaEventElapsedTime(&dt, e0, e1); a += dt; } };
+    if (do_sp) { cudaEventCreate(&e0); cudaEventCreate(&e1); }
+
+    m0();
     // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot <= 32 FP8!)
     if (T_tot <= 32 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
@@ -2561,13 +2572,18 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
                 scratch_a, scratch_b, w.A_log, w.dt_bias, T_tot);
         }
     }
+    m1(t_in);
 
     // 2) Single-launch 3D-grid conv1d + WY-8 / T1-v8 recurrence across ALL B slots (100% CUDA Graph safe!)
     if (blk == 1 && update_state) {
+        m0();
         k_gdn_conv1d_silu_l2norm_t1_batch<<<dim3(64, B), 128, 0, stream>>>(
             scratch_qkv_raw, w.conv1d, d_meta, gdn_layer_idx, scratch_qkv_act);
+        m1(t_conv);
+        m0();
         k_gdn_recurrence_t1_v8_batch<true><<<dim3(kGdnVHeads, 8, B), 128, 0, stream>>>(
             d_meta, gdn_layer_idx, scratch_qkv_act, scratch_a, scratch_b, scratch_out_v);
+        m1(t_rec);
     } else {
         k_gdn_conv1d_silu_batch<<<dim3((kGdnQKVDim + 255) / 256, B), 256, 0, stream>>>(
             scratch_qkv_raw, w.conv1d, d_meta, gdn_layer_idx, scratch_qkv_act,
@@ -2586,10 +2602,19 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
         }
     }
 
+    m0();
     k_gdn_rmsnorm_gated<<<T_tot * kGdnVHeads, 32, 0, stream>>>(scratch_out_v, scratch_z, w.norm);
+    m1(t_norm);
 
     // 3) Shared batched output projection
+    m0();
     dense_linear(cublas, w.out_proj, scratch_out_v, out, T_tot, fp8_scratch, stream, false);
+    m1(t_out);
+    if (do_sp) {
+        fprintf(stderr, "[subprof GDN_B4T1 x30] total=%.2fms | qkvzab=%.2f conv=%.2f rec=%.2f norm=%.2f out=%.2f\n",
+                30*(t_in+t_conv+t_rec+t_norm+t_out), 30*t_in, 30*t_conv, 30*t_rec, 30*t_norm, 30*t_out);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
 }
 
 void gdn_commit_state(float* S_state,

@@ -16,12 +16,14 @@ struct LtPlan {
     cublasLtMatrixLayout_t A    = nullptr;
     cublasLtMatrixLayout_t B    = nullptr;
     cublasLtMatrixLayout_t C    = nullptr;
+    cublasLtMatrixLayout_t D    = nullptr;
     cublasLtMatmulAlgo_t   algo{};
 };
 
 struct LtManager {
     LtContext ctx{};
     std::unordered_map<uint64_t, LtPlan> fp8_plans;
+    std::unordered_map<uint64_t, LtPlan> fp8_fp8out_plans;
     std::unordered_map<uint64_t, LtPlan> nvfp4_plans;
 
     void ensure_init() {
@@ -42,6 +44,13 @@ struct LtManager {
             if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
             if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
             if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
+        }
+        for (auto& kv : fp8_fp8out_plans) {
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+            if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
+            if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
+            if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
+            if (kv.second.D)    cublasLtMatrixLayoutDestroy(kv.second.D);
         }
         for (auto& kv : nvfp4_plans) {
             if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
@@ -94,6 +103,44 @@ struct LtManager {
         }
         p.algo = res.algo;
         return fp8_plans.emplace(key, p).first->second;
+    }
+
+    LtPlan& get_fp8_fp8out_plan(int M_pad, int N, int K) {
+        ensure_init();
+        uint64_t key = plan_key(M_pad, N, K);
+        auto it = fp8_fp8out_plans.find(key);
+        if (it != fp8_fp8out_plans.end()) return it->second;
+
+        LtPlan p{};
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ctx.d_one, sizeof(ctx.d_one)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ctx.d_one, sizeof(ctx.d_one)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &ctx.d_one, sizeof(ctx.d_one)));
+
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.A, CUDA_R_8F_E4M3, K, N, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.B, CUDA_R_8F_E4M3, K, M_pad, K));
+        // On Blackwell/Hopper cuBLASLt, C=BF16 with D=FP8_E4M3 (beta=0, C=nullptr) is the standard FP8-out path!
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.C, CUDA_R_16BF,    N, M_pad, N));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.D, CUDA_R_8F_E4M3, N, M_pad, N));
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.workspace_bytes, sizeof(ctx.workspace_bytes)));
+        cublasLtMatmulHeuristicResult_t res{};
+        int ret = 0;
+        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+            ctx.handle, p.desc, p.A, p.B, p.C, p.D, pref, 1, &res, &ret));
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (ret == 0) {
+            fprintf(stderr, "[pico-qwen4] cuBLASLt FP8->FP8 heuristic failed for M=%d N=%d K=%d\n", M_pad, N, K);
+            std::exit(1);
+        }
+        p.algo = res.algo;
+        return fp8_fp8out_plans.emplace(key, p).first->second;
     }
 
     LtPlan& get_nvfp4_plan(int M_pad, int N, int K) {
@@ -3564,6 +3611,29 @@ void nvfp4_quantize_bf16_rowwise(const __nv_bfloat16* src,
     k_quant_bf16_to_nvfp4_rowwise<<<N, 256, 0, stream>>>(src, dst_codes, dst_scales, dst_row_s2, N, K);
 }
 
+void nvfp4_dequant_to_bf16(const uint8_t* codes,
+                           const uint8_t* scales,
+                           const float* row_s2,
+                           __nv_bfloat16* dst,
+                           int N, int K,
+                           cudaStream_t stream) {
+    if (N <= 0 || K <= 0) return;
+    const size_t total_blk = (size_t)N * (K >> 4);
+    k_dequant_nvfp4_to_bf16<<<(int)((total_blk + 255) / 256), 256, 0, stream>>>(
+        codes, scales, row_s2, dst, N, K);
+}
+
+void fp8_dequant_to_bf16(const uint8_t* src,
+                         const float* row_scale,
+                         __nv_bfloat16* dst,
+                         int N, int K,
+                         cudaStream_t stream) {
+    if (N <= 0 || K <= 0) return;
+    const size_t total_u4 = (size_t)N * (K >> 4);
+    k_dequant_fp8_to_bf16<<<(int)((total_u4 + 255) / 256), 256, 0, stream>>>(
+        src, row_scale, dst, N, K);
+}
+
 void bf16_linear(cublasHandle_t cublas,
                  const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* Y,
                  int M, int N, int K, cudaStream_t stream, bool accumulate) {
@@ -3680,6 +3750,34 @@ void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
         &beta,
         Y_bf16, p.C,
         Y_bf16, p.C,
+        &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream));
+}
+
+void lt_fp8_gemm_fp8out(const uint8_t* W_fp8,
+                        const uint8_t* X_fp8,
+                        uint8_t* Y_fp8,
+                        const float* d_a_scale,
+                        const float* d_b_scale,
+                        const float* d_d_scale,
+                        int M_pad, int N, int K,
+                        cudaStream_t stream) {
+    LtManager& m = lt_mgr();
+    LtPlan& p = m.get_fp8_fp8out_plan(M_pad, N, K);
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_b_scale, sizeof(d_b_scale)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        p.desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &d_d_scale, sizeof(d_d_scale)));
+    const float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(
+        m.ctx.handle, p.desc,
+        &alpha,
+        W_fp8,   p.A,
+        X_fp8,   p.B,
+        &beta,
+        nullptr, p.C,
+        Y_fp8,   p.D,
         &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream));
 }
 
@@ -3825,8 +3923,10 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
                                bool accumulate,
                                bool skip_row_scale) {
     if (qx.M <= 0) return false;
-    if (W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr &&
-        W.K == qx.K && (W.N & 15) == 0 && (W.K & 15) == 0) {
+    const bool use_lt_fp8 =
+        (qx.M >= 64) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
+        (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048));
+    if (use_lt_fp8 && W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr && W.K == qx.K) {
         const bool direct_out = (qx.M == qx.M_pad) && !accumulate;
         const size_t y_tmp_bytes = direct_out ? 0ull : ((size_t)qx.M_pad * W.N * 2);
         if (y_tmp_bytes <= qx.tail_bytes) {

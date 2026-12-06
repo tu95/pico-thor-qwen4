@@ -30,6 +30,18 @@ void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
                          int M_pad, int N, int K,
                          cudaStream_t stream);
 
+// Blackwell tcgen05 FP8-E4M3 GEMM -> FP8-E4M3 out (249 TFLOPS + 2x smaller L2 output!):
+// Row-major: Y_fp8[M_pad, N] = fp8((X_fp8[M_pad, K] @ W_fp8[N, K]^T) * (*d_a_scale) * (*d_b_scale) * (*d_d_scale))
+// Requires M_pad % 16 == 0, N % 16 == 0, K % 16 == 0.
+void lt_fp8_gemm_fp8out(const uint8_t* W_fp8,
+                        const uint8_t* X_fp8,
+                        uint8_t* Y_fp8,
+                        const float* d_a_scale,
+                        const float* d_b_scale,
+                        const float* d_d_scale,
+                        int M_pad, int N, int K,
+                        cudaStream_t stream);
+
 // Blackwell tcgen05 Native NVFP4 (E2M1 + 128x4 swizzled VEC16 UE4M3 scales) GEMM -> BF16 out (336 TFLOPS!):
 // Row-major: Y_bf16[M_pad, N] = X_nvfp4[M_pad, K] @ W_nvfp4[N, K]^T
 // Requires M_pad % 16 == 0, N % 16 == 0, K % 64 == 0.
@@ -126,6 +138,19 @@ void nvfp4_quantize_bf16_rowwise(const __nv_bfloat16* src,
                                  float* dst_row_s2,
                                  int N, int K,
                                  cudaStream_t stream);
+
+void nvfp4_dequant_to_bf16(const uint8_t* codes,
+                           const uint8_t* scales,
+                           const float* row_s2,
+                           __nv_bfloat16* dst,
+                           int N, int K,
+                           cudaStream_t stream);
+
+void fp8_dequant_to_bf16(const uint8_t* src,
+                         const float* row_scale,
+                         __nv_bfloat16* dst,
+                         int N, int K,
+                         cudaStream_t stream);
 
 // Pure BF16 linear [M, K] x [N, K]^T -> [M, N] (BF16 or FP32 out).
 void bf16_linear(cublasHandle_t cublas,
