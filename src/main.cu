@@ -80,11 +80,13 @@ bool is_fd_disconnected(int fd) {
     return false;
 }
 
-// Simple line-oriented IPC protocol over Unix socket for server.py:
-// Request line:  REQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <stop_csv> <prompt_ids_csv>\n
+// Dual IPC protocol over Unix socket for server.py:
+//   1) Legacy ASCII:  REQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <stop_csv> <prompt_ids_csv>\n
+//   2) Binary fast:   BREQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <pres_pen> <freq_pen> <rep_pen> <n_stop> <n_prompt>\n
+//                     followed immediately by (n_stop + n_prompt) * 4 little-endian int32 bytes!
 // Response lines:
 //   TOK <req_id> <token_id>\n
-//   END <req_id> <prompt_toks> <comp_toks> <verify_steps> <prefill_ms> <decode_ms> <finish_reason>\n
+//   END <req_id> <prompt_toks> <comp_toks> <verify_steps> <prefill_ms> <decode_ms> <finish_reason> <cached_toks>\n
 // Health check: PING\n -> PONG\n
 void set_nonblock(int fd) {
     int fl = ::fcntl(fd, F_GETFL, 0);
@@ -111,16 +113,22 @@ bool write_all_fd(int fd, const std::string& s) {
     return true;
 }
 
-struct PendingClient {
-    int fd = -1;
-    std::string in_buf;
-};
-
 struct QueuedReq {
     int fd = -1;
     std::string req_id;
     pico::SamplingParams sp;
     std::vector<int32_t> prompt_ids;
+};
+
+struct PendingClient {
+    int fd = -1;
+    std::string in_buf;
+    bool   breq_hdr_parsed = false;
+    size_t breq_body_off   = 0;
+    size_t breq_need_bytes = 0;
+    int    breq_n_stop     = 0;
+    int    breq_n_prompt   = 0;
+    QueuedReq breq_pending;
 };
 
 struct RunningJob {
@@ -173,7 +181,9 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                     int cfd = ::accept(sfd, nullptr, nullptr);
                     if (cfd < 0) break;
                     set_nonblock(cfd);
-                    pending.push_back(PendingClient{cfd, {}});
+                    PendingClient nc;
+                    nc.fd = cfd;
+                    pending.push_back(std::move(nc));
                 }
             }
             for (size_t i = 0; i < pfds.size() - 1; ++i) {
@@ -193,52 +203,110 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         break;
                     }
                 }
-                size_t nl = c.in_buf.find('\n');
-                if (nl != std::string::npos) {
-                    std::string line = c.in_buf.substr(0, nl);
-                    if (!line.empty() && line.back() == '\r') line.pop_back();
-                    if (line == "PING") {
-                        write_all_fd(c.fd, "PONG\n");
-                        ::close(c.fd);
-                        c.fd = -1;
-                    } else if (line.rfind("REQ ", 0) == 0) {
-                        std::istringstream iss(line.substr(4));
-                        QueuedReq qr;
-                        std::string stop_csv, prompt_csv;
-                        if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
-                                  >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv)) {
-                            write_all_fd(c.fd, "ERR bad_request\n");
+                if (!c.breq_hdr_parsed) {
+                    size_t nl = c.in_buf.find('\n');
+                    if (nl != std::string::npos) {
+                        std::string line = c.in_buf.substr(0, nl);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        if (line == "PING") {
+                            write_all_fd(c.fd, "PONG\n");
                             ::close(c.fd);
                             c.fd = -1;
-                        } else {
-                            if (stop_csv != "-") qr.sp.stop_token_ids = parse_csv_ids(stop_csv);
-                            qr.prompt_ids = parse_csv_ids(prompt_csv);
-                            if (qr.prompt_ids.empty()) {
+                        } else if (line.rfind("BREQ ", 0) == 0) {
+                            std::istringstream iss(line.substr(5));
+                            QueuedReq qr;
+                            int n_stop = 0, n_prompt = 0;
+                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed
+                                      >> qr.sp.presence_penalty >> qr.sp.frequency_penalty >> qr.sp.repetition_penalty
+                                      >> n_stop >> n_prompt)
+                                || n_stop < 0 || n_stop > 1024 || n_prompt < 0
+                                || n_prompt > eng.config().max_context + 4096) {
+                                write_all_fd(c.fd, "ERR bad_request\n");
+                                ::close(c.fd);
+                                c.fd = -1;
+                            } else if (n_prompt == 0) {
                                 write_all_fd(c.fd, "ERR empty_prompt\n");
                                 ::close(c.fd);
                                 c.fd = -1;
-                            } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
+                            } else if (n_prompt + ctx_margin >= eng.config().max_context) {
                                 char ebuf[160];
                                 int n = std::snprintf(ebuf, sizeof(ebuf),
-                                                      "ERR context_length_exceeded prompt=%zu max_context=%d\n",
-                                                      qr.prompt_ids.size(), eng.config().max_context - ctx_margin);
+                                                      "ERR context_length_exceeded prompt=%d max_context=%d\n",
+                                                      n_prompt, eng.config().max_context - ctx_margin);
                                 write_all_fd(c.fd, std::string(ebuf, (size_t)n));
                                 ::close(c.fd);
                                 c.fd = -1;
                             } else {
-                                qr.fd = c.fd;
-                                c.fd = -1; // ownership transferred to queue
-                                queue.push_back(std::move(qr));
+                                c.breq_hdr_parsed = true;
+                                c.breq_body_off   = nl + 1;
+                                c.breq_n_stop     = n_stop;
+                                c.breq_n_prompt   = n_prompt;
+                                c.breq_need_bytes = (size_t)(n_stop + n_prompt) * sizeof(int32_t);
+                                c.breq_pending    = std::move(qr);
+                                if (c.in_buf.capacity() < c.breq_body_off + c.breq_need_bytes) {
+                                    c.in_buf.reserve(c.breq_body_off + c.breq_need_bytes);
+                                }
                             }
+                        } else if (line.rfind("REQ ", 0) == 0) {
+                            std::istringstream iss(line.substr(4));
+                            QueuedReq qr;
+                            std::string stop_csv, prompt_csv;
+                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv)) {
+                                write_all_fd(c.fd, "ERR bad_request\n");
+                                ::close(c.fd);
+                                c.fd = -1;
+                            } else {
+                                if (stop_csv != "-") qr.sp.stop_token_ids = parse_csv_ids(stop_csv);
+                                qr.prompt_ids = parse_csv_ids(prompt_csv);
+                                if (qr.prompt_ids.empty()) {
+                                    write_all_fd(c.fd, "ERR empty_prompt\n");
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
+                                    char ebuf[160];
+                                    int n = std::snprintf(ebuf, sizeof(ebuf),
+                                                          "ERR context_length_exceeded prompt=%zu max_context=%d\n",
+                                                          qr.prompt_ids.size(), eng.config().max_context - ctx_margin);
+                                    write_all_fd(c.fd, std::string(ebuf, (size_t)n));
+                                    ::close(c.fd);
+                                    c.fd = -1;
+                                } else {
+                                    qr.fd = c.fd;
+                                    c.fd = -1; // ownership transferred to queue
+                                    queue.push_back(std::move(qr));
+                                }
+                            }
+                        } else {
+                            write_all_fd(c.fd, "ERR unknown_cmd\n");
+                            ::close(c.fd);
+                            c.fd = -1;
                         }
-                    } else {
-                        write_all_fd(c.fd, "ERR unknown_cmd\n");
+                    } else if (eof) {
                         ::close(c.fd);
                         c.fd = -1;
                     }
-                } else if (eof) {
-                    ::close(c.fd);
-                    c.fd = -1;
+                }
+                if (c.fd >= 0 && c.breq_hdr_parsed) {
+                    if (c.in_buf.size() >= c.breq_body_off + c.breq_need_bytes) {
+                        const char* p = c.in_buf.data() + c.breq_body_off;
+                        c.breq_pending.sp.stop_token_ids.resize((size_t)c.breq_n_stop);
+                        if (c.breq_n_stop > 0) {
+                            std::memcpy(c.breq_pending.sp.stop_token_ids.data(), p,
+                                        (size_t)c.breq_n_stop * sizeof(int32_t));
+                            p += (size_t)c.breq_n_stop * sizeof(int32_t);
+                        }
+                        c.breq_pending.prompt_ids.resize((size_t)c.breq_n_prompt);
+                        std::memcpy(c.breq_pending.prompt_ids.data(), p,
+                                    (size_t)c.breq_n_prompt * sizeof(int32_t));
+                        c.breq_pending.fd = c.fd;
+                        c.fd = -1; // ownership transferred to queue
+                        queue.push_back(std::move(c.breq_pending));
+                    } else if (eof) {
+                        ::close(c.fd);
+                        c.fd = -1;
+                    }
                 }
             }
             for (size_t i = 0; i < pending.size(); ) {
@@ -362,7 +430,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
             }
         }
         if (srpt_job) {
-            eng.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/(running.size() == 1), has_dec);
+            eng.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/true, has_dec);
             did_big_prefill = true;
         }
 
@@ -516,6 +584,10 @@ int main(int argc, char** argv) {
     }
 
     if (test_batch4) {
+        if (std::getenv("PICO_BATCH_BLK") == nullptr) {
+            ::setenv("PICO_BATCH_BLK", "8", 0);
+            fprintf(stderr, "[batch4] PICO_BATCH_BLK unset -> defaulting to blk=8 for same-geometry 4/4 bit-exact verification (override via PICO_BATCH_BLK=auto|1|4|8)\n");
+        }
         // 4 DISTINCT prompts to verify 100% cross-slot isolation & measure real 4-way batched throughput!
         std::vector<std::vector<int32_t>> prompts = {
             {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,

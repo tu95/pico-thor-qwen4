@@ -17,6 +17,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace pico {
@@ -38,7 +39,14 @@ struct SamplingParams {
     int   top_k       = 20;
     int   max_tokens  = 512;
     uint64_t seed     = 42;
+    float presence_penalty   = 0.0f;    // OpenAI standard (completion tokens)
+    float frequency_penalty  = 0.0f;    // OpenAI standard (completion tokens)
+    float repetition_penalty = 1.0f;    // HF/vLLM standard (>1.0 discourages prompt+completion repeats)
     std::vector<int32_t> stop_token_ids = {kImEndTokenId, kEosTokenId};
+
+    bool has_penalties() const {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
 };
 
 struct GenerateStats {
@@ -90,6 +98,8 @@ struct SlotState {
     DFlash2KvRing df_ring;
     GpuBuf df_cand;         // [kDfDrafts * kDfSelTopK] I32 = 448 B (persistent GPU draft cands)
     GpuBuf df_qrows;        // [kDfDrafts * kDfSelTopK] FP32 = 448 B (persistent GPU draft q_rows)
+    GpuBuf pen_ids;         // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token IDs)
+    GpuBuf pen_freqs;       // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token freqs)
 
     // In-slot bit-exact prefix cache metadata & GPU checkpoints
     std::vector<int32_t> cached_tokens;
@@ -153,6 +163,40 @@ public:
         int  ple_buf = 0;
         int  ple_chunk_len = 0;
         bool ple_ready = false;
+
+        // Per-session penalty token tracking (zero overhead when !params.has_penalties())
+        std::unordered_map<int32_t, int32_t> pen_freq_map;
+        std::vector<int32_t> h_pen_ids;
+        std::vector<int32_t> h_pen_freqs;
+        bool pen_dirty = false;
+
+        void init_penalties() {
+            pen_freq_map.clear();
+            h_pen_ids.clear();
+            h_pen_freqs.clear();
+            pen_dirty = false;
+            if (params.repetition_penalty != 1.0f && !prompt_ids.empty()) {
+                const int L = (int)prompt_ids.size();
+                const int start = std::max(0, L - 2048);
+                for (int i = start; i < L; ++i) {
+                    int32_t t = prompt_ids[i];
+                    if (t >= 0 && t < kVocab && (int)pen_freq_map.size() < kMaxPenaltyToks) {
+                        pen_freq_map.emplace(t, -1); // -1 = seen in prompt only (triggers rep_pen, not pres/freq)
+                    }
+                }
+                pen_dirty = !pen_freq_map.empty();
+            }
+        }
+        void record_pen_token(int32_t tok) {
+            if (!params.has_penalties() || tok < 0 || tok >= kVocab) return;
+            auto it = pen_freq_map.find(tok);
+            if (it != pen_freq_map.end()) {
+                it->second = (it->second < 0) ? 1 : (it->second + 1);
+            } else if ((int)pen_freq_map.size() < kMaxPenaltyToks) {
+                pen_freq_map.emplace(tok, 1);
+            }
+            pen_dirty = true;
+        }
 
         ActiveSession() = default;
         ~ActiveSession() { if (ple_th.joinable()) ple_th.join(); }
@@ -232,12 +276,17 @@ private:
     void commit_verify_states(SlotState& slot, int pos_start, int n_commit, cudaStream_t stream, int batch_idx = 0);
 
     int  find_best_checkpoint(const SlotState& slot, const std::vector<int32_t>& prompt_ids) const;
+    int  slot_max_ckpt_pos(const SlotState& slot) const;
     void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
+    void clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring);
     int  pick_tip_ckpt_slot(const SlotState& slot) const;
     int  pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const;
 
-    int32_t sample_one_from_logits(const float* d_logits_row, const SamplingParams& p, uint64_t& rng_state);
+    int32_t sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
+                                   ActiveSession* sess = nullptr);
+    void sync_session_penalties(ActiveSession& s, int batch_lane);
+    void clear_batch_penalties(int B);
 
     EngineConfig cfg_;
     ModelWeights weights_;
@@ -317,8 +366,8 @@ private:
     GpuBuf ws_df2_slab_;
     DFlash2Workspace df2_ws_;
 
-    // Double-buffered pinned host staging buffers for async next-chunk PLE prefetch!
-    uint16_t* h_ple_pinned_[2] = {nullptr, nullptr}; // 2 * [4096, 2048] BF16 = 32 MiB
+    // Per-slot double-buffered pinned host staging buffers for collision-free concurrent async PLE prefetch!
+    uint16_t* h_ple_pinned_[kMaxSlots][2] = {};      // max_slots * 2 * [4096, 2048] BF16 (<= 128 MiB)
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB

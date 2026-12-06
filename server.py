@@ -7,6 +7,7 @@ Ultra-lightweight (<60 MiB RAM), zero PyTorch/transformers: uses tiktoken + Qwen
 from __future__ import annotations
 
 import argparse
+import array
 import asyncio
 import base64
 import importlib.util
@@ -210,13 +211,28 @@ class PicoEngineClient:
         stop_ids: list[int],
         cancel_event: asyncio.Event | None = None,
         keepalive_sec: float = 4.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        repetition_penalty: float = 1.0,
     ):
         req_id = uuid.uuid4().hex[:12]
+        use_ascii = os.environ.get("PICO_IPC_ASCII", "0") == "1"
 
         def _build_cmd() -> bytes:
-            stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
-            prompt_csv = ",".join(map(str, prompt_ids))
-            return f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
+            if use_ascii and presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
+                stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
+                prompt_csv = ",".join(map(str, prompt_ids))
+                return f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
+            hdr = (
+                f"BREQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} "
+                f"{presence_penalty:.6f} {frequency_penalty:.6f} {repetition_penalty:.6f} "
+                f"{len(stop_ids)} {len(prompt_ids)}\n"
+            ).encode("ascii")
+            arr = array.array("i", stop_ids)
+            arr.extend(prompt_ids)
+            if sys.byteorder != "little":
+                arr.byteswap()
+            return hdr + arr.tobytes()
 
         cmd_bytes = await asyncio.to_thread(_build_cmd)
         if cancel_event is not None and cancel_event.is_set():
@@ -565,6 +581,10 @@ class PicoHttpServer:
                 messages, tools = anthropic_to_openai_messages(body)
                 prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
                 await self.send_json(writer, 200, {"input_tokens": len(prompt_ids)})
+            elif method == "POST" and path == "/v1/responses":
+                disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
+                body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
+                sse_started = await self.handle_openai_responses(writer, body, cancel_event)
             elif method == "POST" and path == "/v1/responses/input_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = responses_input_to_openai_messages(body)
@@ -641,6 +661,30 @@ class PicoHttpServer:
             "xhigh": "xhigh", "x_high": "xhigh", "extra_high": "xhigh", "very_high": "xhigh", "max": "xhigh",
         }
         return alias.get(s)
+
+    @staticmethod
+    def _apply_response_format(messages: list[dict], fmt: Any) -> list[dict]:
+        if not isinstance(fmt, dict):
+            return messages
+        ftype = str(fmt.get("type") or "").strip().lower()
+        if ftype == "json_object":
+            hint = "Respond strictly with a single valid JSON object and no surrounding markdown fences or extra commentary."
+        elif ftype == "json_schema":
+            js = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else fmt
+            schema = js.get("schema") if isinstance(js, dict) else None
+            schema_txt = json.dumps(schema, ensure_ascii=False) if isinstance(schema, dict) else "{}"
+            hint = (
+                "Respond strictly with a single valid JSON value matching this JSON Schema "
+                f"(no markdown fences or extra text): {schema_txt}"
+            )
+        else:
+            return messages
+        out = [dict(m) for m in messages]
+        if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+            out[0]["content"] = (out[0]["content"] + "\n\n" + hint) if out[0]["content"] else hint
+        else:
+            out.insert(0, {"role": "system", "content": hint})
+        return out
 
     def render_prompt(self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]) -> list[int]:
         enable_thinking = body.get("enable_thinking")
@@ -722,7 +766,7 @@ class PicoHttpServer:
         self, writer: asyncio.StreamWriter, body: dict[str, Any], cancel_event: asyncio.Event
     ) -> bool:
         t0 = time.perf_counter()
-        messages = body.get("messages") or []
+        messages = self._apply_response_format(body.get("messages") or [], body.get("response_format"))
         tools = body.get("tools")
         prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
@@ -734,6 +778,9 @@ class PicoHttpServer:
         temperature = max(0.0, _opt_float(body.get("temperature"), _default_temperature()))
         top_p = _opt_float(body.get("top_p"), 0.95)
         top_k = _opt_int(body.get("top_k"), 20)
+        presence_penalty = _opt_float(body.get("presence_penalty"), 0.0)
+        frequency_penalty = _opt_float(body.get("frequency_penalty"), 0.0)
+        repetition_penalty = _opt_float(body.get("repetition_penalty"), 1.0)
         seed = _pick_seed(body.get("seed"), temperature)
         stream = bool(body.get("stream", False))
         model_name = body.get("model") or self.alias
@@ -755,6 +802,8 @@ class PicoHttpServer:
             async for ev, payload in self.engine.stream_generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
                 cancel_event=cancel_event, keepalive_sec=4.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty,
             ):
                 if ev == "keepalive":
                     await self._send_sse_keepalive(writer)
@@ -853,6 +902,8 @@ class PicoHttpServer:
         async for ev, payload in self.engine.stream_generate(
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
             cancel_event=cancel_event, keepalive_sec=0.0,
+            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+            repetition_penalty=repetition_penalty,
         ):
             if ev == "tok":
                 gen_ids.append(payload)
@@ -988,6 +1039,9 @@ class PicoHttpServer:
         temperature = max(0.0, _opt_float(body.get("temperature"), _default_temperature()))
         top_p = _opt_float(body.get("top_p"), 0.95)
         top_k = _opt_int(body.get("top_k"), 20)
+        presence_penalty = _opt_float(body.get("presence_penalty"), 0.0)
+        frequency_penalty = _opt_float(body.get("frequency_penalty"), 0.0)
+        repetition_penalty = _opt_float(body.get("repetition_penalty"), 1.0)
         seed = _pick_seed(body.get("seed"), temperature)
         stream = bool(body.get("stream", False))
         model_name = body.get("model") or self.alias
@@ -1001,6 +1055,8 @@ class PicoHttpServer:
             async for ev, payload in self.engine.stream_generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
                 cancel_event=cancel_event, keepalive_sec=0.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty,
             ):
                 if ev == "tok":
                     gen_ids.append(payload)
@@ -1107,6 +1163,8 @@ class PicoHttpServer:
         async for ev, payload in self.engine.stream_generate(
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
             cancel_event=cancel_event, keepalive_sec=4.0,
+            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+            repetition_penalty=repetition_penalty,
         ):
             if ev == "keepalive":
                 await send_ev("ping", {"type": "ping"})
@@ -1230,6 +1288,329 @@ class PicoHttpServer:
         print(
             f"[req] path=/v1/messages stream=1 prompt={p_toks} cached={cached_toks} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={stop_reason} wall={time.perf_counter()-t0:.2f}s",
+            flush=True,
+        )
+        return True
+
+    async def handle_openai_responses(
+        self, writer: asyncio.StreamWriter, body: dict[str, Any], cancel_event: asyncio.Event
+    ) -> bool:
+        t0 = time.perf_counter()
+        messages, tools = responses_input_to_openai_messages(body)
+        text_cfg = body.get("text") if isinstance(body.get("text"), dict) else {}
+        fmt = text_cfg.get("format") or body.get("response_format")
+        messages = self._apply_response_format(messages, fmt)
+        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        self._validate_prompt_len(prompt_ids)
+
+        raw_max = body.get("max_output_tokens")
+        if raw_max is None:
+            raw_max = body.get("max_tokens")
+        max_tokens = max(1, _opt_int(raw_max, 4096))
+        temperature = max(0.0, _opt_float(body.get("temperature"), _default_temperature()))
+        top_p = _opt_float(body.get("top_p"), 0.95)
+        top_k = _opt_int(body.get("top_k"), 20)
+        presence_penalty = _opt_float(body.get("presence_penalty"), 0.0)
+        frequency_penalty = _opt_float(body.get("frequency_penalty"), 0.0)
+        repetition_penalty = _opt_float(body.get("repetition_penalty"), 1.0)
+        seed = _pick_seed(body.get("seed"), temperature)
+        stream = bool(body.get("stream", False))
+        model_name = body.get("model") or self.alias
+        resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+        created_at = int(time.time())
+        starts_in_think = bool(prompt_ids and prompt_ids[-1] == TOK_THINK_O)
+
+        if not stream:
+            gen_ids: list[int] = []
+            end_stats: dict[str, Any] = {}
+            async for ev, payload in self.engine.stream_generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                cancel_event=cancel_event, keepalive_sec=0.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty,
+            ):
+                if ev == "tok":
+                    gen_ids.append(payload)
+                elif ev == "end":
+                    end_stats = payload
+
+            if cancel_event.is_set() and not end_stats:
+                print(
+                    f"[req] path=/v1/responses stream=0 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
+                    flush=True,
+                )
+                return False
+
+            parsed = self._safe_parse_assistant(([TOK_THINK_O] + gen_ids) if starts_in_think else gen_ids)
+            output_items: list[dict[str, Any]] = []
+            if parsed.get("reasoning_content"):
+                output_items.append({
+                    "id": f"rs_{uuid.uuid4().hex[:12]}",
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [{"type": "summary_text", "text": parsed["reasoning_content"]}],
+                })
+            out_text = parsed.get("content") or ""
+            if out_text or not parsed.get("tool_calls"):
+                output_items.append({
+                    "id": f"msg_{uuid.uuid4().hex[:12]}",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": out_text, "annotations": []}],
+                })
+            for tc in (parsed.get("tool_calls") or []):
+                output_items.append({
+                    "id": f"fc_{uuid.uuid4().hex[:12]}",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": f"call_{uuid.uuid4().hex[:8]}",
+                    "name": tc["name"],
+                    "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
+                })
+            fin = end_stats.get("finish_reason", "stop")
+            status = "incomplete" if fin == "length" else "completed"
+            p_toks = end_stats.get("prompt_tokens", len(prompt_ids))
+            c_toks = end_stats.get("completion_tokens", len(gen_ids))
+            cached_toks = end_stats.get("cached_tokens", 0)
+            resp = {
+                "id": resp_id,
+                "object": "response",
+                "created_at": created_at,
+                "status": status,
+                "model": model_name,
+                "output": output_items,
+                "output_text": out_text,
+                "usage": {
+                    "input_tokens": p_toks,
+                    "input_tokens_details": {"cached_tokens": cached_toks},
+                    "output_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+            }
+            if status == "incomplete":
+                resp["incomplete_details"] = {"reason": "max_output_tokens"}
+            await self.send_json(writer, 200, resp)
+            print(
+                f"[req] path=/v1/responses stream=0 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+                f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
+                flush=True,
+            )
+            return False
+
+        # OpenAI Responses SSE Streaming
+        await self.start_sse(writer)
+        seq = 0
+
+        async def send_resp_ev(ev_type: str, data: dict[str, Any]):
+            nonlocal seq
+            payload = dict(data)
+            payload["type"] = ev_type
+            payload["sequence_number"] = seq
+            seq += 1
+            writer.write(f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+            await writer.drain()
+
+        base_resp = {
+            "id": resp_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": "in_progress",
+            "model": model_name,
+            "output": [],
+        }
+        await send_resp_ev("response.created", {"response": base_resp})
+        await send_resp_ev("response.in_progress", {"response": base_resp})
+
+        output_items: list[dict[str, Any]] = []
+        out_idx = -1
+        cur_kind: str | None = None  # "reasoning" | "message"
+        cur_item_id = ""
+        cur_acc: list[str] = []
+        all_text_parts: list[str] = []
+        in_think = starts_in_think
+        in_tool = False
+        tool_ids: list[int] = []
+        dec = IncrementalUTF8Decoder(self.tok)
+        end_stats: dict[str, Any] = {}
+
+        async def close_cur_item():
+            nonlocal cur_kind, cur_item_id, cur_acc
+            if cur_kind is None:
+                return
+            full_s = "".join(cur_acc)
+            if cur_kind == "reasoning":
+                await send_resp_ev("response.reasoning_summary_text.done", {
+                    "item_id": cur_item_id, "output_index": out_idx, "summary_index": 0, "text": full_s,
+                })
+                done_item = {
+                    "id": cur_item_id, "type": "reasoning", "status": "completed",
+                    "summary": [{"type": "summary_text", "text": full_s}],
+                }
+                output_items.append(done_item)
+                await send_resp_ev("response.output_item.done", {"output_index": out_idx, "item": done_item})
+            elif cur_kind == "message":
+                all_text_parts.append(full_s)
+                await send_resp_ev("response.output_text.done", {
+                    "item_id": cur_item_id, "output_index": out_idx, "content_index": 0, "text": full_s,
+                })
+                done_part = {"type": "output_text", "text": full_s, "annotations": []}
+                await send_resp_ev("response.content_part.done", {
+                    "item_id": cur_item_id, "output_index": out_idx, "content_index": 0, "part": done_part,
+                })
+                done_item = {
+                    "id": cur_item_id, "type": "message", "status": "completed",
+                    "role": "assistant", "content": [done_part],
+                }
+                output_items.append(done_item)
+                await send_resp_ev("response.output_item.done", {"output_index": out_idx, "item": done_item})
+            cur_kind = None
+            cur_item_id = ""
+            cur_acc = []
+
+        async def ensure_item(kind: str):
+            nonlocal out_idx, cur_kind, cur_item_id, cur_acc
+            if cur_kind == kind:
+                return
+            await close_cur_item()
+            out_idx += 1
+            cur_kind = kind
+            cur_acc = []
+            if kind == "reasoning":
+                cur_item_id = f"rs_{uuid.uuid4().hex[:12]}"
+                await send_resp_ev("response.output_item.added", {
+                    "output_index": out_idx,
+                    "item": {"id": cur_item_id, "type": "reasoning", "status": "in_progress", "summary": []},
+                })
+            else:
+                cur_item_id = f"msg_{uuid.uuid4().hex[:12]}"
+                await send_resp_ev("response.output_item.added", {
+                    "output_index": out_idx,
+                    "item": {"id": cur_item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                })
+                await send_resp_ev("response.content_part.added", {
+                    "item_id": cur_item_id, "output_index": out_idx, "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                })
+
+        async def emit_text_piece(piece: str, is_think: bool):
+            if not piece:
+                return
+            kind = "reasoning" if is_think else "message"
+            await ensure_item(kind)
+            cur_acc.append(piece)
+            if is_think:
+                await send_resp_ev("response.reasoning_summary_text.delta", {
+                    "item_id": cur_item_id, "output_index": out_idx, "summary_index": 0, "delta": piece,
+                })
+            else:
+                await send_resp_ev("response.output_text.delta", {
+                    "item_id": cur_item_id, "output_index": out_idx, "content_index": 0, "delta": piece,
+                })
+
+        async for ev, payload in self.engine.stream_generate(
+            prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+            cancel_event=cancel_event, keepalive_sec=4.0,
+            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+            repetition_penalty=repetition_penalty,
+        ):
+            if ev == "keepalive":
+                await self._send_sse_keepalive(writer)
+                continue
+            if ev == "tok":
+                tid = payload
+                if tid == TOK_THINK_O:
+                    in_think = True
+                    continue
+                if tid == TOK_THINK_C:
+                    await emit_text_piece(dec.flush(), True)
+                    await close_cur_item()
+                    in_think = False
+                    continue
+                if tid == TOK_TOOL_O:
+                    await emit_text_piece(dec.flush(), in_think)
+                    await close_cur_item()
+                    in_think = False
+                    in_tool = True
+                    tool_ids = [TOK_TOOL_O]
+                    continue
+                if in_tool:
+                    tool_ids.append(tid)
+                    if tid == TOK_TOOL_C:
+                        in_tool = False
+                        parsed = self._safe_parse_assistant(tool_ids)
+                        tcs = parsed.get("tool_calls") or []
+                        if tcs:
+                            for tc in tcs:
+                                out_idx += 1
+                                fc_id = f"fc_{uuid.uuid4().hex[:12]}"
+                                call_id = f"call_{uuid.uuid4().hex[:8]}"
+                                args_s = json.dumps(tc["arguments"], ensure_ascii=False)
+                                await send_resp_ev("response.output_item.added", {
+                                    "output_index": out_idx,
+                                    "item": {
+                                        "id": fc_id, "type": "function_call", "status": "in_progress",
+                                        "call_id": call_id, "name": tc["name"], "arguments": "",
+                                    },
+                                })
+                                await send_resp_ev("response.function_call_arguments.delta", {
+                                    "item_id": fc_id, "output_index": out_idx, "delta": args_s,
+                                })
+                                await send_resp_ev("response.function_call_arguments.done", {
+                                    "item_id": fc_id, "output_index": out_idx, "arguments": args_s,
+                                })
+                                done_fc = {
+                                    "id": fc_id, "type": "function_call", "status": "completed",
+                                    "call_id": call_id, "name": tc["name"], "arguments": args_s,
+                                }
+                                output_items.append(done_fc)
+                                await send_resp_ev("response.output_item.done", {"output_index": out_idx, "item": done_fc})
+                        else:
+                            await emit_text_piece(self.tok.decode(tool_ids), False)
+                        tool_ids = []
+                    continue
+                await emit_text_piece(dec.push(tid), in_think)
+            elif ev == "end":
+                end_stats = payload
+
+        if cancel_event.is_set() and not end_stats:
+            print(
+                f"[req] path=/v1/responses stream=1 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
+                flush=True,
+            )
+            return True
+
+        if in_tool and tool_ids:
+            await emit_text_piece(self.tok.decode(tool_ids), False)
+        await emit_text_piece(dec.flush(), in_think)
+        await close_cur_item()
+
+        fin = end_stats.get("finish_reason", "stop")
+        status = "incomplete" if fin == "length" else "completed"
+        p_toks = end_stats.get("prompt_tokens", len(prompt_ids))
+        c_toks = end_stats.get("completion_tokens", 0)
+        cached_toks = end_stats.get("cached_tokens", 0)
+        final_resp: dict[str, Any] = {
+            "id": resp_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": status,
+            "model": model_name,
+            "output": output_items,
+            "output_text": "".join(all_text_parts),
+            "usage": {
+                "input_tokens": p_toks,
+                "input_tokens_details": {"cached_tokens": cached_toks},
+                "output_tokens": c_toks,
+                "total_tokens": p_toks + c_toks,
+            },
+        }
+        if status == "incomplete":
+            final_resp["incomplete_details"] = {"reason": "max_output_tokens"}
+        await send_resp_ev("response.incomplete" if status == "incomplete" else "response.completed", {"response": final_resp})
+        print(
+            f"[req] path=/v1/responses stream=1 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+            f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
             flush=True,
         )
         return True

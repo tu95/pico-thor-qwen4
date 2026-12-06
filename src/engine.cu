@@ -198,8 +198,10 @@ Engine::~Engine() {
     if (cublas_main_) cublasDestroy(cublas_main_);
     if (stream_main_) cudaStreamDestroy(stream_main_);
     if (stream_commit_) cudaStreamDestroy(stream_commit_);
-    if (h_ple_pinned_[0]) cudaFreeHost(h_ple_pinned_[0]);
-    if (h_ple_pinned_[1]) cudaFreeHost(h_ple_pinned_[1]);
+    for (int s = 0; s < kMaxSlots; ++s) {
+        if (h_ple_pinned_[s][0]) cudaFreeHost(h_ple_pinned_[s][0]);
+        if (h_ple_pinned_[s][1]) cudaFreeHost(h_ple_pinned_[s][1]);
+    }
     if (h_ple_dec_pinned_) cudaFreeHost(h_ple_dec_pinned_);
     if (h_ids_pinned_) cudaFreeHost(h_ids_pinned_);
     if (h_logits_one_) cudaFreeHost(h_logits_one_);
@@ -289,6 +291,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
             sl.df_cand.alloc((size_t)kDfDrafts * kDfSelTopK * sizeof(int32_t));
             sl.df_qrows.alloc((size_t)kDfDrafts * kDfSelTopK * sizeof(float));
         }
+        sl.pen_ids.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
+        sl.pen_freqs.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
         // Pre-allocate in-slot GPU prefix cache checkpoints (2 Tip with DFlash2 ring + 4 Anchor without ring)
         for (int c = 0; c < kSlotTotalCkpts; ++c) {
             PrefixCheckpoint& ck = sl.ckpts[c];
@@ -486,8 +490,10 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     ws_verify_res_.alloc((size_t)kMaxSlots * sizeof(VerifyResult));
     CUDA_CHECK(cudaHostAlloc(&h_verify_res_, (size_t)kMaxSlots * sizeof(VerifyResult), cudaHostAllocDefault));
 
-    CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[0], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[1], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
+    for (int s = 0; s < cfg_.max_slots; ++s) {
+        CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[s][0], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[s][1], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
+    }
     CUDA_CHECK(cudaHostAlloc(&h_ple_dec_pinned_, (size_t)kMaxSlots * kDfBlock * kPleEmbedDim * 2, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ids_pinned_, (size_t)(kMaxChunk + kMaxSlots * kDfBlock) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_logits_one_, (size_t)kVocab * sizeof(float), cudaHostAllocDefault));
@@ -925,10 +931,14 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
 
     cudaGraphExec_t& gexec = graph_df2_draft_[slot_id][greedy ? 1 : 0];
     if (!gexec) {
+        const DenseMat& df_lm = (weights_.dflash2.lm_head_nvfp4.dtype == DenseDType::NVFP4 &&
+                                 weights_.dflash2.lm_head_nvfp4.nvfp4_codes)
+                                    ? weights_.dflash2.lm_head_nvfp4
+                                    : weights_.lm_head;
         cudaGraph_t g = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
         dflash2_draft_block(cublas_main_, weights_.dflash2,
-                            weights_.embed_tokens, weights_.lm_head,
+                            weights_.embed_tokens, df_lm,
                             slot.df_ring, df2_ws_, ws_fp8_dequant_.as<__nv_bfloat16>(),
                             0, 0, greedy, 0.0f, nullptr, stream_main_, d_step_meta_.as<StepMeta>());
         CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
@@ -945,6 +955,12 @@ void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_i
         m.df_ring[b]    = sl.df_ring;
         m.slot_cand[b]  = sl.df_cand.as<int32_t>();
         m.slot_qrows[b] = sl.df_qrows.as<float>();
+        m.presence_penalty[b]   = 0.0f;
+        m.frequency_penalty[b]  = 0.0f;
+        m.repetition_penalty[b] = 1.0f;
+        m.pen_count[b]          = 0;
+        m.pen_ids[b]            = sl.pen_ids.as<int32_t>();
+        m.pen_freqs[b]          = sl.pen_freqs.as<int32_t>();
         for (int gi = 0; gi < kGdnLayers; ++gi) {
             m.gdn_S[gi][b]     = sl.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
             m.gdn_conv[gi][b]  = sl.gdn_conv.as<__nv_bfloat16>() + (size_t)gi * 3 * kGdnQKVDim;
@@ -1135,6 +1151,11 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
     lm_head_f32(cublas_main_, weights_.lm_head, ws_mixed_.as<__nv_bfloat16>(),
                 ws_logits_f32_.as<float>(), T_tot, fp8_scr, stream_main_);
 
+    // Static-CUDA-Graph-safe GPU presence/frequency/repetition penalties (fast 1-cycle exit when inactive!)
+    gpu_apply_penalties_batch_f32(ws_logits_f32_.as<float>(),
+                                  (!update_state && blk > 1) ? ws_token_ids_.as<int32_t>() : nullptr,
+                                  dm, B, blk, kVocab, stream_main_);
+
     if (all_greedy) {
         argmax_rows_f32(ws_logits_f32_.as<float>(), ws_argmax_out_.as<int32_t>(),
                         T_tot, kVocab, stream_main_);
@@ -1206,10 +1227,14 @@ void Engine::launch_df2_draft_batch_graph(int B, int blk) {
                                cudaMemcpyHostToDevice, stream_main_));
     cudaGraphExec_t& gdf = graph_df2_batch_[B - 1][di];
     if (!gdf) {
+        const DenseMat& df_lm = (weights_.dflash2.lm_head_nvfp4.dtype == DenseDType::NVFP4 &&
+                                 weights_.dflash2.lm_head_nvfp4.nvfp4_codes)
+                                    ? weights_.dflash2.lm_head_nvfp4
+                                    : weights_.lm_head;
         cudaGraph_t g = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
         dflash2_draft_batch_meta(cublas_main_, weights_.dflash2,
-                                 weights_.embed_tokens, weights_.lm_head,
+                                 weights_.embed_tokens, df_lm,
                                  d_batch_meta_.as<BatchStepMeta>(), df2_ws_,
                                  ws_fp8_dequant_.as<__nv_bfloat16>(), B, blk, stream_main_);
         CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
@@ -1285,8 +1310,8 @@ void Engine::forward_target(SlotState& slot,
             const uint16_t* ple_src = preloaded_ple_host;
             if (!ple_src) {
                 cudaStreamQuery(stream_main_);
-                weights_.ple_disk.lookup_bf16(slot.prev_tokens, h_tokens, T, h_ple_pinned_[0]);
-                ple_src = h_ple_pinned_[0];
+                weights_.ple_disk.lookup_bf16(slot.prev_tokens, h_tokens, T, h_ple_pinned_[slot.slot_id][0]);
+                ple_src = h_ple_pinned_[slot.slot_id][0];
             }
             CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, ple_src, (size_t)T * kPleEmbedDim * 2,
                                        cudaMemcpyHostToDevice, stream_main_));
@@ -1445,8 +1470,65 @@ void Engine::commit_verify_states(SlotState& slot, int pos_start, int n_commit, 
     }
 }
 
-int32_t Engine::sample_one_from_logits(const float* d_logits_row, const SamplingParams& p, uint64_t& rng_state) {
+void Engine::clear_batch_penalties(int B) {
+    for (int b = 0; b < B; ++b) {
+        h_batch_meta_->presence_penalty[b]   = 0.0f;
+        h_batch_meta_->frequency_penalty[b]  = 0.0f;
+        h_batch_meta_->repetition_penalty[b] = 1.0f;
+        h_batch_meta_->pen_count[b]          = 0;
+    }
+}
+
+void Engine::sync_session_penalties(ActiveSession& s, int b) {
+    if (!s.params.has_penalties()) {
+        h_batch_meta_->presence_penalty[b]   = 0.0f;
+        h_batch_meta_->frequency_penalty[b]  = 0.0f;
+        h_batch_meta_->repetition_penalty[b] = 1.0f;
+        h_batch_meta_->pen_count[b]          = 0;
+        return;
+    }
+    SlotState& slot = slots_[s.slot_id];
+    if (s.pen_dirty) {
+        s.h_pen_ids.clear();
+        s.h_pen_freqs.clear();
+        s.h_pen_ids.reserve(s.pen_freq_map.size());
+        s.h_pen_freqs.reserve(s.pen_freq_map.size());
+        for (const auto& kv : s.pen_freq_map) {
+            s.h_pen_ids.push_back(kv.first);
+            s.h_pen_freqs.push_back(kv.second);
+        }
+        const size_t n = s.h_pen_ids.size();
+        if (n > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(slot.pen_ids.ptr, s.h_pen_ids.data(), n * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_main_));
+            CUDA_CHECK(cudaMemcpyAsync(slot.pen_freqs.ptr, s.h_pen_freqs.data(), n * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_main_));
+        }
+        s.pen_dirty = false;
+    }
+    h_batch_meta_->presence_penalty[b]   = s.params.presence_penalty;
+    h_batch_meta_->frequency_penalty[b]  = s.params.frequency_penalty;
+    h_batch_meta_->repetition_penalty[b] = s.params.repetition_penalty;
+    h_batch_meta_->pen_count[b]          = (int32_t)s.h_pen_ids.size();
+    h_batch_meta_->pen_ids[b]            = slot.pen_ids.as<int32_t>();
+    h_batch_meta_->pen_freqs[b]          = slot.pen_freqs.as<int32_t>();
+}
+
+int32_t Engine::sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
+                                       ActiveSession* sess) {
+    const bool apply_pen = (sess != nullptr && p.has_penalties());
+    if (apply_pen) {
+        sync_session_penalties(*sess, 0);
+    } else {
+        clear_batch_penalties(1);
+    }
     if (p.temperature <= 0.0f) {
+        if (apply_pen) {
+            CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
+                                       cudaMemcpyHostToDevice, stream_main_));
+            gpu_apply_penalties_batch_f32(d_logits_row, nullptr, d_batch_meta_.as<BatchStepMeta>(),
+                                          1, 1, kVocab, stream_main_);
+        }
         argmax_rows_f32(d_logits_row, ws_argmax_out_.as<int32_t>(), 1, kVocab, stream_main_);
         int32_t tok = 0;
         CUDA_CHECK(cudaMemcpyAsync(&tok, ws_argmax_out_.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_main_));
@@ -1463,6 +1545,10 @@ int32_t Engine::sample_one_from_logits(const float* d_logits_row, const Sampling
     h_batch_meta_->u_res[0][0]    = rand_uniform01(rng_state);
     CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
                                cudaMemcpyHostToDevice, stream_main_));
+    if (apply_pen) {
+        gpu_apply_penalties_batch_f32(d_logits_row, nullptr, d_batch_meta_.as<BatchStepMeta>(),
+                                      1, 1, kVocab, stream_main_);
+    }
     gpu_sample_rows_batch(d_logits_row, d_batch_meta_.as<BatchStepMeta>(),
                           ws_argmax_out_.as<int32_t>(), ws_shared_big_.ptr,
                           1, kVocab, stream_main_);
@@ -1518,7 +1604,7 @@ GenerateStats Engine::generate_one(int slot_id,
             auto tj0 = std::chrono::steady_clock::now();
             if (ple_prefetch_th.joinable()) ple_prefetch_th.join();
             ple_join_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tj0).count();
-            preloaded = h_ple_pinned_[ple_buf_idx];
+            preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
             cur_ple_ready = false;
         }
 
@@ -1555,7 +1641,7 @@ GenerateStats Engine::generate_one(int slot_id,
             int next_buf = 1 - ple_buf_idx;
             int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
             const int32_t* next_ptr = prompt_ids.data() + next_off;
-            uint16_t* dst_buf = h_ple_pinned_[next_buf];
+            uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
             cudaStreamQuery(stream_main_); // flush GPU queue before spawning CPU I/O!
             ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
                 weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
@@ -1915,16 +2001,87 @@ int Engine::alloc_slot() {
     return -1;
 }
 
+int Engine::slot_max_ckpt_pos(const SlotState& slot) const {
+    int mp = 0;
+    for (int c = 0; c < kSlotTotalCkpts; ++c) {
+        if (slot.ckpts[c].pos > mp) mp = slot.ckpts[c].pos;
+    }
+    return mp;
+}
+
+void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring) {
+    const PrefixCheckpoint& ck = src.ckpts[ckpt_idx];
+    const int pos = ck.pos;
+    for (int c = 0; c < kSlotTotalCkpts; ++c) {
+        dst.ckpts[c].pos = 0;
+        dst.ckpts[c].df_ring_populated = false;
+        dst.ckpts[c].df_valid_from = 0;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst.gdn_S.ptr, ck.gdn_S.ptr, dst.gdn_S.bytes,
+                               cudaMemcpyDeviceToDevice, stream_main_));
+    CUDA_CHECK(cudaMemcpyAsync(dst.gdn_conv.ptr, ck.gdn_conv.ptr, dst.gdn_conv.bytes,
+                               cudaMemcpyDeviceToDevice, stream_main_));
+    CUDA_CHECK(cudaMemcpyAsync(dst.ple_conv.ptr, ck.ple_conv.ptr, dst.ple_conv.bytes,
+                               cudaMemcpyDeviceToDevice, stream_main_));
+    const size_t tail_bytes = (size_t)4 * kIdxHeadDim * sizeof(__nv_bfloat16);
+    const uint8_t* src_tail = ck.qsa_idx_tail.as<uint8_t>();
+    const int n_comp = pos >> 2;
+    for (int qi = 0; qi < kQsaLayers; ++qi) {
+        const QsaLayerCache& sc = src.qsa_cache[qi];
+        QsaLayerCache&       dc = dst.qsa_cache[qi];
+        CUDA_CHECK(cudaMemcpyAsync(dc.idx_k_tail,
+                                   src_tail + (size_t)qi * tail_bytes, tail_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_main_));
+        if (sc.kv_dtype == KvDType::FP8) {
+            const size_t kv_bytes = (size_t)pos * kQsaKVDim;
+            const size_t sc_bytes = (size_t)pos * kQsaKVHeads * sizeof(__half);
+            CUDA_CHECK(cudaMemcpyAsync(dc.k_fp8,   sc.k_fp8,   kv_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+            CUDA_CHECK(cudaMemcpyAsync(dc.v_fp8,   sc.v_fp8,   kv_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+            CUDA_CHECK(cudaMemcpyAsync(dc.k_scale, sc.k_scale, sc_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+            CUDA_CHECK(cudaMemcpyAsync(dc.v_scale, sc.v_scale, sc_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+        } else {
+            const size_t kv_bytes = (size_t)pos * kQsaKVDim * sizeof(__nv_bfloat16);
+            CUDA_CHECK(cudaMemcpyAsync(dc.k_bf16, sc.k_bf16, kv_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+            CUDA_CHECK(cudaMemcpyAsync(dc.v_bf16, sc.v_bf16, kv_bytes, cudaMemcpyDeviceToDevice, stream_main_));
+        }
+        if (n_comp > 0) {
+            const size_t comp_bytes = (size_t)n_comp * kIdxHeadDim * sizeof(__nv_bfloat16);
+            CUDA_CHECK(cudaMemcpyAsync(dc.idx_k_comp, sc.idx_k_comp, comp_bytes,
+                                       cudaMemcpyDeviceToDevice, stream_main_));
+        }
+    }
+    if (restore_df_ring && ck.has_df_ring && ck.df_ring_populated && dst.df_k_ring.ptr && dst.df_v_ring.ptr) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.df_k_ring.ptr, ck.df_k_ring.ptr, dst.df_k_ring.bytes,
+                                   cudaMemcpyDeviceToDevice, stream_main_));
+        CUDA_CHECK(cudaMemcpyAsync(dst.df_v_ring.ptr, ck.df_v_ring.ptr, dst.df_v_ring.bytes,
+                                   cudaMemcpyDeviceToDevice, stream_main_));
+        dst.df_ring.ctx_len = pos;
+    } else {
+        dst.df_ring.ctx_len = 0;
+    }
+    dst.cached_tokens.assign(src.cached_tokens.begin(), src.cached_tokens.begin() + pos);
+    dst.seq_len = pos;
+    dst.pending_token = -1;
+    dst.prev_tokens[0] = ck.prev_tokens[0];
+    dst.prev_tokens[1] = ck.prev_tokens[1];
+    if (pos >= 2048) {
+        save_checkpoint(dst, pick_anchor_ckpt_slot(dst, pos), pos, false, 0);
+    }
+}
+
 int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids) {
-    // 1) Prefer the idle slot with the LONGEST usable prefix checkpoint match!
+    // 1) Check longest usable prefix match among idle slots AND busy slots (eligible for D2D clone!)
     int best_s = -1;
     int best_pos = 0;
     uint64_t best_lru = 0;
+    int best_busy_pos = 0;
     for (int s = 0; s < cfg_.max_slots; ++s) {
-        if (slots_[s].in_use) continue;
         int ck = find_best_checkpoint(slots_[s], prompt_ids);
-        if (ck >= 0) {
-            int p = slots_[s].ckpts[ck].pos;
+        if (ck < 0) continue;
+        int p = slots_[s].ckpts[ck].pos;
+        if (slots_[s].in_use) {
+            if (p > best_busy_pos) best_busy_pos = p;
+        } else {
             if (p > best_pos || (p == best_pos && slots_[s].last_used_seq > best_lru)) {
                 best_pos = p;
                 best_s = s;
@@ -1932,12 +2089,13 @@ int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids) {
             }
         }
     }
-    if (best_s >= 0) {
+    // Use direct in-place restore unless a busy slot holds a significantly longer prefix we can D2D-clone!
+    if (best_s >= 0 && best_busy_pos < best_pos + 512) {
         slots_[best_s].in_use = true;
         slots_[best_s].last_used_seq = ++cache_lru_clock_;
         return best_s;
     }
-    // 2) No prefix hit: prefer a completely EMPTY idle slot (never evict a hot cached session needlessly!)
+    // 2) Prefer a completely EMPTY idle slot (never evict a hot cached session needlessly!)
     for (int s = 0; s < cfg_.max_slots; ++s) {
         if (!slots_[s].in_use && slots_[s].cached_tokens.empty()) {
             slots_[s].in_use = true;
@@ -1945,20 +2103,26 @@ int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids) {
             return s;
         }
     }
-    // 3) All idle slots hold caches: evict the least-recently-used idle slot!
-    int lru_s = -1;
+    // 3) Length-aware 3-tier eviction protection: NEVER let a short request evict a 16K-128K hot cache
+    //    when any shorter-cached idle slot (<4K, then 4K..16K) is available! Break ties by LRU.
+    int victim_s = -1;
+    int best_tier = 99;
     uint64_t min_lru = UINT64_MAX;
     for (int s = 0; s < cfg_.max_slots; ++s) {
-        if (!slots_[s].in_use && slots_[s].last_used_seq < min_lru) {
+        if (slots_[s].in_use) continue;
+        const int mp = slot_max_ckpt_pos(slots_[s]);
+        const int tier = (mp < 4096) ? 0 : ((mp < 16384) ? 1 : 2);
+        if (tier < best_tier || (tier == best_tier && slots_[s].last_used_seq < min_lru)) {
+            best_tier = tier;
             min_lru = slots_[s].last_used_seq;
-            lru_s = s;
+            victim_s = s;
         }
     }
-    if (lru_s >= 0) {
-        slots_[lru_s].in_use = true;
-        slots_[lru_s].last_used_seq = ++cache_lru_clock_;
+    if (victim_s >= 0) {
+        slots_[victim_s].in_use = true;
+        slots_[victim_s].last_used_seq = ++cache_lru_clock_;
     }
-    return lru_s;
+    return victim_s;
 }
 
 void Engine::free_slot(int slot_id) {
@@ -1996,6 +2160,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     s.ple_ready  = false;
     s.ple_chunk_len = 0;
     s.ple_buf = 0;
+    s.init_penalties();
 
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int margin = use_df2 ? kDfBlock : 1;
@@ -2009,7 +2174,36 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     SlotState& slot = slots_[slot_id];
     slot.last_used_seq = ++cache_lru_clock_;
     int ck_idx = allow_prefix_cache ? find_best_checkpoint(slot, s.prompt_ids) : -1;
-    if (ck_idx >= 0) {
+    int local_pos = (ck_idx >= 0) ? slot.ckpts[ck_idx].pos : 0;
+
+    // Cross-slot D2D prefix clone: if another slot (even busy!) holds a longer shared prefix (e.g. 15K System/Tools),
+    // D2D-clone its immutable prefix KV + checkpoint in ~1-15ms instead of cold-prefilling!
+    int clone_src_sid = -1;
+    int clone_src_ck  = -1;
+    int clone_pos     = 0;
+    if (allow_prefix_cache && cfg_.max_slots > 1) {
+        for (int other = 0; other < cfg_.max_slots; ++other) {
+            if (other == slot_id) continue;
+            int ock = find_best_checkpoint(slots_[other], s.prompt_ids);
+            if (ock >= 0) {
+                int opos = slots_[other].ckpts[ock].pos;
+                if (opos > clone_pos && opos <= slots_[other].seq_len) {
+                    clone_pos = opos;
+                    clone_src_sid = other;
+                    clone_src_ck = ock;
+                }
+            }
+        }
+    }
+    const bool do_clone = (clone_src_sid >= 0 && clone_pos >= 256 &&
+                           (local_pos == 0 || clone_pos >= local_pos + 512));
+
+    if (do_clone) {
+        const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - clone_pos) < kDfWindow);
+        clone_checkpoint_from_slot(slot, slots_[clone_src_sid], clone_src_ck, need_df_restore);
+        s.prefill_off = clone_pos;
+        s.stats.cached_tokens = clone_pos;
+    } else if (ck_idx >= 0) {
         const int restore_pos = slot.ckpts[ck_idx].pos;
         const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - restore_pos) < kDfWindow);
         // Invalidate any checkpoints strictly beyond restore_pos before overwriting qsa_cache[restore_pos..]
@@ -2078,7 +2272,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     if (s.ple_ready) {
         if (s.ple_th.joinable()) s.ple_th.join();
         if (s.ple_chunk_len >= chunk) {
-            preloaded = h_ple_pinned_[s.ple_buf];
+            preloaded = h_ple_pinned_[s.slot_id][s.ple_buf];
         }
         s.ple_ready = false;
         s.ple_chunk_len = 0;
@@ -2131,7 +2325,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
             int next_buf = 1 - s.ple_buf;
             int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
             const int32_t* next_ptr = s.prompt_ids.data() + s.prefill_off;
-            uint16_t* dst_buf = h_ple_pinned_[next_buf];
+            uint16_t* dst_buf = h_ple_pinned_[s.slot_id][next_buf];
             cudaStreamQuery(stream_main_);
             s.ple_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
                 weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
@@ -2148,7 +2342,8 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
 
     // Final chunk -> sample first token & transition to DECODE (or DONE)
     if (s.ple_th.joinable()) s.ple_th.join();
-    int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng);
+    int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng, &s);
+    s.record_pen_token(first_tok);
     auto t_pf1 = std::chrono::steady_clock::now();
     s.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - s.t_pf0).count();
 
@@ -2266,6 +2461,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
         }
         h_batch_meta_->max_top_k = max_k;
         fill_batch_meta_pointers(*h_batch_meta_, B, slot_ids);
+        for (int b = 0; b < B; ++b) sync_session_penalties(*decs[b], b);
 
         launch_target_batch_graph(B, slot_ids, cur_toks, /*blk=*/1, /*update_state=*/true, all_greedy);
 
@@ -2285,6 +2481,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             slot.seq_len += 1;
             int32_t next_tok = h_next[b];
             slot.pending_token = next_tok;
+            s.record_pen_token(next_tok);
             s.stats.completion_tokens += 1;
             s.stats.verify_steps += 1;
             bool stopped = is_stop_token(next_tok, s.params.stop_token_ids) ||
@@ -2407,6 +2604,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
     }
     h_batch_meta_->max_top_k = max_k;
     fill_batch_meta_pointers(*h_batch_meta_, B, slot_ids);
+    for (int b = 0; b < B; ++b) sync_session_penalties(*decs[b], b);
 
     launch_target_batch_graph(B, slot_ids, verify_flat, verify_blk, /*update_state=*/false, all_greedy);
 
@@ -2461,6 +2659,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
         bool stopped = false;
         for (int k = 0; k < n_accept; ++k) {
             int32_t tok = s.h_draft[k];
+            s.record_pen_token(tok);
             s.stats.completion_tokens += 1;
             if (is_stop_token(tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(tok))) {
                 s.stats.finish_reason = "stop";
@@ -2474,6 +2673,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             }
         }
         if (!stopped) {
+            s.record_pen_token(bonus_tok);
             s.stats.completion_tokens += 1;
             if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
                 s.stats.finish_reason = "stop";
@@ -2560,7 +2760,7 @@ void Engine::run_concurrent_batch(std::vector<BatchReq>& reqs) {
                 if (rem <= 512) {
                     step_prefill_chunk(*s, /*allow_ple_prefetch=*/false, has_dec);
                 } else if (!did_big_prefill) {
-                    step_prefill_chunk(*s, /*allow_ple_prefetch=*/(active.size() == 1), has_dec);
+                    step_prefill_chunk(*s, /*allow_ple_prefetch=*/true, has_dec);
                     did_big_prefill = true;
                 }
             }
@@ -3582,6 +3782,215 @@ bool Engine::run_kernel_selftests() {
                 fprintf(stderr, "  [PASS] gdn_commit_s_v8 (n_accept=%d) exact vs serial FP32 (max_err=%g)!\n", na, max_e);
             }
         }
+        // Test 12: Native 256-bit NVFP4 Dense Kernels (DFlash2 + Shadow lm_head: M=1,7,28,64, 3-way, SiLU Gate+Up)
+        {
+            constexpr int N0 = 256, N1 = 128, K = 2048;
+            uint64_t rng = 20261206ull;
+            std::vector<__nv_bfloat16> h_w0((size_t)N0 * K), h_w1((size_t)N0 * K), h_w2((size_t)N1 * K);
+            std::vector<__nv_bfloat16> h_x((size_t)64 * K);
+            for (auto& v : h_w0) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.5f);
+            for (auto& v : h_w1) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.5f);
+            for (auto& v : h_w2) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.5f);
+            for (auto& v : h_x)  v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.0f);
+
+            GpuBuf d_w0, d_w1, d_w2, d_x, d_scr;
+            GpuBuf c0, s0, r0, c1, s1, r1, c2, s2, r2;
+            d_w0.alloc(h_w0.size() * 2); d_w1.alloc(h_w1.size() * 2); d_w2.alloc(h_w2.size() * 2);
+            d_x.alloc(h_x.size() * 2); d_scr.alloc((size_t)N0 * K * 2);
+            c0.alloc((size_t)N0 * (K >> 1)); s0.alloc((size_t)N0 * (K >> 4)); r0.alloc(N0 * 4);
+            c1.alloc((size_t)N0 * (K >> 1)); s1.alloc((size_t)N0 * (K >> 4)); r1.alloc(N0 * 4);
+            c2.alloc((size_t)N1 * (K >> 1)); s2.alloc((size_t)N1 * (K >> 4)); r2.alloc(N1 * 4);
+            CUDA_CHECK(cudaMemcpy(d_w0.ptr, h_w0.data(), d_w0.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_w1.ptr, h_w1.data(), d_w1.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_w2.ptr, h_w2.data(), d_w2.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_x.ptr,  h_x.data(),  d_x.bytes,  cudaMemcpyHostToDevice));
+
+            nvfp4_quantize_bf16_rowwise(d_w0.as<__nv_bfloat16>(), c0.as<uint8_t>(), s0.as<uint8_t>(), r0.as<float>(), N0, K, 0);
+            nvfp4_quantize_bf16_rowwise(d_w1.as<__nv_bfloat16>(), c1.as<uint8_t>(), s1.as<uint8_t>(), r1.as<float>(), N0, K, 0);
+            nvfp4_quantize_bf16_rowwise(d_w2.as<__nv_bfloat16>(), c2.as<uint8_t>(), s2.as<uint8_t>(), r2.as<float>(), N1, K, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            DenseMat m0{N0, K, DenseDType::NVFP4, nullptr, nullptr, r0.as<float>(), c0.as<uint8_t>(), s0.as<uint8_t>()};
+            DenseMat m1{N0, K, DenseDType::NVFP4, nullptr, nullptr, r1.as<float>(), c1.as<uint8_t>(), s1.as<uint8_t>()};
+            DenseMat m2{N1, K, DenseDType::NVFP4, nullptr, nullptr, r2.as<float>(), c2.as<uint8_t>(), s2.as<uint8_t>()};
+
+            GpuBuf d_yref, d_ynv, d_yf;
+            d_yref.alloc((size_t)64 * N0 * 2); d_ynv.alloc((size_t)64 * N0 * 2); d_yf.alloc((size_t)64 * N0 * 4);
+            for (int M : {1, 7, 28, 64}) {
+                bf16_linear(cb, d_w0.as<__nv_bfloat16>(), d_x.as<__nv_bfloat16>(), d_yref.as<__nv_bfloat16>(), M, N0, K, 0, false);
+                dense_linear(cb, m0, d_x.as<__nv_bfloat16>(), d_ynv.as<__nv_bfloat16>(), M, d_scr.as<__nv_bfloat16>(), 0, false);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> yref((size_t)M * N0), ynv((size_t)M * N0);
+                CUDA_CHECK(cudaMemcpy(yref.data(), d_yref.ptr, yref.size() * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ynv.data(),  d_ynv.ptr,  ynv.size() * 2,  cudaMemcpyDeviceToHost));
+                double se = 0.0, sr = 0.0;
+                for (size_t i = 0; i < yref.size(); ++i) {
+                    double r = __bfloat162float(yref[i]), g = __bfloat162float(ynv[i]);
+                    se += (r - g) * (r - g); sr += r * r;
+                }
+                double rl2 = std::sqrt(se / std::max(sr, 1e-12));
+                if (rl2 > 0.09) {
+                    fprintf(stderr, "FAIL nvfp4 dense_linear (M=%d) rel_l2=%g\n", M, rl2);
+                    cublasDestroy(cb);
+                    return false;
+                }
+                fprintf(stderr, "  [PASS] nvfp4 dense_linear (M=%d, %dx%d) rel_l2=%g vs BF16!\n", M, N0, K, rl2);
+            }
+
+            GpuBuf d_y0, d_y1, d_y2, d_r0, d_r1, d_r2;
+            d_y0.alloc((size_t)28 * N0 * 2); d_y1.alloc((size_t)28 * N0 * 2); d_y2.alloc((size_t)28 * N1 * 2);
+            d_r0.alloc((size_t)28 * N0 * 2); d_r1.alloc((size_t)28 * N0 * 2); d_r2.alloc((size_t)28 * N1 * 2);
+            for (int M : {1, 8, 28}) {
+                bool ok3 = dense_linear_3way_smallm(m0, d_y0.as<__nv_bfloat16>(), m1, d_y1.as<__nv_bfloat16>(),
+                                                    m2, d_y2.as<__nv_bfloat16>(), d_x.as<__nv_bfloat16>(), M, 0);
+                dense_linear(cb, m0, d_x.as<__nv_bfloat16>(), d_r0.as<__nv_bfloat16>(), M, d_scr.as<__nv_bfloat16>(), 0, false);
+                dense_linear(cb, m1, d_x.as<__nv_bfloat16>(), d_r1.as<__nv_bfloat16>(), M, d_scr.as<__nv_bfloat16>(), 0, false);
+                dense_linear(cb, m2, d_x.as<__nv_bfloat16>(), d_r2.as<__nv_bfloat16>(), M, d_scr.as<__nv_bfloat16>(), 0, false);
+                bool okgu = dense_linear_silu_gate_up_smallm(m0, m1, d_x.as<__nv_bfloat16>(), d_ynv.as<__nv_bfloat16>(), M, 0);
+                lm_head_f32(cb, m0, d_x.as<__nv_bfloat16>(), d_yf.as<float>(), M, d_scr.as<__nv_bfloat16>(), 0);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                if (!ok3 || !okgu) {
+                    fprintf(stderr, "FAIL nvfp4 fused dispatch M=%d ok3=%d okgu=%d\n", M, (int)ok3, (int)okgu);
+                    cublasDestroy(cb);
+                    return false;
+                }
+                std::vector<__nv_bfloat16> y0((size_t)M*N0), r0h((size_t)M*N0), y1((size_t)M*N0), r1h((size_t)M*N0), y2((size_t)M*N1), r2h((size_t)M*N1), ygu((size_t)M*N0);
+                std::vector<float> yfh((size_t)M*N0);
+                CUDA_CHECK(cudaMemcpy(y0.data(), d_y0.ptr, y0.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(r0h.data(), d_r0.ptr, r0h.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(y1.data(), d_y1.ptr, y1.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(r1h.data(), d_r1.ptr, r1h.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(y2.data(), d_y2.ptr, y2.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(r2h.data(), d_r2.ptr, r2h.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ygu.data(), d_ynv.ptr, ygu.size()*2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(yfh.data(), d_yf.ptr, yfh.size()*4, cudaMemcpyDeviceToHost));
+                float me3 = 0.0f, megu = 0.0f, melm = 0.0f;
+                for (size_t i = 0; i < y0.size(); ++i) {
+                    float a = __bfloat162float(r0h[i]), b = __bfloat162float(r1h[i]);
+                    me3  = std::max(me3, std::max(std::fabs(__bfloat162float(y0[i]) - a), std::fabs(__bfloat162float(y1[i]) - b)));
+                    float ref_gu = (a / (1.0f + std::exp(-a))) * b;
+                    megu = std::max(megu, std::fabs(__bfloat162float(ygu[i]) - ref_gu));
+                    melm = std::max(melm, std::fabs(yfh[i] - a));
+                }
+                for (size_t i = 0; i < y2.size(); ++i)
+                    me3 = std::max(me3, std::fabs(__bfloat162float(y2[i]) - __bfloat162float(r2h[i])));
+                if (me3 > 1e-2f || megu > 3e-2f || melm > 5e-2f) {
+                    fprintf(stderr, "FAIL nvfp4 fused M=%d me3=%g megu=%g melm=%g\n", M, me3, megu, melm);
+                    cublasDestroy(cb);
+                    return false;
+                }
+                fprintf(stderr, "  [PASS] nvfp4 fused (3way/silu_gu/lm_head, M=%d) exact (me3=%g megu=%g melm=%g)!\n", M, me3, megu, melm);
+            }
+        }
+        // Test 13: L2-Resident Tiled Streaming QSA Prefill Indexer (pos=70000, T=64, 5 tiles) vs full BF16 Indexer!
+        {
+            constexpr int pos_start = 70000, T = 64;
+            constexpr int max_groups = (pos_start + T) >> 2; // 17516 (> 16384 -> exercises large ref + 5 tiles!)
+            uint64_t rng = 777888999ull;
+            std::vector<__nv_bfloat16> h_iqk((size_t)T * kIdxProjDim);
+            std::vector<__nv_bfloat16> h_kc((size_t)max_groups * kIdxHeadDim);
+            for (auto& v : h_iqk) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+            for (auto& v : h_kc)  v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+            // Inject intentional duplicate keys across tile boundaries (g=10, 4096, 8192, 16384) to verify tie-breaking!
+            for (int d = 0; d < kIdxHeadDim; ++d) {
+                __nv_bfloat16 same = h_kc[(size_t)10 * kIdxHeadDim + d];
+                h_kc[(size_t)4096  * kIdxHeadDim + d] = same;
+                h_kc[(size_t)8192  * kIdxHeadDim + d] = same;
+                h_kc[(size_t)16384 * kIdxHeadDim + d] = same;
+            }
+            GpuBuf d_iqk, d_kc, d_scr, d_ref, d_tiled;
+            d_iqk.alloc(h_iqk.size() * 2);
+            d_kc.alloc(h_kc.size() * 2);
+            d_scr.alloc(32ull << 20);
+            d_ref.alloc((size_t)T * kIdxTopBlocks * 4);
+            d_tiled.alloc((size_t)T * kIdxTopBlocks * 4);
+            CUDA_CHECK(cudaMemcpy(d_iqk.ptr, h_iqk.data(), d_iqk.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kc.ptr,  h_kc.data(),  d_kc.bytes,  cudaMemcpyHostToDevice));
+            qsa_test_indexer_tiled_compare(cb, d_iqk.as<__nv_bfloat16>(), d_kc.as<__nv_bfloat16>(),
+                                           d_scr.ptr, d_scr.bytes,
+                                           d_ref.as<int32_t>(), d_tiled.as<int32_t>(),
+                                           pos_start, T, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> href((size_t)T * kIdxTopBlocks), htiled((size_t)T * kIdxTopBlocks);
+            CUDA_CHECK(cudaMemcpy(href.data(),   d_ref.ptr,   d_ref.bytes,   cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(htiled.data(), d_tiled.ptr, d_tiled.bytes, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) {
+                std::vector<int32_t> a(href.begin() + t * kIdxTopBlocks, href.begin() + (t + 1) * kIdxTopBlocks);
+                std::vector<int32_t> b(htiled.begin() + t * kIdxTopBlocks, htiled.begin() + (t + 1) * kIdxTopBlocks);
+                std::sort(a.begin(), a.end());
+                std::sort(b.begin(), b.end());
+                if (a != b) {
+                    fprintf(stderr, "FAIL qsa_indexer_tiled (pos=%d, t=%d): top-512 set mismatch vs full BF16!\n", pos_start, t);
+                    cublasDestroy(cb);
+                    return false;
+                }
+            }
+            fprintf(stderr, "  [PASS] qsa_indexer_tiled (pos=%d, T=%d, G=%d, 5 tiles) 100%% bit-exact top-512 vs full BF16!\n",
+                    pos_start, T, max_groups);
+        }
+        // Test 14: Static-CUDA-Graph-safe GPU Penalty Kernel (presence + frequency + repetition + spec draft tokens)
+        {
+            constexpr int B = 2, blk = 4, M = B * blk, V = 1024;
+            std::vector<float> h_log((size_t)M * V);
+            for (int i = 0; i < M * V; ++i) h_log[i] = ((i % 13) - 6) * 1.5f;
+            std::vector<int32_t> h_vids = {
+                10, 20, 20, 30, // slot 0: anchor=10, drafts=[20, 20, 30]
+                50, 60, 70, 80  // slot 1: penalties inactive (fast no-op!)
+            };
+            std::vector<int32_t> h_pids   = {10, 20, 40};
+            std::vector<int32_t> h_pfreqs = {2, -1, 1}; // 10: comp=2; 20: prompt-only(-1); 40: comp=1
+            GpuBuf d_log, d_vids, d_pids, d_pfreqs, d_meta;
+            d_log.alloc(h_log.size() * 4);
+            d_vids.alloc(h_vids.size() * 4);
+            d_pids.alloc(h_pids.size() * 4);
+            d_pfreqs.alloc(h_pfreqs.size() * 4);
+            d_meta.alloc(sizeof(BatchStepMeta));
+            CUDA_CHECK(cudaMemcpy(d_log.ptr,    h_log.data(),    d_log.bytes,    cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_vids.ptr,   h_vids.data(),   d_vids.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pids.ptr,   h_pids.data(),   d_pids.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pfreqs.ptr, h_pfreqs.data(), d_pfreqs.bytes, cudaMemcpyHostToDevice));
+            BatchStepMeta hm{};
+            hm.presence_penalty[0]   = 0.5f;
+            hm.frequency_penalty[0]  = 0.25f;
+            hm.repetition_penalty[0] = 1.2f;
+            hm.pen_count[0]          = (int32_t)h_pids.size();
+            hm.pen_ids[0]            = d_pids.as<int32_t>();
+            hm.pen_freqs[0]          = d_pfreqs.as<int32_t>();
+            hm.presence_penalty[1]   = 0.0f;
+            hm.frequency_penalty[1]  = 0.0f;
+            hm.repetition_penalty[1] = 1.0f;
+            hm.pen_count[1]          = 0;
+            CUDA_CHECK(cudaMemcpy(d_meta.ptr, &hm, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+            gpu_apply_penalties_batch_f32(d_log.as<float>(), d_vids.as<int32_t>(), d_meta.as<BatchStepMeta>(), B, blk, V, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got(h_log.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_log.ptr, d_log.bytes, cudaMemcpyDeviceToHost));
+            // Compute exact CPU reference
+            std::vector<float> ref = h_log;
+            for (int k = 0; k < blk; ++k) {
+                std::unordered_map<int32_t, int32_t> cnt;
+                for (size_t i = 0; i < h_pids.size(); ++i) cnt[h_pids[i]] = h_pfreqs[i];
+                for (int d = 1; d <= k; ++d) {
+                    int32_t dt = h_vids[d];
+                    auto it = cnt.find(dt);
+                    if (it == cnt.end()) cnt[dt] = 1;
+                    else it->second = (it->second < 0) ? 1 : (it->second + 1);
+                }
+                for (const auto& kv : cnt) {
+                    float& l = ref[(size_t)k * V + kv.first];
+                    if (kv.second != 0) l = (l > 0.0f) ? (l / 1.2f) : (l * 1.2f);
+                    if (kv.second > 0)  l -= 0.5f + 0.25f * (float)kv.second;
+                }
+            }
+            float max_e = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) max_e = std::max(max_e, std::fabs(got[i] - ref[i]));
+            if (max_e > 1e-5f) {
+                fprintf(stderr, "FAIL gpu_apply_penalties_batch_f32 max_err=%g\n", max_e);
+                cublasDestroy(cb);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] gpu_apply_penalties_batch_f32 (B=2, blk=4, pres/freq/rep+spec) exact vs CPU ref (max_err=%g)!\n", max_e);
+        }
         cublasDestroy(cb);
     }
     return true;
@@ -3615,7 +4024,7 @@ void Engine::run_profile(int prefill_len) {
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
         auto t_ple0 = std::chrono::steady_clock::now();
-        weights_.ple_disk.lookup_bf16(slot.prev_tokens, toks.data(), T, h_ple_pinned_[0]);
+        weights_.ple_disk.lookup_bf16(slot.prev_tokens, toks.data(), T, h_ple_pinned_[0][0]);
         auto t_ple1 = std::chrono::steady_clock::now();
         double ple_disk_ms = std::chrono::duration<double, std::milli>(t_ple1 - t_ple0).count();
 
@@ -3635,7 +4044,7 @@ void Engine::run_profile(int prefill_len) {
 
         mark0();
         CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, h_ids_pinned_, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_main_));
-        CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_pinned_[0], (size_t)T * kPleEmbedDim * 2, cudaMemcpyHostToDevice, stream_main_));
+        CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_pinned_[0][0], (size_t)T * kPleEmbedDim * 2, cudaMemcpyHostToDevice, stream_main_));
         embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(), ws_hyper_.as<__nv_bfloat16>(), T, true, stream_main_);
         mark1(ms_embed);
 
@@ -3755,10 +4164,14 @@ void Engine::run_profile(int prefill_len) {
         CUDA_CHECK(cudaEventCreate(&e1));
         float h_uni[kDfDrafts] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
 
+        const DenseMat& df_lm = (weights_.dflash2.lm_head_nvfp4.dtype == DenseDType::NVFP4 &&
+                                 weights_.dflash2.lm_head_nvfp4.nvfp4_codes)
+                                    ? weights_.dflash2.lm_head_nvfp4
+                                    : weights_.lm_head;
         // Warmup DFlash2
         dflash2_materialize_ctx_kv(cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
                                    ws_aux_concat_.as<__nv_bfloat16>(), fp8_scr, 0, prefill_len, stream_main_);
-        dflash2_draft_block(cublas_main_, weights_.dflash2, weights_.embed_tokens, weights_.lm_head,
+        dflash2_draft_block(cublas_main_, weights_.dflash2, weights_.embed_tokens, df_lm,
                             slot.df_ring, df2_ws_, fp8_scr, 100, prefill_len, true, 0.0f, h_uni, stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
@@ -3770,7 +4183,7 @@ void Engine::run_profile(int prefill_len) {
         double ms_ctx = ev_ms(e0, e1);
 
         CUDA_CHECK(cudaEventRecord(e0, stream_main_));
-        dflash2_draft_block(cublas_main_, weights_.dflash2, weights_.embed_tokens, weights_.lm_head,
+        dflash2_draft_block(cublas_main_, weights_.dflash2, weights_.embed_tokens, df_lm,
                             slot.df_ring, df2_ws_, fp8_scr, 100, prefill_len + 4, true, 0.0f, h_uni, stream_main_);
         CUDA_CHECK(cudaEventRecord(e1, stream_main_));
         CUDA_CHECK(cudaEventSynchronize(e1));
@@ -4118,6 +4531,62 @@ bool Engine::run_prefix_cache_selftest() {
     }
     fprintf(stderr, "  [PASS] Dense-exact (pos=517, idx_k_tail=1): cached=%d/%zu max_logit_diff=%.6f (100%% BIT-EXACT ZERO DIFF)!\n",
             st_d2.cached_tokens, p_dense2.size(), e_maxd);
+
+    // TEST F: Cross-slot D2D prefix clone while source slot is actively in_use! (MUST be 0.000000 BIT-EXACT!)
+    if (cfg_.max_slots >= 2) {
+        clear_all_prefix_caches();
+        int sid0 = alloc_slot_for_prompt(p_dense1);
+        ActiveSession s0;
+        s0.prompt_ids = p_dense1;
+        s0.params = sp;
+        start_session(s0, sid0, true);
+        while (s0.phase == ActiveSession::Phase::PREFILL) step_prefill_chunk(s0, false, false);
+        // Keep sid0 IN USE while allocating a second slot for p_dense2 sharing p_dense1's 517-tok prefix!
+        int sid1 = alloc_slot_for_prompt(p_dense2);
+        if (sid1 == sid0 || sid1 < 0) {
+            fprintf(stderr, "  [FAIL] Cross-slot clone: expected distinct slot (got sid0=%d sid1=%d)\n", sid0, sid1);
+            free_slot(sid0);
+            return false;
+        }
+        ActiveSession s1;
+        s1.prompt_ids = p_dense2;
+        s1.params = sp;
+        start_session(s1, sid1, true);
+        while (s1.phase == ActiveSession::Phase::PREFILL) step_prefill_chunk(s1, false, false);
+        std::vector<float> lg_clone(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(lg_clone.data(), ws_logits_f32_.ptr, (size_t)kVocab * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        float f_maxd = 0; double f_cos = 0; int f_top1 = 0;
+        logit_stats(lg_ref_d, lg_clone, f_maxd, f_cos, f_top1);
+        const int cloned_cached = s1.stats.cached_tokens;
+        free_slot(sid1);
+        free_slot(sid0);
+        if (cloned_cached != 517 || f_maxd != 0.0f) {
+            fprintf(stderr, "  [FAIL] Cross-slot D2D clone: cached=%d (want 517) max_logit_diff=%g (want 0.0)!\n",
+                    cloned_cached, f_maxd);
+            return false;
+        }
+        fprintf(stderr, "  [PASS] Cross-slot D2D clone (sid %d -> %d while busy): cached=%d/%zu max_logit_diff=%.6f (100%% BIT-EXACT)!\n",
+                sid0, sid1, cloned_cached, p_dense2.size(), f_maxd);
+
+        // TEST G: 3-tier eviction protection (short unrelated prompt must evict short-cached slot, NOT long-cached slot!)
+        clear_all_prefix_caches();
+        for (int i = 0; i < cfg_.max_slots; ++i) {
+            slots_[i].cached_tokens.assign(i == 0 ? 20000 : 128, 100 + i);
+            slots_[i].ckpts[0].pos = (i == 0) ? 20000 : 128;
+            slots_[i].seq_len = slots_[i].ckpts[0].pos;
+            slots_[i].last_used_seq = (i == 0) ? 1 : (10 + i); // slot 0 is OLDEST LRU, but Tier 2 (20K)!
+        }
+        std::vector<int32_t> tiny_unrelated = {9991, 9992, 9993, 9994};
+        int ev_sid = alloc_slot_for_prompt(tiny_unrelated);
+        free_slot(ev_sid);
+        if (ev_sid == 0) {
+            fprintf(stderr, "  [FAIL] Eviction protection: short prompt evicted 20K slot 0 instead of 128-tok slot!\n");
+            return false;
+        }
+        fprintf(stderr, "  [PASS] 3-tier eviction protection: short prompt chose slot %d (128 tok), preserving 20K slot 0!\n", ev_sid);
+    }
 
     clear_all_prefix_caches();
     return true;
