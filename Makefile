@@ -19,6 +19,7 @@ CU_SRCS := \
 	$(SRC_DIR)/kernels/qsa.cu \
 	$(SRC_DIR)/kernels/moe_nvfp4.cu \
 	$(SRC_DIR)/kernels/dflash2.cu \
+	$(SRC_DIR)/kernels/vision.cu \
 	$(SRC_DIR)/engine.cu \
 	$(SRC_DIR)/main.cu
 

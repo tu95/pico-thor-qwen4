@@ -11,6 +11,7 @@
 #include "kernels/qsa.cuh"
 #include "kernels/moe_nvfp4.cuh"
 #include "kernels/dflash2.cuh"
+#include "kernels/vision.cuh"
 
 #include <chrono>
 #include <cstdint>
@@ -30,6 +31,7 @@ struct EngineConfig {
     int        max_slots   = 4;
     int        max_context = 262144;
     bool       enable_dflash = true;
+    bool       enable_vision = true;
 };
 
 struct SamplingParams {
@@ -55,26 +57,37 @@ constexpr int kSlotTipCkpts    = 2; // Full state + DFlash2 KV ring (71.6 MiB ea
 constexpr int kSlotAnchorCkpts = 4; // Full state without DFlash2 ring (61.6 MiB each)
 constexpr int kSlotTotalCkpts  = kSlotTipCkpts + kSlotAnchorCkpts;
 
+struct CachedImageSpan {
+    int      start_pos    = 0;
+    int      num_tokens   = 0;
+    int      grid_h       = 0;
+    int      grid_w       = 0;
+    uint64_t content_hash = 0;
+};
+
 struct PrefixCheckpoint {
     int      pos = 0;             // 0 = invalid/empty
+    int32_t  rope_delta = 0;      // mRoPE delta at this checkpoint (0 for text-only)
     int32_t  prev_tokens[2] = {kEosTokenId, kEosTokenId};
     bool     has_df_ring = false; // true for Tip slots (allocated with df_k_ring/df_v_ring)
     bool     df_ring_populated = false;
     int      df_valid_from = 0;   // earliest valid position in df_ring when df_ring_populated
     uint64_t lru_seq = 0;
 
-    GpuBuf gdn_S;        // [30, 32, 128, 128] FP32 = 60 MiB
-    GpuBuf gdn_conv;     // [30, 3, 8192] BF16      = 1.41 MiB
-    GpuBuf ple_conv;     // [9, 8192] BF16          = 144 KiB
-    GpuBuf qsa_idx_tail; // [10, 4, 128] BF16       = 10 KiB
-    GpuBuf df_k_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
-    GpuBuf df_v_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
+    GpuBuf gdn_S;              // [30, 32, 128, 128] FP32 = 60 MiB
+    GpuBuf gdn_conv;           // [30, 3, 8192] BF16      = 1.41 MiB
+    GpuBuf ple_conv;           // [9, 8192] BF16          = 144 KiB
+    GpuBuf qsa_idx_tail;       // [10, 4, 128] BF16       = 10 KiB
+    GpuBuf qsa_idx_tail_pos3d; // [10, 3] I32             = 120 B
+    GpuBuf df_k_ring;          // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
+    GpuBuf df_v_ring;          // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
 };
 
 struct SlotState {
     int  slot_id = 0;
     bool in_use = false;
     int  seq_len = 0;
+    int32_t rope_delta = 0;
     int32_t pending_token = -1;
     int32_t prev_tokens[2] = {kEosTokenId, kEosTokenId}; // last 2 committed tokens for PLE n-gram
 
@@ -92,9 +105,10 @@ struct SlotState {
     GpuBuf df_qrows;        // [kDfDrafts * kDfSelTopK] FP32 = 448 B (persistent GPU draft q_rows)
 
     // In-slot bit-exact prefix cache metadata & GPU checkpoints
-    std::vector<int32_t> cached_tokens;
-    uint64_t             last_used_seq = 0;
-    PrefixCheckpoint     ckpts[kSlotTotalCkpts];
+    std::vector<int32_t>         cached_tokens;
+    std::vector<CachedImageSpan> cached_images;
+    uint64_t                     last_used_seq = 0;
+    PrefixCheckpoint             ckpts[kSlotTotalCkpts];
 
     void reset(cudaStream_t st);
     void clear_prefix_cache();
@@ -114,11 +128,13 @@ public:
     GenerateStats generate_one(int slot_id,
                                const std::vector<int32_t>& prompt_ids,
                                const SamplingParams& params,
-                               const std::function<bool(int32_t)>& on_token);
+                               const std::function<bool(int32_t)>& on_token,
+                               const std::vector<VisionImageInput>* images = nullptr);
 
     // Run a batch of up to max_slots concurrent requests using true batched continuous scheduling!
     struct BatchReq {
         std::vector<int32_t> prompt_ids;
+        std::vector<VisionImageInput> images;
         SamplingParams params;
         std::function<bool(int32_t)> on_token;
         GenerateStats stats;
@@ -129,6 +145,7 @@ public:
     struct ActiveSession {
         int slot_id = -1;
         std::vector<int32_t> prompt_ids;
+        std::vector<VisionImageInput> images;
         int prefill_off = 0;
         SamplingParams params;
         uint64_t rng = 42;
@@ -138,6 +155,14 @@ public:
         std::chrono::steady_clock::time_point t_dec0{};
 
         enum class Phase { PREFILL, DECODE, DONE } phase = Phase::PREFILL;
+
+        // Per-session multimodal prefill state (empty for text-only requests)
+        bool has_vision = false;
+        GpuBuf vision_embeds; // [N_uncached_img_toks, 2048] BF16 (freed once prefill finishes)
+        std::vector<int32_t> pos3d;              // [L * 3] I32 (t, h, w per prompt token)
+        std::vector<int32_t> img_tok_idx;        // [L] I32 (-1 or index into vision_embeds)
+        std::vector<int32_t> running_rope_delta; // [L] I32 (rope_delta after each prompt prefix)
+        std::vector<CachedImageSpan> image_spans;
 
         // Per-session DFlash2 draft state
         bool    has_draft  = false;
@@ -160,8 +185,17 @@ public:
         ActiveSession& operator=(const ActiveSession&) = delete;
     };
 
+    static bool build_multimodal_layout(const std::vector<int32_t>& prompt_ids,
+                                        const std::vector<VisionImageInput>& images,
+                                        std::vector<int32_t>& pos3d,
+                                        std::vector<int32_t>& img_tok_idx,
+                                        std::vector<int32_t>& running_rope_delta,
+                                        std::vector<CachedImageSpan>& spans,
+                                        std::string& err);
+
     int  alloc_slot();
-    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids);
+    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
+                               const std::vector<CachedImageSpan>* req_images = nullptr);
     void free_slot(int slot_id);
     void clear_all_prefix_caches();
     void start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache = true);
@@ -190,7 +224,10 @@ private:
                         bool capture_aux,
                         bool compute_logits,
                         bool logits_last_only,
-                        const uint16_t* preloaded_ple_host = nullptr);
+                        const uint16_t* preloaded_ple_host = nullptr,
+                        const __nv_bfloat16* d_vision_embeds = nullptr,
+                        const int32_t* h_img_tok_idx = nullptr,
+                        const int32_t* h_pos3d = nullptr);
 
     // Batched multi-slot target forward for B concurrent slots (blk=8 verify or blk=1 decode)!
     void forward_target_batch(int B,
@@ -231,7 +268,9 @@ private:
 
     void commit_verify_states(SlotState& slot, int pos_start, int n_commit, cudaStream_t stream, int batch_idx = 0);
 
-    int  find_best_checkpoint(const SlotState& slot, const std::vector<int32_t>& prompt_ids) const;
+    int  find_best_checkpoint(const SlotState& slot,
+                              const std::vector<int32_t>& prompt_ids,
+                              const std::vector<CachedImageSpan>* req_images = nullptr) const;
     void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
     int  pick_tip_ckpt_slot(const SlotState& slot) const;
@@ -306,7 +345,9 @@ private:
     GpuBuf ws_fp8_dequant_;     // 40 MiB for FP8 prefill dequant
     GpuBuf ws_aux_concat_;      // [2048, 10240] BF16
     GpuBuf ws_logits_f32_;      // [8, 248320] FP32
-    GpuBuf ws_token_ids_;       // [2048] I32
+    GpuBuf ws_token_ids_;       // [4096] I32
+    GpuBuf ws_pos3d_;           // [4096, 3] I32 (multimodal prefill 3D mRoPE positions)
+    GpuBuf ws_img_tok_idx_;     // [4096] I32    (multimodal prefill image embed gather idx)
     GpuBuf ws_argmax_out_;      // [8] I32
 
     // Verify traces for 30 GDN layers per slot (for B = 1..kMaxSlots concurrent verify)
@@ -321,6 +362,8 @@ private:
     uint16_t* h_ple_pinned_[2] = {nullptr, nullptr}; // 2 * [4096, 2048] BF16 = 32 MiB
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
+    int32_t*  h_pos3d_pinned_ = nullptr;             // [4096 * 3] I32
+    int32_t*  h_img_tok_idx_pinned_ = nullptr;       // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB
     float*    h_uni_pinned_ = nullptr;               // [kMaxSlots * 7] FP32
 };

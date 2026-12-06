@@ -6,8 +6,9 @@
 
 - **零磁盘权重转换**：直接读取原始 HF Safetensors，冷启动加载仅 **`21.9 s`**（Layer-1 PLE n-gram 嵌入表通过 `O_DIRECT` + 内存缓存按需直读，**0 显存占用**，且与 GPU Layer 0 异步重叠）。
 - **逼近硬件带宽极限**：原生 Blackwell 256-bit `ld/st.global.v8.u32` 跑出 **`263.2 GB/s`** LPDDR5X 实测带宽，`VERIFY_T8` 端到端利用率达 **`91.7%`**，单流 **`148–212 tok/s`**，4 路并发 **`211–331 agg tok/s`**（真实生产 `temperature=1.0` 下经全 GPU Radix Top-K 拒绝校验仍达 **`202 agg tok/s`**）。
-- **满额 `4 × 262,144` 并发上下文（`1,048,576` 总位置）** + **槽内 GPU 前缀缓存**（20K+ 长对话续写 TTFT 加速 **`49.5×`**，6/6 场景 `max_logit_diff = 0.00000` 100% 位级一致）。
-- **轻量生产级 OpenAI + Anthropic 网关**（`server.py`）：零 PyTorch / 零 `transformers`（仅依赖 `tiktoken` 与 Python 标准库），支持 `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/responses/input_tokens`、流式多 `tool_calls`、4s SSE 保活心跳、客户端断连毫秒级取消与 **Claude Code** 直连。
+- **满额 `4 × 262,144` 并发上下文（`1,048,576` 总位置）** + **槽内 GPU 前缀缓存**（20K+ 长对话续写 TTFT 加速 **`49.5×`**，6/6 场景 `max_logit_diff = 0.00000` 100% 位级一致；含图场景按图像内容哈希精准匹配，杜绝同分辨率异图串缓存）。
+- **原生多模态视觉（`Qwen4` 27L ViT + 2×2 PatchMerger）**：纯 CUDA/PTX `sm_110a` BF16 视觉编码器（占 `851.77 MiB` 显存，Blackwell `mma_bf16_m16n8k16` FlashAttention-2 零寄存器溢出，QSA 与 128 维 Indexer 完整 3D Interleaved `mRoPE` 与静态图 `rope_delta` 传播；可通过 `--no-vision` 按需关闭）。
+- **轻量生产级 OpenAI + Anthropic 网关**（`server.py`）：零 PyTorch / 零 `transformers`（仅依赖 `tiktoken`、`Pillow`、`numpy` 与 Python 标准库），支持 `/v1/chat/completions`（含 `image_url`）、`/v1/messages`（含 `user` 与 `tool_result` 贴图）、`/v1/messages/count_tokens`、`/v1/responses/input_tokens`、流式多 `tool_calls`、4s SSE 保活心跳、客户端断连毫秒级取消与 **Claude Code** 贴图 / `Read` 读图直连。
 
 ---
 
@@ -60,7 +61,8 @@
 
 | 校验 / 实网指标 | 实测结果 |
 | --- | --- |
-| **`--test-kernels`**（44 项 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / GPU Radix Top-K / `v8` Commit 单测） | **44/44 全过**，0 编译警告，0 寄存器溢出 |
+| **`--test-kernels`**（46 项 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / ViT FlashAttention-2 / GPU Radix Top-K / `v8` Commit 单测） | **46/46 全过**，0 编译警告，0 寄存器溢出 |
+| **`--test-vision`**（真实 333 个视觉权重 vs PyTorch Golden：`224×224`、`512×256`、双图批处理） | **3/3 全过**（`cos = 0.99942–0.99967`，`512×256` 编码仅 `27.9 ms`） |
 | **`--test-parity`**（贪心 DFlash2 开/关）与 **`--test-batch4`**（`blk=8`） | **100% 逐位一致**（4/4 槽位与单流逐位一致） |
 | **`--test-prefix-cache`**（6 项：对齐 Tip、非对齐 `pos%4==1`、Anchor 重试、断连续传、Dense 精确） | **`max_logit_diff = 0.00000`**，`cos = 1.00000000` |
 | **20.9K 多轮续写 TTFT** | 直连 `5.44 s → 0.177 s`（**`30.7×`**）；经网关 `4,847 ms → 98 ms`（**`49.5×`**） |
@@ -75,7 +77,7 @@
 
 - **硬件**：NVIDIA DRIVE Thor（`sm_110a`，64 GiB 统一内存可满跑 `4 × 262K`）
 - **编译链**：CUDA 12.8+ / 13.x（支持 `sm_110a`）、`g++`（C++20 + OpenMP）
-- **Python 依赖**：仅需 `tiktoken`（无需 PyTorch / `transformers`）：
+- **Python 依赖**：仅需 `tiktoken`、`Pillow`、`numpy`（无需 PyTorch / `transformers`）：
 
 ```bash
 pip install -r requirements.txt
@@ -102,8 +104,12 @@ huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
 ```bash
 make -j$(nproc)
 
-# 1) 44 项内核单元测试
+# 1) 46 项内核单元测试
 ./build/pico-qwen4 --test-kernels
+
+# 1b) 可选：与官方 PyTorch Golden 张量做视觉数值对齐校验
+# python3 scripts/export_vision_golden.py --model models/Qwen4-35B-A3B-NVFP4 --out /tmp/vision_golden.bin
+./build/pico-qwen4 --model models/Qwen4-35B-A3B-NVFP4 --test-vision /tmp/vision_golden.bin
 
 # 2) 验证 DFlash2 100% 贪心逐位一致
 ./build/pico-qwen4 \
@@ -149,7 +155,7 @@ PICO_PORT=8000 \
 ./serve-qwen4.sh
 ```
 
-*（如需加载可选 LoRA，追加 `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"`；若 CUDA / Python 安装在非默认目录，可通过 `PICO_EXTRA_PATH`、`PICO_EXTRA_LD_LIBRARY_PATH`、`PICO_PYTHON` 指定。）*
+*（如需加载可选 LoRA，追加 `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"`；视觉默认开启，占 `851.77 MiB` 显存，纯文本部署可传 `PICO_EXTRA_ARGS="--no-vision"` 关闭，亦可通过 `PICO_MAX_PIXELS`（默认 `4194304`）调节最大图片分辨率；若 CUDA / Python 安装在非默认目录，可通过 `PICO_EXTRA_PATH`、`PICO_EXTRA_LD_LIBRARY_PATH`、`PICO_PYTHON` 指定。）*
 
 **一键安装 `systemd` 生产服务（含 `wait -n` 双进程看护、开机 HugePages 守卫与 `journald` 64M 内存封顶）：**
 ```bash

@@ -147,8 +147,10 @@ inline int parse_batch_blk_override() {
 
 void SlotState::clear_prefix_cache() {
     cached_tokens.clear();
+    cached_images.clear();
     for (int c = 0; c < kSlotTotalCkpts; ++c) {
         ckpts[c].pos = 0;
+        ckpts[c].rope_delta = 0;
         ckpts[c].df_ring_populated = false;
         ckpts[c].df_valid_from = 0;
         ckpts[c].lru_seq = 0;
@@ -157,12 +159,18 @@ void SlotState::clear_prefix_cache() {
 
 void SlotState::reset(cudaStream_t st) {
     seq_len = 0;
+    rope_delta = 0;
     pending_token = -1;
     prev_tokens[0] = kEosTokenId;
     prev_tokens[1] = kEosTokenId;
     gdn_S.zero(st);
     gdn_conv.zero(st);
     ple_conv.zero(st);
+    for (int ql = 0; ql < kQsaLayers; ++ql) {
+        if (qsa_cache[ql].idx_tail_pos3d) {
+            CUDA_CHECK(cudaMemsetAsync(qsa_cache[ql].idx_tail_pos3d, 0, 3 * sizeof(int32_t), st));
+        }
+    }
     df_ring.ctx_len = 0;
     clear_prefix_cache();
 }
@@ -202,6 +210,8 @@ Engine::~Engine() {
     if (h_ple_pinned_[1]) cudaFreeHost(h_ple_pinned_[1]);
     if (h_ple_dec_pinned_) cudaFreeHost(h_ple_dec_pinned_);
     if (h_ids_pinned_) cudaFreeHost(h_ids_pinned_);
+    if (h_pos3d_pinned_) cudaFreeHost(h_pos3d_pinned_);
+    if (h_img_tok_idx_pinned_) cudaFreeHost(h_img_tok_idx_pinned_);
     if (h_logits_one_) cudaFreeHost(h_logits_one_);
     if (h_uni_pinned_) cudaFreeHost(h_uni_pinned_);
     if (moe_ws_.h_meta_pinned) cudaFreeHost(moe_ws_.h_meta_pinned);
@@ -227,7 +237,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     CUBLAS_CHECK(cublasSetStream(cublas_main_, stream_main_));
 
     std::string df_dir = cfg_.enable_dflash ? cfg_.dflash2_dir : "";
-    if (!weights_.load(cfg_.target_dir, df_dir, cfg_.lora_dir, cfg_.dense_dtype, err)) return false;
+    if (!weights_.load(cfg_.target_dir, df_dir, cfg_.lora_dir, cfg_.dense_dtype, err, cfg_.enable_vision)) return false;
 
     // Allocate persistent state for each slot
     slots_.resize(cfg_.max_slots);
@@ -258,6 +268,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         per_layer += align256(idx_elems * 2); // idx_k_comp
         per_layer += align256(4 * kIdxHeadDim * 2); // idx_k_tail
         per_layer += align256(kDfBlock * kIdxHeadDim * 2); // idx_k_verify_raw
+        per_layer += align256(3 * sizeof(int32_t)); // idx_tail_pos3d
 
         sl.qsa_kv_pool.alloc(per_layer * kQsaLayers);
         uint8_t* base = sl.qsa_kv_pool.as<uint8_t>();
@@ -277,7 +288,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
             }
             qc.idx_k_comp       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(idx_elems * 2);
             qc.idx_k_tail       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(4 * kIdxHeadDim * 2);
-            qc.idx_k_verify_raw = reinterpret_cast<__nv_bfloat16*>(p);
+            qc.idx_k_verify_raw = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kDfBlock * kIdxHeadDim * 2);
+            qc.idx_tail_pos3d   = reinterpret_cast<int32_t*>(p);
         }
 
         if (weights_.dflash2.loaded) {
@@ -299,7 +311,9 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
             ck.gdn_conv.alloc(sl.gdn_conv.bytes);
             ck.ple_conv.alloc(sl.ple_conv.bytes);
             ck.qsa_idx_tail.alloc((size_t)kQsaLayers * 4 * kIdxHeadDim * sizeof(__nv_bfloat16));
-            total_slot_vram += ck.gdn_S.bytes + ck.gdn_conv.bytes + ck.ple_conv.bytes + ck.qsa_idx_tail.bytes;
+            ck.qsa_idx_tail_pos3d.alloc((size_t)kQsaLayers * 3 * sizeof(int32_t));
+            total_slot_vram += ck.gdn_S.bytes + ck.gdn_conv.bytes + ck.ple_conv.bytes +
+                               ck.qsa_idx_tail.bytes + ck.qsa_idx_tail_pos3d.bytes;
             if (ck.has_df_ring) {
                 ck.df_k_ring.alloc(sl.df_k_ring.bytes);
                 ck.df_v_ring.alloc(sl.df_v_ring.bytes);
@@ -397,6 +411,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     ws_aux_concat_.alloc((size_t)kMaxChunk * kDfNumTaps * kHidden * 2);
     ws_logits_f32_.alloc((size_t)kMaxSlots * kDfBlock * kVocab * 4);
     ws_token_ids_.alloc((size_t)kMaxChunk * 4);
+    ws_pos3d_.alloc((size_t)kMaxChunk * 3 * sizeof(int32_t));
+    ws_img_tok_idx_.alloc((size_t)kMaxChunk * sizeof(int32_t));
     ws_argmax_out_.alloc((size_t)kMaxSlots * kDfBlock * 4);
 
     // GDN verify trace slab (kMaxSlots * 30 layers * 8 tokens)
@@ -490,6 +506,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[1], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ple_dec_pinned_, (size_t)kMaxSlots * kDfBlock * kPleEmbedDim * 2, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ids_pinned_, (size_t)(kMaxChunk + kMaxSlots * kDfBlock) * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pos3d_pinned_, (size_t)kMaxChunk * 3 * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_img_tok_idx_pinned_, (size_t)kMaxChunk * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_logits_one_, (size_t)kVocab * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_uni_pinned_, (size_t)kMaxSlots * kDfDrafts * sizeof(float), cudaHostAllocDefault));
 
@@ -600,7 +618,9 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                         ws_qsa_topk_.as<int32_t>(),
                         ws_qsa_split_o_.as<float>(),
                         ws_qsa_split_ml_.as<float>(),
-                        fp8_scr, pos_start, T, !update_state, stream_main_, d_pos_start);
+                        fp8_scr, pos_start, T, !update_state, stream_main_, d_pos_start,
+                        slot.rope_delta, nullptr,
+                        d_pos_start ? &d_step_meta_.as<StepMeta>()->rope_delta : nullptr);
         }
 
         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
@@ -686,6 +706,7 @@ void Engine::launch_verify8_graph(int slot_id, const int32_t* verify_ids, int po
     int32_t* ids_dec = h_ids_pinned_ + kMaxChunk;
     std::memcpy(ids_dec, verify_ids, (size_t)kDfBlock * sizeof(int32_t));
     h_step_meta_->pos_start = pos_verify;
+    h_step_meta_->rope_delta = slot.rope_delta;
     CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, ids_dec, (size_t)kDfBlock * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_main_));
     CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)kDfBlock * kPleEmbedDim * 2,
@@ -714,6 +735,7 @@ void Engine::launch_decode1_graph(int slot_id, int32_t tok, int pos, bool greedy
     int32_t* ids_dec = h_ids_pinned_ + kMaxChunk;
     ids_dec[0] = tok;
     h_step_meta_->pos_start = pos;
+    h_step_meta_->rope_delta = slot.rope_delta;
     CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, ids_dec, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_main_));
     CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)kPleEmbedDim * 2,
@@ -827,8 +849,10 @@ void Engine::forward_target_batch(int B,
                               B, blk, update_state, stream_main_);
         } else {
             int qi = qsa_idx_of(l);
+            int rdeltas[kMaxSlots];
             for (int b = 0; b < B; ++b) {
                 qsa_caches[b] = &slots_[slot_ids[b]].qsa_cache[qi];
+                rdeltas[b]    = slots_[slot_ids[b]].rope_delta;
             }
             qsa_forward_batch(cublas_main_, lw.qsa, qsa_caches,
                               ws_mixed_.as<__nv_bfloat16>(),
@@ -842,7 +866,7 @@ void Engine::forward_target_batch(int B,
                               ws_qsa_topk_.as<int32_t>(),
                               ws_qsa_split_o_.as<float>(),
                               ws_qsa_split_ml_.as<float>(),
-                              fp8_scr, pos_starts, B, blk, !update_state, stream_main_);
+                              fp8_scr, pos_starts, B, blk, !update_state, stream_main_, rdeltas);
         }
 
         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
@@ -941,6 +965,7 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
 void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const {
     for (int b = 0; b < B; ++b) {
         const SlotState& sl = slots_[slot_ids[b]];
+        m.rope_delta[b] = sl.rope_delta;
         m.ple_conv[b]   = sl.ple_conv.as<__nv_bfloat16>();
         m.df_ring[b]    = sl.df_ring;
         m.slot_cand[b]  = sl.df_cand.as<int32_t>();
@@ -1258,9 +1283,12 @@ void Engine::forward_target(SlotState& slot,
                             bool capture_aux,
                             bool compute_logits,
                             bool logits_last_only,
-                            const uint16_t* preloaded_ple_host) {
-    // 1) Upload token IDs and immediately launch embed + Layer 0 on GPU so Layer-1 PLE disk lookup
-    //    overlaps concurrently on CPU while GPU executes Layer 0!
+                            const uint16_t* preloaded_ple_host,
+                            const __nv_bfloat16* d_vision_embeds,
+                            const int32_t* h_img_tok_idx,
+                            const int32_t* h_pos3d) {
+    // 1) Upload token IDs (+ optional multimodal pos3d & image gather indices) and immediately launch
+    //    embed + Layer 0 on GPU so Layer-1 PLE disk lookup overlaps concurrently on CPU!
     if (ple_h2d_pending_) {
         CUDA_CHECK(cudaEventSynchronize(ev_ple_h2d_));
         ple_h2d_pending_ = false;
@@ -1269,9 +1297,24 @@ void Engine::forward_target(SlotState& slot,
     CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, h_ids_pinned_, (size_t)T * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_main_));
 
-    // 2) Embed tokens and expand to 4 HC streams [T, 4, 2048]
+    const int32_t* d_pos3d_ptr = nullptr;
+    if (h_pos3d) {
+        std::memcpy(h_pos3d_pinned_, h_pos3d, (size_t)T * 3 * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(ws_pos3d_.ptr, h_pos3d_pinned_, (size_t)T * 3 * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_main_));
+        d_pos3d_ptr = ws_pos3d_.as<int32_t>();
+    }
+
+    // 2) Embed tokens and expand to 4 HC streams [T, 4, 2048], then scatter vision embeddings if present
     embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(),
                       ws_hyper_.as<__nv_bfloat16>(), T, true, stream_main_);
+    if (d_vision_embeds && h_img_tok_idx) {
+        std::memcpy(h_img_tok_idx_pinned_, h_img_tok_idx, (size_t)T * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(ws_img_tok_idx_.ptr, h_img_tok_idx_pinned_, (size_t)T * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_main_));
+        vision_scatter_to_hc4(d_vision_embeds, ws_img_tok_idx_.as<int32_t>(),
+                              ws_hyper_.as<__nv_bfloat16>(), T, stream_main_);
+    }
 
     __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
     bool attn_mixed_ready = false;
@@ -1352,7 +1395,8 @@ void Engine::forward_target(SlotState& slot,
                         ws_qsa_topk_.as<int32_t>(),
                         ws_qsa_split_o_.as<float>(),
                         ws_qsa_split_ml_.as<float>(),
-                        fp8_scr, pos_start, T, !update_state, stream_main_);
+                        fp8_scr, pos_start, T, !update_state, stream_main_,
+                        nullptr, slot.rope_delta, d_pos3d_ptr, nullptr);
         }
 
         // L2-Resident Fused [Ablate] + Attention HC4 Residual Injection + MLP HC4 Mix!
@@ -1441,7 +1485,7 @@ void Engine::commit_verify_states(SlotState& slot, int pos_start, int n_commit, 
         gdn_commit_state(S_ptr, C_ptr, gdn_traces_[slot.slot_id][gi], n_commit, stream);
     }
     for (int qi = 0; qi < kQsaLayers; ++qi) {
-        qsa_commit_tail(slot.qsa_cache[qi], pos_start, n_commit, stream);
+        qsa_commit_tail(slot.qsa_cache[qi], pos_start, n_commit, stream, slot.rope_delta);
     }
 }
 
@@ -1475,7 +1519,8 @@ int32_t Engine::sample_one_from_logits(const float* d_logits_row, const Sampling
 GenerateStats Engine::generate_one(int slot_id,
                                    const std::vector<int32_t>& prompt_ids,
                                    const SamplingParams& params,
-                                   const std::function<bool(int32_t)>& on_token) {
+                                   const std::function<bool(int32_t)>& on_token,
+                                   const std::vector<VisionImageInput>* images) {
     GenerateStats st;
     if (prompt_ids.empty() || slot_id < 0 || slot_id >= cfg_.max_slots) return st;
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
@@ -1491,13 +1536,29 @@ GenerateStats Engine::generate_one(int slot_id,
     slot.reset(stream_main_);
     uint64_t rng = params.seed ? params.seed : 42ull;
 
+    bool has_vision = (images != nullptr && !images->empty());
+    GpuBuf vision_embeds;
+    std::vector<int32_t> pos3d, img_tok_idx, running_rope_delta;
+    std::vector<CachedImageSpan> image_spans;
+    auto t_pf0 = std::chrono::steady_clock::now();
+    if (has_vision) {
+        std::string layout_err;
+        if (!weights_.vision.loaded ||
+            !build_multimodal_layout(prompt_ids, *images, pos3d, img_tok_idx, running_rope_delta, image_spans, layout_err) ||
+            !vision_encode_images(cublas_main_, weights_.vision, *images, vision_embeds, stream_main_)) {
+            fprintf(stderr, "[pico-qwen4] generate_one vision error: %s\n",
+                    layout_err.empty() ? "vision encoder unavailable or failed" : layout_err.c_str());
+            st.finish_reason = "error";
+            return st;
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 1. Chunked Prefill:
     //    - Chunk 0: 2048 tokens (100% dense prefix -> run_qsa_dense_tcgen05 @ 5,200 tok/s!)
     //    - Chunks 1..N: 4096 tokens (100% sparse -> halves model weight reads & MoE launches!)
     //    - Double-buffered async PLE prefetch overlapped with GPU compute!
     // ------------------------------------------------------------------------
-    auto t_pf0 = std::chrono::steady_clock::now();
     const int df_win_start = std::max(0, L - kDfWindow);
 
     std::thread ple_prefetch_th;
@@ -1527,9 +1588,13 @@ GenerateStats Engine::generate_one(int slot_id,
                        /*capture_aux=*/need_aux,
                        /*compute_logits=*/is_last,
                        /*logits_last_only=*/true,
-                       preloaded);
+                       preloaded,
+                       has_vision ? vision_embeds.as<__nv_bfloat16>() : nullptr,
+                       has_vision ? (img_tok_idx.data() + off) : nullptr,
+                       has_vision ? (pos3d.data() + (size_t)off * 3) : nullptr);
 
         update_prev_tokens(slot.prev_tokens, prompt_ids.data() + off, chunk);
+        if (has_vision) slot.rope_delta = running_rope_delta[off + chunk - 1];
 
         // Only materialize DFlash2 context KV for tokens inside the last 2048 sliding window!
         if (need_aux) {
@@ -1566,6 +1631,7 @@ GenerateStats Engine::generate_one(int slot_id,
         off = next_off;
     }
     if (ple_prefetch_th.joinable()) ple_prefetch_th.join();
+    vision_embeds.free();
 
     int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), params, rng);
     auto t_pf1 = std::chrono::steady_clock::now();
@@ -1777,7 +1843,89 @@ GenerateStats Engine::generate_one(int slot_id,
 //   - B >= 2: True batched forward_target_batch(B) + batched dflash2_draft_batch(B)
 //             (B x weight-read amortization across ALL dense + MoE + DFlash2 + lm_head!)
 // ============================================================================
-int Engine::find_best_checkpoint(const SlotState& slot, const std::vector<int32_t>& prompt_ids) const {
+bool Engine::build_multimodal_layout(const std::vector<int32_t>& prompt_ids,
+                                     const std::vector<VisionImageInput>& images,
+                                     std::vector<int32_t>& pos3d,
+                                     std::vector<int32_t>& img_tok_idx,
+                                     std::vector<int32_t>& running_rope_delta,
+                                     std::vector<CachedImageSpan>& spans,
+                                     std::string& err) {
+    const int L = (int)prompt_ids.size();
+    pos3d.resize((size_t)L * 3);
+    img_tok_idx.assign((size_t)L, -1);
+    running_rope_delta.resize((size_t)L);
+    spans.clear();
+    spans.reserve(images.size());
+
+    int cur_pos = 0;
+    int max_pos = -1;
+    int vis_tok_cursor = 0;
+    size_t img_i = 0;
+
+    for (int i = 0; i < L; ) {
+        if (prompt_ids[i] == kImageTokenId) {
+            int j = i;
+            while (j < L && prompt_ids[j] == kImageTokenId) ++j;
+            const int run_len = j - i;
+            if (img_i >= images.size()) {
+                err = "more <|image_pad|> runs in prompt_ids than provided images";
+                return false;
+            }
+            const VisionImageInput& img = images[img_i];
+            const int exp_len = img.num_merged_tokens();
+            if (run_len != exp_len) {
+                err = "image " + std::to_string(img_i) + " token count mismatch: prompt=" +
+                      std::to_string(run_len) + " expected=" + std::to_string(exp_len);
+                return false;
+            }
+            spans.push_back(CachedImageSpan{i, run_len, img.grid_h, img.grid_w, img.content_hash});
+
+            const int mt = img.grid_t;
+            const int mh = img.grid_h / kVisMergeSize;
+            const int mw = img.grid_w / kVisMergeSize;
+            int p = i;
+            for (int t = 0; t < mt; ++t) {
+                for (int r = 0; r < mh; ++r) {
+                    for (int c = 0; c < mw; ++c) {
+                        const int pt = cur_pos + t;
+                        const int ph = cur_pos + r;
+                        const int pw = cur_pos + c;
+                        pos3d[(size_t)p * 3 + 0] = pt;
+                        pos3d[(size_t)p * 3 + 1] = ph;
+                        pos3d[(size_t)p * 3 + 2] = pw;
+                        max_pos = std::max(max_pos, std::max(pt, std::max(ph, pw)));
+                        running_rope_delta[p] = (max_pos + 1) - (p + 1);
+                        img_tok_idx[p] = vis_tok_cursor++;
+                        ++p;
+                    }
+                }
+            }
+            cur_pos += std::max(mh, mw);
+            ++img_i;
+            i = j;
+        } else {
+            pos3d[(size_t)i * 3 + 0] = cur_pos;
+            pos3d[(size_t)i * 3 + 1] = cur_pos;
+            pos3d[(size_t)i * 3 + 2] = cur_pos;
+            max_pos = std::max(max_pos, cur_pos);
+            running_rope_delta[i] = (max_pos + 1) - (i + 1);
+            img_tok_idx[i] = -1;
+            cur_pos += 1;
+            ++i;
+        }
+    }
+
+    if (img_i != images.size()) {
+        err = "unused images: provided=" + std::to_string(images.size()) +
+              " matched=" + std::to_string(img_i);
+        return false;
+    }
+    return true;
+}
+
+int Engine::find_best_checkpoint(const SlotState& slot,
+                                 const std::vector<int32_t>& prompt_ids,
+                                 const std::vector<CachedImageSpan>* req_images) const {
     const int L = (int)prompt_ids.size();
     if (L <= 1 || slot.cached_tokens.empty()) return -1;
     const int lim = std::min((int)slot.cached_tokens.size(), L - 1);
@@ -1787,14 +1935,53 @@ int Engine::find_best_checkpoint(const SlotState& slot, const std::vector<int32_
     while (lcp < lim && a[lcp] == b[lcp]) ++lcp;
     if (lcp <= 0) return -1;
 
+    // Multimodal prefix-cache safety: prevent cross-image collisions when two different images
+    // share identical dimensions (and therefore identical <|image_pad|> token IDs)!
+    const std::vector<CachedImageSpan>& ca = slot.cached_images;
+    static const std::vector<CachedImageSpan> kEmptyImgs;
+    const std::vector<CachedImageSpan>& cb = req_images ? *req_images : kEmptyImgs;
+    size_t ia = 0, ib = 0;
+    while (ia < ca.size() || ib < cb.size()) {
+        const bool va = (ia < ca.size() && ca[ia].start_pos < lcp);
+        const bool vb = (ib < cb.size() && cb[ib].start_pos < lcp);
+        if (!va && !vb) break;
+        if (va && vb) {
+            if (ca[ia].start_pos    != cb[ib].start_pos ||
+                ca[ia].num_tokens   != cb[ib].num_tokens ||
+                ca[ia].grid_h       != cb[ib].grid_h ||
+                ca[ia].grid_w       != cb[ib].grid_w ||
+                ca[ia].content_hash != cb[ib].content_hash) {
+                lcp = std::min(lcp, std::min(ca[ia].start_pos, cb[ib].start_pos));
+                break;
+            }
+            ++ia;
+            ++ib;
+        } else if (va) {
+            lcp = std::min(lcp, ca[ia].start_pos);
+            break;
+        } else {
+            lcp = std::min(lcp, cb[ib].start_pos);
+            break;
+        }
+    }
+    if (lcp <= 0) return -1;
+
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int need_df_from = std::max(0, L - kDfWindow);
+
+    auto cuts_inside_image = [&](int pos) -> bool {
+        for (const auto& sp : cb) {
+            if (sp.start_pos < pos && pos < sp.start_pos + sp.num_tokens) return true;
+        }
+        return false;
+    };
 
     int best_idx = -1;
     int best_pos = 0;
     for (int c = 0; c < kSlotTotalCkpts; ++c) {
         const PrefixCheckpoint& ck = slot.ckpts[c];
         if (ck.pos <= 0 || ck.pos > lcp) continue;
+        if (cuts_inside_image(ck.pos)) continue;
         if (use_df2) {
             const bool fresh_df = ((L - ck.pos) >= kDfWindow);
             const bool saved_df = (ck.has_df_ring && ck.df_ring_populated && ck.df_valid_from <= need_df_from);
@@ -1850,11 +2037,18 @@ void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_d
     CUDA_CHECK(cudaMemcpyAsync(ck.ple_conv.ptr, slot.ple_conv.ptr, slot.ple_conv.bytes,
                                cudaMemcpyDeviceToDevice, stream_main_));
     const size_t tail_bytes = (size_t)4 * kIdxHeadDim * sizeof(__nv_bfloat16);
+    const size_t pos3d_bytes = 3 * sizeof(int32_t);
     uint8_t* dst_tail = ck.qsa_idx_tail.as<uint8_t>();
+    uint8_t* dst_p3d  = ck.qsa_idx_tail_pos3d.as<uint8_t>();
     for (int qi = 0; qi < kQsaLayers; ++qi) {
         CUDA_CHECK(cudaMemcpyAsync(dst_tail + (size_t)qi * tail_bytes,
                                    slot.qsa_cache[qi].idx_k_tail, tail_bytes,
                                    cudaMemcpyDeviceToDevice, stream_main_));
+        if (slot.qsa_cache[qi].idx_tail_pos3d) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_p3d + (size_t)qi * pos3d_bytes,
+                                       slot.qsa_cache[qi].idx_tail_pos3d, pos3d_bytes,
+                                       cudaMemcpyDeviceToDevice, stream_main_));
+        }
     }
     if (save_df_ring && ck.has_df_ring && slot.df_k_ring.ptr && slot.df_v_ring.ptr) {
         CUDA_CHECK(cudaMemcpyAsync(ck.df_k_ring.ptr, slot.df_k_ring.ptr, slot.df_k_ring.bytes,
@@ -1868,6 +2062,7 @@ void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_d
         ck.df_valid_from = 0;
     }
     ck.pos = pos;
+    ck.rope_delta = slot.rope_delta;
     ck.prev_tokens[0] = slot.prev_tokens[0];
     ck.prev_tokens[1] = slot.prev_tokens[1];
     ck.lru_seq = ++cache_lru_clock_;
@@ -1882,11 +2077,18 @@ void Engine::restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_r
     CUDA_CHECK(cudaMemcpyAsync(slot.ple_conv.ptr, ck.ple_conv.ptr, slot.ple_conv.bytes,
                                cudaMemcpyDeviceToDevice, stream_main_));
     const size_t tail_bytes = (size_t)4 * kIdxHeadDim * sizeof(__nv_bfloat16);
+    const size_t pos3d_bytes = 3 * sizeof(int32_t);
     const uint8_t* src_tail = ck.qsa_idx_tail.as<uint8_t>();
+    const uint8_t* src_p3d  = ck.qsa_idx_tail_pos3d.as<uint8_t>();
     for (int qi = 0; qi < kQsaLayers; ++qi) {
         CUDA_CHECK(cudaMemcpyAsync(slot.qsa_cache[qi].idx_k_tail,
                                    src_tail + (size_t)qi * tail_bytes, tail_bytes,
                                    cudaMemcpyDeviceToDevice, stream_main_));
+        if (slot.qsa_cache[qi].idx_tail_pos3d) {
+            CUDA_CHECK(cudaMemcpyAsync(slot.qsa_cache[qi].idx_tail_pos3d,
+                                       src_p3d + (size_t)qi * pos3d_bytes, pos3d_bytes,
+                                       cudaMemcpyDeviceToDevice, stream_main_));
+        }
     }
     if (restore_df_ring && ck.has_df_ring && ck.df_ring_populated && slot.df_k_ring.ptr && slot.df_v_ring.ptr) {
         CUDA_CHECK(cudaMemcpyAsync(slot.df_k_ring.ptr, ck.df_k_ring.ptr, slot.df_k_ring.bytes,
@@ -1898,6 +2100,7 @@ void Engine::restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_r
         slot.df_ring.ctx_len = 0;
     }
     slot.seq_len = ck.pos;
+    slot.rope_delta = ck.rope_delta;
     slot.pending_token = -1;
     slot.prev_tokens[0] = ck.prev_tokens[0];
     slot.prev_tokens[1] = ck.prev_tokens[1];
@@ -1915,14 +2118,15 @@ int Engine::alloc_slot() {
     return -1;
 }
 
-int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids) {
+int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
+                                  const std::vector<CachedImageSpan>* req_images) {
     // 1) Prefer the idle slot with the LONGEST usable prefix checkpoint match!
     int best_s = -1;
     int best_pos = 0;
     uint64_t best_lru = 0;
     for (int s = 0; s < cfg_.max_slots; ++s) {
         if (slots_[s].in_use) continue;
-        int ck = find_best_checkpoint(slots_[s], prompt_ids);
+        int ck = find_best_checkpoint(slots_[s], prompt_ids, req_images);
         if (ck >= 0) {
             int p = slots_[s].ckpts[ck].pos;
             if (p > best_pos || (p == best_pos && slots_[s].last_used_seq > best_lru)) {
@@ -1997,6 +2201,13 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     s.ple_chunk_len = 0;
     s.ple_buf = 0;
 
+    s.has_vision = !s.images.empty();
+    s.vision_embeds.free();
+    s.pos3d.clear();
+    s.img_tok_idx.clear();
+    s.running_rope_delta.clear();
+    s.image_spans.clear();
+
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int margin = use_df2 ? kDfBlock : 1;
     if (s.prompt_ids.empty() || slot_id < 0 || slot_id >= cfg_.max_slots ||
@@ -2006,9 +2217,28 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
         return;
     }
 
+    if (s.has_vision) {
+        if (!weights_.vision.loaded) {
+            fprintf(stderr, "[pico-qwen4] start_session: images provided but vision weights are not loaded\n");
+            s.stats.finish_reason = "error";
+            s.phase = ActiveSession::Phase::DONE;
+            return;
+        }
+        std::string layout_err;
+        if (!build_multimodal_layout(s.prompt_ids, s.images, s.pos3d, s.img_tok_idx,
+                                     s.running_rope_delta, s.image_spans, layout_err)) {
+            fprintf(stderr, "[pico-qwen4] start_session layout error: %s\n", layout_err.c_str());
+            s.stats.finish_reason = "error";
+            s.phase = ActiveSession::Phase::DONE;
+            return;
+        }
+    }
+
     SlotState& slot = slots_[slot_id];
     slot.last_used_seq = ++cache_lru_clock_;
-    int ck_idx = allow_prefix_cache ? find_best_checkpoint(slot, s.prompt_ids) : -1;
+    int ck_idx = allow_prefix_cache
+        ? find_best_checkpoint(slot, s.prompt_ids, s.has_vision ? &s.image_spans : nullptr)
+        : -1;
     if (ck_idx >= 0) {
         const int restore_pos = slot.ckpts[ck_idx].pos;
         const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - restore_pos) < kDfWindow);
@@ -2020,6 +2250,10 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
             }
         }
         slot.cached_tokens.resize((size_t)restore_pos);
+        while (!slot.cached_images.empty() &&
+               slot.cached_images.back().start_pos + slot.cached_images.back().num_tokens > restore_pos) {
+            slot.cached_images.pop_back();
+        }
         restore_checkpoint(slot, ck_idx, need_df_restore);
         s.prefill_off = restore_pos;
         s.stats.cached_tokens = restore_pos;
@@ -2030,6 +2264,37 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     }
 
     s.t_pf0 = std::chrono::steady_clock::now();
+
+    // Encode only uncached images (images already inside restored prefix cache skip ViT completely -> 0ms!)
+    if (s.has_vision) {
+        std::vector<VisionImageInput> uncached_imgs;
+        int cached_vis_toks = 0;
+        for (size_t i = 0; i < s.images.size(); ++i) {
+            const CachedImageSpan& sp = s.image_spans[i];
+            if (sp.start_pos + sp.num_tokens <= s.prefill_off) {
+                cached_vis_toks += sp.num_tokens;
+            } else {
+                uncached_imgs.push_back(s.images[i]);
+            }
+        }
+        if (cached_vis_toks > 0) {
+            for (size_t p = (size_t)s.prefill_off; p < s.img_tok_idx.size(); ++p) {
+                if (s.img_tok_idx[p] >= 0) s.img_tok_idx[p] -= cached_vis_toks;
+            }
+        }
+        if (!uncached_imgs.empty()) {
+            if (!vision_encode_images(cublas_main_, weights_.vision, uncached_imgs,
+                                      s.vision_embeds, stream_main_)) {
+                s.stats.finish_reason = "error";
+                s.phase = ActiveSession::Phase::DONE;
+                return;
+            }
+        }
+        // Release host pixel buffers immediately after ViT encoding!
+        s.images.clear();
+        s.images.shrink_to_fit();
+    }
+
     s.phase = ActiveSession::Phase::PREFILL;
 }
 
@@ -2090,8 +2355,14 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
                    /*capture_aux=*/need_aux,
                    /*compute_logits=*/is_last,
                    /*logits_last_only=*/true,
-                   preloaded);
+                   preloaded,
+                   (s.has_vision && s.vision_embeds.ptr) ? s.vision_embeds.as<__nv_bfloat16>() : nullptr,
+                   (s.has_vision && s.vision_embeds.ptr) ? (s.img_tok_idx.data() + chunk_start) : nullptr,
+                   s.has_vision ? (s.pos3d.data() + (size_t)chunk_start * 3) : nullptr);
     update_prev_tokens(slot.prev_tokens, s.prompt_ids.data() + chunk_start, chunk);
+    if (s.has_vision) {
+        slot.rope_delta = s.running_rope_delta[chunk_start + chunk - 1];
+    }
 
     if (need_aux) {
         int sub_beg = std::max(0, df_win_start - chunk_start);
@@ -2108,9 +2379,25 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
                               s.prompt_ids.begin() + chunk_start + chunk);
     s.prefill_off += chunk;
     slot.seq_len = s.prefill_off;
+    if (s.has_vision) {
+        for (const auto& sp : s.image_spans) {
+            if (sp.start_pos + sp.num_tokens <= s.prefill_off &&
+                (slot.cached_images.empty() || sp.start_pos > slot.cached_images.back().start_pos)) {
+                slot.cached_images.push_back(sp);
+            }
+        }
+    }
 
     if (!is_last) {
         // Save lightweight GPU Anchor checkpoint (0.45ms D2D) at pre-tail boundary or every 16K tokens!
+        // Skip saving if prefill_off lands strictly inside an image span.
+        bool inside_img = false;
+        for (const auto& sp : s.image_spans) {
+            if (sp.start_pos < s.prefill_off && s.prefill_off < sp.start_pos + sp.num_tokens) {
+                inside_img = true;
+                break;
+            }
+        }
         const int rem = L - s.prefill_off;
         int max_ck_pos = 0;
         for (int c = 0; c < kSlotTotalCkpts; ++c) {
@@ -2121,7 +2408,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         const bool is_pretail = (s.prefill_off >= 2048 && rem >= kDfWindow && rem < kDfWindow + kMaxChunk &&
                                  s.prefill_off > max_ck_pos);
         const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384);
-        if (is_pretail || is_stride) {
+        if (!inside_img && (is_pretail || is_stride)) {
             save_checkpoint(slot, pick_anchor_ckpt_slot(slot, s.prefill_off), s.prefill_off, false, 0);
         }
 
@@ -2149,6 +2436,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     // Final chunk -> sample first token & transition to DECODE (or DONE)
     if (s.ple_th.joinable()) s.ple_th.join();
     int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng);
+    s.vision_embeds.free();
     auto t_pf1 = std::chrono::steady_clock::now();
     s.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - s.t_pf0).count();
 
@@ -2542,6 +2830,7 @@ void Engine::run_concurrent_batch(std::vector<BatchReq>& reqs) {
             if (sid < 0) break;
             auto sess = std::make_unique<ActiveSession>();
             sess->prompt_ids = reqs[next_q].prompt_ids;
+            sess->images     = reqs[next_q].images;
             sess->params     = reqs[next_q].params;
             sess->on_token   = reqs[next_q].on_token;
             start_session(*sess, sid, /*allow_prefix_cache=*/false);
@@ -3581,6 +3870,45 @@ bool Engine::run_kernel_selftests() {
                 }
                 fprintf(stderr, "  [PASS] gdn_commit_s_v8 (n_accept=%d) exact vs serial FP32 (max_err=%g)!\n", na, max_e);
             }
+        }
+        // Test 45: Vision Tensor Core mma_bf16 FlashAttention-2 (head_dim=72, non-causal) vs exact FP32 ref!
+        for (int S : {196, 784}) {
+            uint64_t rng = 0x51a07200ull + (uint64_t)S;
+            const size_t n_el = (size_t)S * kVisHeads * kVisHeadDim;
+            std::vector<__nv_bfloat16> hq(n_el), hk(n_el), hv(n_el);
+            for (size_t i = 0; i < n_el; ++i) {
+                hq[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+                hk[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+                hv[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.0f);
+            }
+            GpuBuf dq, dk, dv, dref, dfast;
+            dq.alloc(n_el * 2); dk.alloc(n_el * 2); dv.alloc(n_el * 2);
+            dref.alloc(n_el * 2); dfast.alloc(n_el * 2);
+            CUDA_CHECK(cudaMemcpy(dq.ptr, hq.data(), dq.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dk.ptr, hk.data(), dk.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dv.ptr, hv.data(), dv.bytes, cudaMemcpyHostToDevice));
+
+            vision_test_attn_compare(dq.as<__nv_bfloat16>(), dk.as<__nv_bfloat16>(), dv.as<__nv_bfloat16>(),
+                                     dref.as<__nv_bfloat16>(), dfast.as<__nv_bfloat16>(), S, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> oref(n_el), ofast(n_el);
+            CUDA_CHECK(cudaMemcpy(oref.data(), dref.ptr, dref.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ofast.data(), dfast.ptr, dfast.bytes, cudaMemcpyDeviceToHost));
+            float max_e = 0.0f;
+            double dot = 0.0, n1 = 0.0, n2 = 0.0;
+            for (size_t i = 0; i < n_el; ++i) {
+                float a = __bfloat162float(oref[i]), b = __bfloat162float(ofast[i]);
+                max_e = std::max(max_e, std::fabs(a - b));
+                dot += (double)a * b; n1 += (double)a * a; n2 += (double)b * b;
+            }
+            double cos_sim = dot / (std::sqrt(n1 * n2) + 1e-12);
+            if (max_e > 0.02f || cos_sim < 0.9999) {
+                fprintf(stderr, "FAIL vision_flash_attn_mma (S=%d) max_err=%g cos=%.6f\n", S, max_e, cos_sim);
+                cublasDestroy(cb);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] vision_flash_attn_mma (S=%d, D=72) vs FP32 ref (max_err=%g, cos=%.6f)!\n",
+                    S, max_e, cos_sim);
         }
         cublasDestroy(cb);
     }
