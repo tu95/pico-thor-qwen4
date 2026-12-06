@@ -1,267 +1,328 @@
+![pico-thor-qwen4 banner](assets/banner.png)
+
+<p align="center">
+  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.2">Release v0.2</a>
+</p>
+
 # pico-thor-qwen4
 
-[中文文档](README.zh-CN.md)
+面向 **NVIDIA DRIVE Thor**（Blackwell `sm_110a`）从零手写的纯 CUDA C++ / PTX 推理引擎与生产级 HTTP 服务，零 PyTorch / 零 `transformers`，直接加载原始 Hugging Face Safetensors 权重运行 **`Qwen4-35B-A3B-NVFP4` + `DFlash2`**。
 
-A from-scratch, zero-PyTorch, pure CUDA C++ / PTX (`sm_110a`) inference engine and production HTTP server for **`Qwen4-35B-A3B-NVFP4` + `DFlash2`** on **NVIDIA DRIVE Thor** (Blackwell embedded SoC).
+### `v0.2` 核心亮点（100% 无损默认配置）
 
-- **Zero disk weight conversion**: loads raw Hugging Face Safetensors directly in **`~21.9 s`** (with Layer-1 PLE n-gram embeddings streamed directly from NVMe via `O_DIRECT` + in-RAM cache at **0 VRAM**, overlapped with GPU Layer 0).
-- **Near-ceiling Blackwell `sm_110a` utilization**: native 256-bit `ld/st.global.v8.u32` saturates Thor's LPDDR5X ceiling (**`263.2 GB/s`**), pushing `VERIFY_T8` to **`91.7%`** of hardware bandwidth, **`148–212 tok/s`** single-stream generation, and **`211–331 agg tok/s`** at 4-way concurrency (with **`202 agg tok/s`** under real production `temperature=1.0` sampling via 100% GPU Radix Top-K verification).
-- **Full `4 × 262,144` concurrent context (`1,048,576` total positions)** + **in-slot GPU Prefix Cache** (`49.5×` TTFT speedup on multi-turn 20K+ conversations, `max_logit_diff = 0.00000` bit-exact).
-- **Production OpenAI & Anthropic HTTP Server** (`server.py`): zero PyTorch / zero `transformers` (only `tiktoken` + Python stdlib `asyncio`), `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, streaming multi-`tool_calls`, SSE keepalive heartbeats, instant client-disconnect cancellation, and seamless **Claude Code** compatibility.
+- **5K+ 级长上下文 Prefill（`100.00%` 位级无损 BF16 Indexer 默认开启）**：引入 Blackwell `sm_110a` 第五代 **`tcgen05` UMMA + TMEM Flash-Sparse-4 V4**（全 FP32 TMEM 累加器，`max_err = 0.00073`）、零哈希零排序直接 Union 构建（提速 `9.6×`）、4 流 L2 常驻 `tcgen05` NVFP4 MoE 流水线，以及真正与 GPU Layer 0 重叠的 PLE NVMe 预取。**默认纯 BF16 零损模式下（Top-512 召回率 `100.00%`）**：
+  - 真实 128K 非重复语料冷 Prefill 突破 **`5,020.9 tok/s`**（相比 `v0.1` `2,618.8 tok/s` 提速 **`+91.7%`**）；
+  - HTTP 端到端 24K / 96K / 140K 冷 Prefill 达 **`5,774.9 / 5,404.4 / 5,183.6 tok/s`**；
+  - 满 260K 冷 Prefill 达 **`4,757.5 tok/s`**（`54.7 s` TTFT），且 **260K 长文解码达 `60.6 tok/s`（纯目标模型，`+25.2%`）/ `105.7 tok/s`（开启 DFlash2）**！
+- **零新增量化，守住精度底线**：主体权重（MoE NVFP4 / Dense / GDN / HC4 / LM Head）与 DFlash2 草稿模型均保持原精度不降量化；默认 `PICO_QSA_IDX_MODE=6`（100% 精确 BF16 稀疏索引，512/512 召回率），不默认开启任何有损近似。
+- **逼近硬件带宽天花板 + `v8` 融合解码**：全热点核原生 256-bit `ld/st.global.v8.u32` 跑出 **`263.2 GB/s`** LPDDR5X 实测带宽，新增单 CTA 融合 MoE TopK+Scatter 与 `v8` GateUp，开启 DFlash2 单流 **`164.3–206.6 tok/s`**、4 路并发 **`226.9–311.7 agg tok/s`**、8 路纯目标底座 **`309 agg tok/s`**。
+- **支持最高 `8 × 262,144` 静态全预分配并发槽位（`2.1M` 总上下文）**：内置槽内 GPU 前缀缓存 + 跨槽 D2D 前缀克隆 + 三级驱逐保护（`7/7` 场景 `max_logit_diff = 0.000000`），配合 `BREQ` 二进制 IPC、`/v1/responses`、GPU 惩罚采样与 **Claude Code** 原生直连。
 
 ---
 
-## Benchmarks on NVIDIA DRIVE Thor
+## NVIDIA DRIVE Thor 实测性能（`v0.2`）
 
-### Hardware & Service Configuration
+### 测试平台与默认配置
 
-| Parameter | Value |
+| 项目 | 参数 |
 | --- | --- |
-| **SoC / GPU** | NVIDIA DRIVE Thor — Blackwell `sm_110a`, 14 SMs @ 1.53 GHz, 24 MiB L2, 228 KiB SMEM/SM, 512 TMEM cols |
-| **Memory** | `58.68 GiB` unified LPDDR5X / `42.50 GiB` GPU HugePages carveout (`vm.nr_hugepages=21760`, 0 swap) |
-| **Measured DRAM Bandwidth** | `238.6 GB/s` (128-bit `uint4`) / **`263.2 GB/s`** (native 256-bit `ld/st.global.v8.u32`) |
-| **Target Model** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (`--dense-dtype fp8 --kv-dtype fp8`) |
-| **Speculative Drafter** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (on-the-fly FP8, `0.000` AL loss) |
-| **Optional Abliteration LoRA** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) (exact FP32 rank-2 subspace projection, `416 KiB` VRAM, 0 overhead) |
-| **Concurrency & Memory Footprint** | **`4 × 262,144`** KV + GPU Prefix Cache (`20.51 GiB` weights + `12.50 GiB` KV/state/cache = `33.01 GiB` GPU, **`7.97 GiB` GPU free**; engine RSS `689 MiB` + HTTP `134 MiB`, **`~13 GiB` host `MemAvailable`**) |
+| **硬件平台** | NVIDIA DRIVE Thor（Blackwell `sm_110a`，14 SMs @ 1.53 GHz，24 MiB L2，228 KiB SMEM/SM，512 TMEM cols） |
+| **内存与 HugePages** | `58.68 GiB` 统一内存 / `42.50 GiB` GPU HugePages（`vm.nr_hugepages=21760`，0 swap；完整挡位见下方内存页表） |
+| **实测 LPDDR5X 带宽** | 128-bit `uint4` `238.6 GB/s` / 原生 256-bit `ld/st.global.v8.u32` **`263.2 GB/s`** |
+| **目标模型** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)（`--dense-dtype fp8 --kv-dtype fp8`） |
+| **投机草稿器** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)（默认原精度，接受长度零损，`--test-parity` 100% 逐位一致） |
+| **可选消融 LoRA** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA)（精确 FP32 秩-2 正交子空间投影，仅占 `416 KiB` 显存，零额外耗时） |
+| **默认槽位与显存占用** | **`4 × 262,144`** KV + GPU 前缀缓存池（`2 Tip + 4 Anchor`，权重 `20.51 GiB` + 槽位 `12.50 GiB` = `33.01 GiB`，余 **`7.66 GiB` GPU**；主机余 **`~13 GiB` 可用内存**） |
 
-### 1. Standardized End-to-End HTTP Benchmarks (`scripts/thor_bench.py`)
+### 1. 标准化端到端 HTTP 测速（开启 DFlash2 + LoRA + `4×262K` + 100% 无损 BF16 Indexer）
 
-| Benchmark | Prompt / Output | Default (`enable_thinking=true`, `t=0`) | No-Thinking (`enable_thinking=false`, `t=0`) | Production Stochastic (`temp=1.0`, `top_k=20`, `top_p=0.95`) | Correctness |
+基于 `scripts/thor_bench.py` 在 `v0.2` 完整 HTTP 服务上实测：
+
+| 测试项 | Prompt / Output | 关闭思考（`enable_thinking=false`, `t=0`） | 默认思考（`enable_thinking=true`, `t=0`） | 生产随机采样（`temp=1.0, top_k=20, top_p=0.95`） | 捞针 / 校验 |
 | --- | --- | ---: | ---: | ---: | --- |
-| **`code_1x`** (C++17 LRU cache) | 56 / 320 tok | **`148.3 tok/s`** (TTFT `0.127 s`) | **`163.9 tok/s`** (TTFT `0.118 s`) | **`122.6 tok/s`** (nothink) | PASS |
-| **`prose_1x`** (250-word technical essay) | 56 / 320 tok | **`74.0 tok/s`** (TTFT `0.112 s`) | — | — | PASS |
-| **`struct_1x`** (12-record JSON array) | 61 / 320 tok | **`141.1 tok/s`** (TTFT `0.140 s`) | **`201.0–212.0 tok/s`** (`1.62–1.71 s`) | — | PASS |
-| **`code_4x`** (4× concurrent Python, 256 tok) | 4×49 / 1,024 tok | **`211.1 agg tok/s`** (`4.85 s`, ~58/slot) | **`223.0 agg tok/s`** (`4.59 s`, ~60/slot) | **`202.4 agg tok/s`** (`5.06 s`, ~56/slot) | 4/4 PASS |
-| **`code_4x` (long)** (4× concurrent Python, 512 tok) | 4×49 / 2,048 tok | — | **`263.6 agg tok/s`** (`7.77 s`, ~70/slot) | **`201.0 agg tok/s`** (`10.19 s`, thinking) | 4/4 PASS |
-| **`prose_4x`** (4× concurrent essays, 256 tok) | 4×46 / 1,024 tok | **`191.3 agg tok/s`** (`5.35 s`, ~55/slot) | — | **`181.7 agg tok/s`** (`5.63 s`, ~50/slot) | 4/4 PASS |
-| **`struct_4x`** (4× concurrent JSON, 256 tok) | 4×61 / 1,024 tok | — | **`331.0 agg tok/s`** (`3.09 s`, ~92/slot) | — | 4/4 PASS |
-| **`prefill_24k`** (23.6K cold prefill + needle) | 23,583 / 37 tok | **`3,996.1 tok/s`** prefill · **`115–185 tok/s`** decode (TTFT `5.90 s`) | — | — | `ALPHA-9042-THOR` exact |
-| **`prefill_96k`** (94.1K cold prefill + needle) | 94,147 / 41 tok | **`3,330.5–3,400.7 tok/s`** prefill · **`101.8–104.7 tok/s`** decode | — | — | `OMEGA-7731-BLACKWELL` exact |
-| **`prefill_149k`** (149K cold prefill + needle*) | 149K / 45 tok | **`3,217.6 tok/s`** prefill · **`67.4 tok/s`** decode (TTFT `46.32 s`) | — | — | `THOR-4250-OK` exact |
+| **`code_1x`**（单流 C++17 LRU） | 56 / 320 tok | **`164.3 tok/s`**（TTFT `0.092 s`） | **`120.1 tok/s`**（TTFT `0.188 s`） | — | PASS |
+| **`prose_1x`**（单流技术散文） | 56 / 320 tok | **`81.3 tok/s`**（TTFT `0.091 s`） | **`74.8 tok/s`**（TTFT `0.107 s`） | — | PASS |
+| **`struct_1x`**（单流 12 条 JSON） | 61 / 320 tok | **`206.6 tok/s`**（TTFT `0.095 s`） | **`137.6 tok/s`**（TTFT `0.119 s`） | — | PASS |
+| **`code_4x`**（4 路并发 Python） | 4×49 / 1,024 tok | **`226.9 agg tok/s`**（`4.51 s`） | **`193.3 agg tok/s`**（`5.30 s`） | **`180.8 agg tok/s`**（`5.66 s`, 思考） | 4/4 PASS |
+| **`struct_4x`**（4 路并发 JSON） | 4×61 / 1,024 tok | **`311.7 agg tok/s`**（`3.29 s`, 单路 `86–93`） | — | — | 4/4 PASS |
+| **`prefill_24k`**（23.6K 冷 Prefill） | 23,583 / 25 tok | Prefill **`5,774.9 tok/s`**（TTFT `4.08 s`） | Prefill **`5,520.8 tok/s`** · Decode **`131.5 tok/s`** | — | `ALPHA-9042-THOR` 精准命中 |
+| **`prefill_96k`**（94.1K 冷 Prefill） | 94,147 / 31 tok | Prefill **`5,404.4 tok/s`**（TTFT `17.42 s`） | Prefill **`5,318.4 tok/s`** · Decode **`106.1 tok/s`** | — | `OMEGA-7731-BLACKWELL` 精准命中 |
+| **`prefill_140k`**（140K 冷 Prefill） | 140,066 / 12 tok | Prefill **`5,183.6 tok/s`** · Decode **`117.5 tok/s`**（TTFT `27.02 s`） | — | — | `EMERALD-5021-V02` 精准命中 |
+| **`prefill_260k`**（260K 真实语料*） | 260,280 / 64 tok | Prefill **`4,752.4–4,757.5 tok/s`** · Decode **`105.7 tok/s`**（DFlash2, `AL=3.37`）/ **`60.6 tok/s`**（纯目标） | — | — | `COBALT-7391-ALPHA` 精准命中 |
 
-*\*`prefill_149k` measured on the initial `pico-thor-qwen4` build prior to the `v8.u32` decode pass.*
+*\*`prefill_260k` 为引擎直连真实 260K 语料冷 Prefill + 解码实测（同语料 HTTP 端到端冷 Prefill `4,698.0 tok/s`，TTFT `55.4 s`）。*
 
-### 2. Static CUDA Graph Kernel Profiler (`--profile`)
+### 2. 长上下文 Prefill & 260K 解码对比（召回率完全透明）
 
-| Stage | Before Optimization | Current (`v8.u32` + P0/P1/P2 Split Graphs) | Speedup / Notes |
+| 场景 | `v0.1` 基线 | `v0.2` 默认（纯 BF16 `IDX=6`，**`100.00%` 召回**） | `v0.2` 可选 FP8 Indexer（`PICO_QSA_IDX_MODE=8`，`94.60%` 召回） | 提升（默认无损版） |
+| --- | ---: | ---: | ---: | ---: |
+| **128K 真实非重复语料冷 Prefill**（`131,072` tok） | `2,618.8 tok/s` (`50.05 s`) | **`5,020.9 tok/s`** (`26.11 s`) | `5,177.2 tok/s` (`25.32 s`) | **`+91.7%`** |
+| **260K 真实语料冷 Prefill**（`260,280` tok） | `~2,500 tok/s` (`>100 s`) | **`4,757.5 tok/s`** (`54.71 s`) | `4,928.4 tok/s` (`52.82 s`) | **`~+90%`** |
+| **260K 纯目标解码**（`B=1`, `--no-dflash`） | `48.4 tok/s` (`20.6 ms/tok`) | **`60.6 tok/s`** (`16.5 ms/tok`) | — | **`+25.2%`** |
+| **260K DFlash2 投机解码**（`B=1`, `64 tok`） | — | **`105.7 tok/s`**（`AL=3.368`） | — | **260K 破百 tok/s** |
+
+> **精度说明**：`PICO_QSA_IDX_MODE=8`（FP8 稀疏索引）实测 Top-512 召回率为 `94.60%`（最低 `477/512`），因此**绝不作为默认值**，仅作为追求极限 TTFT 时的可选环境变量提供。默认 `PICO_QSA_IDX_MODE=6` 为 **100.00% 位级无损 BF16（512/512 召回）**。
+
+### 3. 静态 CUDA Graph 内核剖析（`--profile`，`v0.1` vs `v0.2`）
+
+| 阶段 | `v0.1` | **`v0.2`（最新）** | 说明 |
 | --- | ---: | ---: | --- |
-| **`DECODE_T1`** (`B=1`, no DFlash2) | `18.93 ms` (`52.8 tok/s`) | **`13.68 ms` (`73.1 tok/s`)** | **`+38.4%`** (Layer-0 overlapped PLE) |
-| **`VERIFY_T8`** (`B=1`, 8-token verify) | `32.02 ms` | **`21.09 ms`** | **`+51.8%`** (`~92%` DRAM ceiling) |
-| **`DFlash2_draft7`** (`B=1`, 5L + LM Head + Selector) | `6.96 ms` | **`3.46 ms`** | **`2.01×`** (`0.000` AL loss) |
-| **`VERIFY_T8 + DFlash2_draft7`** (`B=1`) | `38.98 ms` | **`24.55 ms`** | **`+58.8%`** |
-| **`BATCH4 DEC1`** (`B=4, blk=1, T=4`) | — | **`20.22 ms`** | **`198 agg tok/s`** floor even at `AL=1.0` |
-| **`BATCH4 VER4 + DF4`** (`B=4, blk=4, T=16`) | `~115 ms` (old `blk=8` eager) | **`31.54 + 4.03 = 35.57 ms`** | **`M_TILES=2` sweet spot** (`COMMIT4 = 2.28 ms` hidden!) |
-| **`BATCH4 VER8 + DF8`** (`B=4, blk=8, T=32`, greedy) | `~115 ms` (old eager) | **`56.67 + 7.72 = 64.39 ms`** | **`1.79×`** (`M_TILES=4` single-pass MoE/FP8/HC4) |
-| **`BATCH4 VER8_STOCH`** (`B=4, blk=8`, `temp > 0`) | `+30–40 ms` CPU logits D2H | **`57.16 ms` (`+0.49 ms` GPU Radix Top-K)** | **`~80×` faster verification**, 0 host logits D2H |
-| **`PREFILL_2048` / `PREFILL_24K`** | `403.5 / 430.7 ms` | **`400.33 / 430.97 ms`** | **`5,116 / 4,752 tok/s`** |
+| **`PREFILL_2048`**（`T=2048` 满 chunk） | `400.33 ms` (`5,116 tok/s`) | **`348.96 ms` (`5,869 tok/s`)** | **`+14.7%`**（`tcgen05` Flash V4 + 4-stream MoE + GDN/HC4） |
+| **`DECODE_T1`**（`B=1` CUDA Graph，无 DFlash2） | `13.68 ms` (`73.1 tok/s`) | **`13.51 ms` (`74.0 tok/s`)** | Layer-0 重叠 PLE + `v8` 全栈 |
+| **`VERIFY_T8 + DFlash2_draft7`**（`B=1`） | `21.09 + 3.46 = 24.55 ms` | **`21.85 + 3.06 = 24.91 ms`** | `DFlash2_draft7` 降至 `3.06 ms` |
+| **`BATCH4 DEC1`**（`B=4, blk=1, T=4`） | `20.22 ms` (`198 agg`) | **`19.42 ms` (`206 agg tok/s`)** | 单 CTA 融合 MoE TopK+Scatter + `v8` GateUp |
+| **`BATCH4 VER4 + DF4`**（`B=4, blk=4, T=16`） | `31.54 + 4.03 = 35.57 ms` | **`31.05 + 5.27 = 36.32 ms`** | `M_TILES=2` 甜点，`COMMIT4=2.29 ms` 隐藏 |
+| **`BATCH4 VER8_G / VER8_STOCH`**（`B=4, T=32`） | `56.67 / 57.16 ms` | **`55.25 / 55.70 ms`（仅 `+0.45 ms` GPU topk）** | 较 `v0.1` 降低 `1.46 ms` |
+| **`BATCH8 DEC1`**（`B=8, blk=1, T=8`） | — | **`25.93 ms` (`309 agg tok/s`)** | `v0.2` 新增 `8×262K` 原生静态图 |
+| **`BATCH8 VER8_G / VER8_STOCH`**（`B=8, T=64`） | — | **`75.83 / 76.65 ms`（`+0.82 ms` GPU topk）** | 8 路零溢出静态图全覆盖 |
 
-### 3. GPU Prefix Cache & Production Stability
+### 4. 精度、召回率与稳定性验收
 
-| Verification / Production Metric | Measured Result |
+| 校验 / 实网指标 | 实测结果 |
 | --- | --- |
-| **`--test-kernels`** (44 `sm_110a` PTX / MMA / WY / QSA / NVFP4 / GPU Radix Top-K / `v8` Commit self-tests) | **44/44 PASS**, 0 compiler warnings, 0 register spills |
-| **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** token parity (4/4 slots bit-exact vs solo) |
-| **`--test-prefix-cache`** (6/6: Aligned Tip, Unaligned `pos%4==1`, Anchor retry, Cancel-Resume, Dense-exact) | **`max_logit_diff = 0.00000`**, `cos = 1.00000000` |
-| **20.9K Multi-Turn Prefix Cache TTFT** | `5.44 s → 0.177 s` direct (**`30.7×`**) · `4,847 ms → 98 ms` via gateway (**`49.5×`**) |
-| **47K Mid-Prefill Disconnect Cancel & Resume** | Aborted in `3.5 s`, preserved `18,432` cached Anchor tokens on retry |
-| **Live Multi-Hour Claude Code Workload** (`112K–173K` context, 300+ turns) | **`96.8%–99.2%`** cache hit rate · `pf_p50 = 356–574 ms` · `/health 7.8–11.3 ms` · `0` OOM/nvmap errors |
+| **`--test-kernels`**（58 项 `sm_110a` PTX / `tcgen05` / MMA / WY / QSA / NVFP4 / GPU Penalties / HC4 `v2` 单测） | **58/58 全过**，0 编译警告，0 寄存器溢出 |
+| **`--test-parity`**（贪心 DFlash2 开 vs 关）与 **`--test-batch4`**（`blk=8`） | **100% 位级一致**（11/11 单流，4/4 并发槽位与单流逐位一致） |
+| **`--test-prefix-cache`**（7 项：对齐 Tip、非对齐 `pos%4==1`、Anchor 重试、断连续传、Dense 精确、**跨槽 D2D 克隆**、**三级驱逐保护**） | **7/7 全过**，`max_logit_diff = 0.000000`，`cos = 1.00000000` |
+| **QSA 稀疏索引 Top-512 召回率**（默认 `IDX=6`） | **`100.00%`（512/512）**，与全量 BF16 逐位一致；`tcgen05` Flash V4 为全 FP32 TMEM 累加（`max_err = 0.00073`） |
+| **20.9K 多轮前缀缓存 TTFT** | 直连 `5.44 s → 0.177 s`（**`30.7×`**）；经网关 `4,847 ms → 98 ms`（**`49.5×`**） |
+| **Claude Code 多小时真实编程负载**（`112K–173K` 长上下文，300+ 轮） | 缓存命中率 **`96.8%–99.2%`** · `pf_p50 = 356–574 ms` · `/health 7.8–11.3 ms` · `0` nvmap/OOM 报错 |
 
 ---
 
-## Architecture & Engineering Highlights
+## Thor HugePages 内存页配置挡位（DRIVE OS 必看）
 
-1. **Native Blackwell 256-bit `ld/st.global.v8.u32` Across Hot Kernels**:
-   - Breaks Thor's 128-bit `uint4` ceiling (`238.6 GB/s`) up to **`263.2 GB/s`**: LM Head (`1.93 ms / 263.5 GB/s`), GDN `in_proj_qkv+z+a/b` (`1568 = 112×14` exact waves), QSA 4-way fused projections (`1232 = 88×14` exact waves), MoE Stage-1/Stage-2 (dual-loop `62` regs, 0 spills), and coherent GDN `S_state`.
-2. **Exact-FP32 2-Row `v8.u32` GDN WY-8 (`src/kernels/gdn.cu`)**:
-   - Streams FP32 `S_state` in a single pass (`48` regs, `3.8e-6` error), eliminating TF32 truncation drift that previously cost `-0.5` acceptance length while running `0.25 ms` faster than TF32. Prefill uses L2-resident Chunk-64 WY Tensor Core recurrence.
-3. **5th-Gen `tcgen05` NVFP4 MoE & Deterministic Zero-Atomic Reduction (`src/kernels/moe_nvfp4.cu`)**:
-   - Prefill uses native `sm_110a` `tcgen05` NVFP4 (`cuBLASLt`) with pre-quantized tokens and `128×4` swizzled UE4M3 scales. Decode/Verify (`T=1..63`) uses zero-atomic deterministic tree reduction `((0+1+2+3)+(4+5+6+7))`, guaranteeing 100% deterministic outputs across concurrency levels.
-4. **Deterministic Long-Context Sparse QSA (`src/kernels/qsa.cu`)**:
-   - Adaptive Union(64/32/16) `tcgen05` FP8 attention + full BF16 262K indexer with atomic-free `det_emit_256` and `bitonic_sort_u32_512` ascending union ordering — completely eliminating non-deterministic `L > 2048` logit drift (`max_logit_diff = 0.00000`).
-5. **Exact DFlash2 Aux Tap & Strictly Causal Drafter (`src/kernels/dflash2.cu`)**:
-   - Taps next-layer `attn_hc.mix(hyper)` at layers `{19, 23, 27, 31, 35}` with Split-14 Shared-KV FlashAttention, vectorized 2-tap grouped causal convolution, and single-block Rank-256 Top-16 `CandidateSelector`.
-6. **Zero-Overhead Exact Orthogonal LoRA Projection (`src/kernels/hc4.cu`, `src/weights.cu`)**:
-   - Exploits $W'x = (I - \alpha B_L B_L^T)(Wx)$ for uniform output-subspace abliteration LoRAs, fusing the FP32 rank-2 projection directly into HC4 residual injection (`416 KiB` VRAM, 0 NVFP4 requantization error, static CUDA Graph compatible).
-7. **vLLM-Grade Continuous-Batching Daemon & HTTP Server (`src/main.cu`, `server.py`)**:
-   - In-slot GPU Prefix Cache checkpoints (2 Tip + 4 Anchor per slot, `1.52 GiB` VRAM) with LRU slot routing; per-step `poll/MSG_PEEK` client-disconnect cancellation; SRPT short-job-first prefill + decode interleaving; 4 s SSE keepalive heartbeats (`: keepalive` / `event: ping`); non-blocking `asyncio.to_thread` tokenization & JSON parsing.
+在 NVIDIA DRIVE OS RT 内核（`58.68 GiB` 可用统一内存，`2 MiB` 标准 HugePage）上，`nvmap_page_pool` 分配显存后不会主动归还主机内存。**运行前必须通过 `vm.nr_hugepages` 划定 GPU 显存上限**，否则长上下文推理可能挤占主机内存触发系统 OOM。
 
----
+下表给出不同并发与上下文挡位对应的**精确 HugePages 页数与内存预算**：
 
-## Repository Layout
+| 挡位场景 | 并发 × 上下文 | 推荐 `vm.nr_hugepages` | GPU 分区大小（`2 MiB/页`） | 引擎 GPU 占用（含权重+DFlash2+KV） | GPU 余量 | 推荐 `PICO_PLE_CACHE_MB` | 主机 `MemAvailable` 余量 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **轻量单路**（内存充裕） | `1 × 262,144` | **`16384`** | `32.00 GiB` | `~23.8 GiB` | `~8.2 GiB` | `2048`（默认） | `~23 GiB` |
+| **默认推荐（生产首选）** | **`4 × 262,144`**（`1.05M` 总位置） | **`21760`** | **`42.50 GiB`** | **`33.01 GiB`**（`2 Tip + 4 Anchor`） | **`7.66 GiB`** | `2048`（默认） | **`~13.0 GiB`** |
+| **满载高并发（2M+ 上下文）** | **`8 × 262,144`**（`2.10M` 总位置） | **`24576`** | **`48.00 GiB`** | **`~45.36 GiB`**（自动 `1 Tip + 1 Anchor`） | **`~2.6 GiB`** | **`1024`**（强烈建议） | **`~7.3 GiB`** |
 
-```text
-pico-thor-qwen4/
-├── Makefile                   # nvcc -gencode arch=compute_110a,code=sm_110a build
-├── src/
-│   ├── common.cuh             # Qwen4-35B-A3B & DFlash2 constants, sm_110a PTX helpers
-│   ├── safetensors.{hpp,cpp}  # Direct HF safetensors index + O_DIRECT PLE n-gram reader
-│   ├── weights.{cuh,cu}       # Direct GPU loader + on-the-fly FP8 & NVFP4 scale swizzle + LoRA
-│   ├── engine.{cuh,cu}        # Static CUDA Graphs, GPU prefix cache, continuous batching, tests
-│   ├── main.cu                # CLI, --bench, --profile, self-tests & Unix IPC daemon
-│   └── kernels/
-│       ├── dense.{cuh,cu}     # 256-bit v8 FP8 GEMV, split-K inline MMA, tcgen05 cuBLASLt, Top-K
-│       ├── hc4.{cuh,cu}       # Fused 4-stream Hyper-Connection + rank-2 subspace ablation
-│       ├── ple.{cuh,cu}       # Layer-1 Per-Layer N-gram Embedding + dilated conv1d
-│       ├── gdn.{cuh,cu}       # Gated DeltaNet: v8 T=1, FP32 WY-8 verify, Chunk-64 WY prefill
-│       ├── qsa.{cuh,cu}       # Qwen Sparse Attention + deterministic BF16 262K indexer
-│       ├── moe_nvfp4.{cuh,cu} # 256E top-8 NVFP4 MoE (v8 decode, zero-SMEM verify, tcgen05 prefill)
-│       └── dflash2.{cuh,cu}   # 5-layer DFlash2 drafter + Split-14 attention + CandidateSelector
-├── server.py                  # OpenAI & Anthropic async HTTP server (tiktoken + stdlib only)
-├── serve-qwen4.sh             # Dual-process supervisor (pico-qwen4 + server.py, wait -n)
-├── ensure_hugepages.sh        # Pre-start HugePages (42.50 GiB) & journald RAM guard
-├── install_service.sh         # Idempotent systemd installer for Thor
-├── scripts/thor_bench.py      # Standardized streaming benchmark harness
-└── requirements.txt           # tiktoken>=0.7.0
+一键应用内存页配置（以默认 `4×262K` 为例，切换 `8×262K` 改为 `24576`）：
+
+```bash
+sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh
+# 查看当前生效页数与剩余主机内存：
+cat /proc/sys/vm/nr_hugepages && free -h
 ```
 
 ---
 
-## Deployment Guide (NVIDIA DRIVE Thor)
+## 一键喂给 Coding Agent 自动部署（Prompt）
 
-### Step 1: Prerequisites
+如果你在 NVIDIA DRIVE Thor 上使用 **Claude Code / Codex / OpenClaw / Cursor** 等任意具备终端权限的 Coding Agent，可直接复制下面整段提示词发给它，即可自动完成 **拉取 `v0.2` → 配置 HugePages → 下载权重 → 编译自测 → 启动并验收 HTTP 服务**：
 
-- **Hardware**: NVIDIA DRIVE Thor (`sm_110a`, 64 GiB unified memory recommended for `4 × 262K`)
-- **Toolchain**: CUDA Toolkit 12.8+ / 13.x (`nvcc` supporting `sm_110a`), `g++` (C++20 + OpenMP)
-- **Python**: Python 3.10+ with `tiktoken` (no PyTorch or `transformers` needed):
+```text
+请在这台 NVIDIA DRIVE Thor（sm_110a）机器上自动部署并验收 pico-thor-qwen4 v0.2 推理服务（Qwen4-35B-A3B-NVFP4 + DFlash2），按以下步骤执行并每步校验结果：
+
+1. 检查环境：确认 nvidia-smi / CUDA（支持 sm_110a）、g++、python3、可用磁盘空间（权重需 ~25 GB）及总内存（free -h）。
+2. 拉取代码：
+   git clone --branch v0.2 https://github.com/tu95/pico-thor-qwen4.git
+   cd pico-thor-qwen4
+   pip install -r requirements.txt
+3. 下载原始 Hugging Face Safetensors 权重（无需任何转换）：
+   mkdir -p models
+   huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
+   huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+   # （可选：如需无审查 LoRA 再下载 OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA）
+4. 配置 Thor HugePages（DRIVE OS 关键步骤）：
+   - 默认推荐 4x262K 并发：sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh
+   - 如需 8x262K 高并发：sudo PICO_HUGEPAGES=24576 ./ensure_hugepages.sh（并在启动时加 PICO_MAX_SLOTS=8 PICO_PLE_CACHE_MB=1024）
+   - 如仅需 1x262K 轻量模式：sudo PICO_HUGEPAGES=16384 ./ensure_hugepages.sh（启动加 PICO_MAX_SLOTS=1）
+   检查 cat /proc/sys/vm/nr_hugepages 确认生效。
+5. 编译与自测（保持 100% 无损默认 BF16 索引与原精度 DFlash2）：
+   make -j$(nproc)
+   ./build/pico-qwen4 --test-kernels
+   ./build/pico-qwen4 --model models/Qwen4-35B-A3B-NVFP4 --dflash2 models/Qwen4-35B-A3B-Dflash2 --dense-dtype fp8 --kv-dtype fp8 --test-parity --max-tokens 128
+   确认 58/58 内核自测和 DFlash2 100% 逐位一致全部 PASS。
+6. 安装并启动生产 systemd 服务（默认 4x262K，监听 8000 端口）：
+   PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
+   PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
+   PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 PICO_PORT=8000 \
+   ./install_service.sh
+   （如果 CUDA/Python 在自定义目录，请一并传入 PICO_EXTRA_PATH、PICO_EXTRA_LD_LIBRARY_PATH、PICO_PYTHON。）
+7. 最终验收：
+   curl -s http://127.0.0.1:8000/health
+   python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinking
+   向我汇报服务状态、HugePages/内存余量与实测速度。
+```
+
+---
+
+## 手动部署指南（NVIDIA DRIVE Thor）
+
+### 1. 环境准备
+
+- **硬件**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，64 GiB 统一内存可满跑 `4×262K` 或 `8×262K`）
+- **编译链**：CUDA 12.8+ / 13.x（支持 `sm_110a`）、`g++`（C++20 + OpenMP）
+- **Python 依赖**：仅需 `tiktoken`（无需 PyTorch / `transformers`）：
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### Step 2: Download Raw Hugging Face Weights (Zero Conversion Needed)
+### 2. 下载原始 HF Safetensors 权重（无需任何转换）
 
 ```bash
 mkdir -p models
 huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 \
   --local-dir models/Qwen4-35B-A3B-NVFP4
 
-# Optional (strongly recommended): DFlash2 speculative drafter (~2x decode speedup)
+# 强烈推荐：DFlash2 投机草稿模型（单流解码提速 ~2x，100% 贪心逐位一致）
 huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 \
   --local-dir models/Qwen4-35B-A3B-Dflash2
 
-# Optional: Rank-2 orthogonal abliteration LoRA (416 KiB VRAM, toggled via PICO_LORA_DIR)
+# 可选：秩-2 正交消融 LoRA（仅占 416 KiB 显存，通过 PICO_LORA_DIR 一键开关）
 huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
   --local-dir models/Qwen4-35B-A3B-Uncensored-LoRA
 ```
 
-### Step 3: Build & Verify
+### 3. 编译与内置自测
 
 ```bash
 make -j$(nproc)
 
-# 1) Run 44 sm_110a PTX / kernel unit tests (no weights required for core tests)
+# 1) 58 项内核单元测试（无需权重）
 ./build/pico-qwen4 --test-kernels
 
-# 2) Verify 100% bit-exact greedy parity (DFlash2 ON vs OFF)
+# 2) 验证 DFlash2 100% 贪心逐位一致
 ./build/pico-qwen4 \
   --model models/Qwen4-35B-A3B-NVFP4 \
   --dflash2 models/Qwen4-35B-A3B-Dflash2 \
   --dense-dtype fp8 --kv-dtype fp8 \
   --test-parity --max-tokens 128
 
-# 3) Verify 6/6 bit-exact GPU prefix cache (max_logit_diff = 0.00000)
+# 3) 验证 7/7 GPU 前缀缓存（含跨槽 D2D 克隆与三级驱逐保护，0.000000 误差）
 ./build/pico-qwen4 \
   --model models/Qwen4-35B-A3B-NVFP4 \
   --dflash2 models/Qwen4-35B-A3B-Dflash2 \
   --dense-dtype fp8 --kv-dtype fp8 \
   --test-prefix-cache
 
-# 4) Run per-component CUDA Graph profiler
+# 4) 运行分模块 CUDA Graph 耗时剖析（B=1 / B=4 / B=8 + PREFILL_2048）
 ./build/pico-qwen4 \
   --model models/Qwen4-35B-A3B-NVFP4 \
   --dflash2 models/Qwen4-35B-A3B-Dflash2 \
   --dense-dtype fp8 --kv-dtype fp8 \
-  --profile
+  --max-slots 8 --max-context 4096 --profile
 ```
 
-### Step 4: Configure Thor Memory Carveout (Important on DRIVE OS)
-
-On DRIVE OS RT kernels, `nvmap_page_pool` does not shrink back to the host once allocated. Reserving `21760 × 2 MiB` (`42.50 GiB`) of HugePages keeps the full `4 × 262,144` KV/prefix-cache pool comfortably inside GPU memory (`~7.97 GiB` GPU headroom) while leaving `~13 GiB` of true host `MemAvailable`:
+### 4. 配置 HugePages 并启动服务
 
 ```bash
+# 1) 按上表预留 HugePages（默认 4x262K -> 21760；8x262K -> 24576）
 sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh
-```
 
-### Step 5: Run Interactively or Install as a `systemd` Service
-
-**Interactive foreground launch:**
-
-```bash
+# 2) 前台启动调试
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
 PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
-PICO_DENSE_DTYPE=fp8 \
-PICO_KV_DTYPE=fp8 \
-PICO_MAX_SLOTS=4 \
-PICO_MAX_CONTEXT=262144 \
-PICO_PORT=8000 \
+PICO_DENSE_DTYPE=fp8 PICO_KV_DTYPE=fp8 \
+PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_PORT=8000 \
 ./serve-qwen4.sh
-```
 
-*(Add `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` to enable the optional LoRA adapter. If your CUDA / Python toolchain lives in a non-standard directory, pass `PICO_EXTRA_PATH`, `PICO_EXTRA_LD_LIBRARY_PATH`, and `PICO_PYTHON`.)*
-
-**Production `systemd` service (`qwen4.service` with auto-restart + HugePages guard + 64 MiB journald cap):**
-
-```bash
+# 3) 或一键安装为 systemd 生产常驻服务（含 wait -n 看护、开机 HugePages 守卫与 journald 64M 封顶）
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
 PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
-PICO_MAX_SLOTS=4 \
-PICO_MAX_CONTEXT=262144 \
+PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 \
 ./install_service.sh
-
-# Check status & logs
-systemctl status qwen4.service
-journalctl -u qwen4.service -f
 ```
 
-### Step 6: API Usage & Reproducing Benchmarks
+*（开启 `8×262K` 时只需把上述参数替换为 `PICO_MAX_SLOTS=8 PICO_HUGEPAGES=24576 PICO_PLE_CACHE_MB=1024`；若需开启可选 LoRA 追加 `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"`；若 CUDA / Python 位于非默认路径可指定 `PICO_EXTRA_PATH`、`PICO_EXTRA_LD_LIBRARY_PATH`、`PICO_PYTHON`。）*
 
-**Health check:**
+### 5. 接口调用与复现测速
+
 ```bash
+# 健康检查
 curl http://127.0.0.1:8000/health
-# {"status": "ok", "model": "qwen4-35b-a3b"}
-```
 
-**OpenAI Chat Completions (with optional `enable_thinking: false`):**
-```bash
+# OpenAI /v1/chat/completions（亦支持 /v1/responses 与 /v1/responses/input_tokens）
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "qwen4-35b-a3b",
-    "messages": [{"role": "user", "content": "Write a C++17 LRU cache."}],
+    "messages": [{"role": "user", "content": "用 C++17 写一个 LRU 缓存。"}],
     "max_tokens": 512,
     "stream": true
   }'
-```
 
-**Anthropic Messages API (Claude Code compatible):**
-```bash
+# 直连 Claude Code（Anthropic /v1/messages + /v1/messages/count_tokens）
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
 export ANTHROPIC_API_KEY="local-thor"
 export ANTHROPIC_MODEL="qwen4-35b-a3b"
 claude
-```
 
-**Reproduce the full HTTP benchmark suite:**
-```bash
-python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --out bench_results.json
-# Without thinking mode:
-python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinking
+# 复现标准化 HTTP 测速
+python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --out bench_think.json
+python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinking --out bench_nothink.json
 ```
 
 ---
 
-## Multi-Stream Scaling Architecture (100% Lossless)
+## 核心架构与工程特性
 
-Because Qwen4-35B-A3B is heavily sparse (`2.35 GB` dense weights vs `18.12 GB` across 256 routed NVFP4 experts) and single-stream DFlash2 (`blk=8`) already amortizes dense weights `8×`, moving naively from `B=1` (`M=8`) to `B=4` (`M=32`) expands unique active MoE experts from `~40` to `~130–155` per layer (`9–11 GB` per step on `263.2 GB/s` LPDDR5X). All four lossless concurrency optimizations are now implemented and verified:
-
-- [x] **GPU-side exact Radix Top-K (`1 <= K <= 256`) & speculative rejection verification** (`dense.cu`): single DRAM pass + FP64 softmax/top-p + mixed greedy/stochastic batch support with **`+0.49 ms`** overhead and **0 bytes** of host logits transfer (`code_4x` at `temp=1.0`: `~125 → 202.4 agg tok/s`)
-- [x] **Batch-adaptive causal DFlash2 block length** (`engine.cu`): `blk=8` for `B=1..2`; at `B=3..4`, defaults to the `M_TILES=2` sweet spot (`blk=4`, `35.57 ms/step` vs `64.39 ms` at `blk=8`), auto-downgrades to `blk=1` (`20.22 ms`) when `mean_ema_al < 1.65` with periodic `blk=4` probes, and auto-upgrades to `blk=8` on near-copy workloads (`>= 6.5`) — overrideable via `PICO_BATCH_BLK={1,4,6,8,auto}`
-- [x] **Unified Split Static CUDA Graphs for `B=1..4` across ANY slot permutation** (`BatchStepMeta`): Embed + Layer-0 graph runs on GPU concurrently with deduplicated LBA-sorted CPU `lookup_bf16_batch` PLE I/O, followed by Layers 1..39 + 3D-grid GDN/QSA/DFlash2/parallel-CTA Selector + static-graph 256-bit `v8.u32` GDN commit (`COMMIT4 = 2.28 ms` fully overlapped behind DFlash2)
-- [x] **Zero-spill `M_TILES=2/4` FP8 MMA, 8-wave HC4, single-pass `M_TILES=2/4` NVFP4 MoE**, plus `/v1/messages/count_tokens` & `/v1/responses/input_tokens` routes in `server.py`
+1. **Blackwell `sm_110a` 第五代 `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：
+   - 全 FP32 TMEM 累加、2-tile Producer 流水预取、零哈希零排序直接 Union 构建（`16.0 ms → 1.66 ms`）与 100% 位级精确 BF16 Lazy Tiled Indexer，彻底消除 `L > 2048` 漂移；260K 解码新增 256-bit `v8` MMA 评分核 + 8 元素/线程无分歧基数 Top-512 选择器（同步栅栏从 `2,048 → ~35`）。
+2. **4 流 L2 常驻 `tcgen05` NVFP4 MoE + `v8` 融合解码（`src/kernels/moe_nvfp4.cu`）**：
+   - Prefill 采用 4 流并发 `tcgen05` NVFP4 + 融合共享专家；Decode/Verify（`T=1..64`）采用单 CTA 融合 TopK8+Count+Prefix+Scatter、原生 256-bit `v8` GateUp 与零原子确定性树状规约。
+3. **2 GiB 2-Way PLE 用户态缓存 + 真异步 Layer-0 重叠预取（`src/safetensors.cpp`, `src/engine.cu`）**：
+   - Layer-1 巨型 PLE n-gram 表通过 `O_DIRECT` + 4 KiB 页合并回填 + 线程数限流实现 **0 显存占用**；Prefill 期间 `ple_prefetch_th` 提前在 `forward_target()` 前启动，将每 chunk 的 NVMe I/O 隐藏到 `0.0–0.1 ms`。
+4. **精确 FP32 2-Row `v8.u32` GDN WY-8 & 128-CTA 持久 Chunk-64 Prefill（`src/kernels/gdn.cu`）**：
+   - 单遍流式读写 FP32 `S_state`（`3.8e-6` 误差），兼顾速度与 DFlash2 接受长度。
+5. **生产级连续批处理守护进程与网关（`src/main.cu`, `server.py`）**：
+   - 支持 `B=1..8` 全槽位排列静态拆分 CUDA Graph、自适应 DFlash2 步长（`PICO_BATCH_BLK={auto,1,4,6,8}`）、GPU 端精确 Radix Top-K 与重复/频率/存在惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ` 零拷贝二进制 IPC、4s SSE 心跳与客户端断连秒级取消。
 
 ---
 
-## License
+## 仓库目录
+
+```text
+pico-thor-qwen4/
+├── assets/banner.png          # 项目主视觉头图
+├── Makefile                   # nvcc -gencode arch=compute_110a,code=sm_110a 构建配置
+├── src/
+│   ├── common.cuh             # Qwen4-35B-A3B & DFlash2 常量、sm_110a PTX 工具函数
+│   ├── safetensors.{hpp,cpp}  # HF safetensors 直读索引 + O_DIRECT 2-way PLE 缓存
+│   ├── weights.{cuh,cu}       # 异步权重加载 + 动态 FP8/NVFP4 缩放重排 + 正交 LoRA
+│   ├── engine.{cuh,cu}        # 静态 CUDA Graph、跨槽前缀缓存、连续批处理、58 项自测
+│   ├── main.cu                # CLI、--bench、--profile、自测与 BREQ Unix IPC 守护进程
+│   └── kernels/
+│       ├── dense.{cuh,cu}     # 256-bit v8 FP8 GEMV、inline MMA、tcgen05 cuBLASLt、GPU Radix Top-K/Penalties
+│       ├── hc4.{cuh,cu}       # 4-stream Hyper-Connection 融合核 + 秩-2 正交投影
+│       ├── ple.{cuh,cu}       # Layer-1 Per-Layer N-gram Embedding + 空洞卷积
+│       ├── gdn.{cuh,cu}       # Gated DeltaNet：v8 T=1、FP32 WY-8、持久 Chunk-64 Prefill
+│       ├── qsa.{cuh,cu}       # Blackwell tcgen05 Flash-Sparse-4 V4 + 100% 精确 BF16 262K 索引器
+│       ├── moe_nvfp4.{cuh,cu} # 256E top-8 NVFP4 MoE（单 CTA 融合路由 + v8 解码 + 4-stream tcgen05）
+│       └── dflash2.{cuh,cu}   # 5 层 DFlash2 草稿器 + Split-14 注意力 + CandidateSelector
+├── server.py                  # OpenAI（Chat/Responses）& Anthropic 异步 HTTP 服务
+├── serve-qwen4.sh             # 双进程看护脚本（pico-qwen4 + server.py, wait -n）
+├── ensure_hugepages.sh        # Thor HugePages 内存页与 journald 上限启动守卫
+├── install_service.sh         # 幂等 systemd 生产服务安装脚本
+├── scripts/thor_bench.py      # 标准化端到端 HTTP 流式测速脚本
+└── requirements.txt           # tiktoken>=0.7.0
+```
+
+---
+
+## 持续优化与规划（Roadmap / TODO）
+
+本项目仍在持续高频优化中，接下来计划重点研究与推进以下方向：
+
+- [ ] **调研 [`Piggy12/Qwen4-35B-A3B-dmtp`](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)**（尚未开始研究）：后续将深入研究该 DMTP 方案，评估其对 Thor 平台推理速度、投机接受率与实际可用性是否有进一步提升。
+- [ ] **调研 [`0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B`](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B)**（尚未开始研究）：后续将评估该 Loop4-HC 架构变体在推理速度、上下文质量与端侧可用性方面的收益与适配可行性。
+- [ ] **`8 × 262K` 高并发长稳压测与多槽动态调度进一步压榨**：结合 `24576` HugePages 与低内存占用策略验证多小时高并发混合负载。
+
+---
+
+## 致谢（Acknowledgements）
+
+- 特别致谢 **[`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)**！本项目正是参考 `pico-dgx-ds4` 的纯 CUDA / 零框架设计理念与工程架构，针对 NVIDIA DRIVE Thor（Blackwell `sm_110a`）与 Qwen4-35B-A3B 深度定制打造出来的。
+- 感谢 [`RadixArk`](https://huggingface.co/RadixArk) 发布的 `Qwen4-35B-A3B-NVFP4` 与 `Qwen4-35B-A3B-Dflash2` 开源权重，以及 [`OpenUncensored`](https://huggingface.co/OpenUncensored) 提供的可选正交消融 LoRA。
+
+---
+
+## 开源协议
 
 [MIT](LICENSE)
