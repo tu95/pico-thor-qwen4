@@ -4011,6 +4011,115 @@ bool Engine::run_kernel_selftests() {
             }
             fprintf(stderr, "  [PASS] gpu_apply_penalties_batch_f32 (B=2, blk=4, pres/freq/rep+spec) exact vs CPU ref (max_err=%g)!\n", max_e);
         }
+        // Test 15: HC4 Decode V2 (T=1, 4, 8, 16, 32: 1-wave v2 M=1 + 2-wave splits_injw + fused v8 up_mix) vs exact CPU FP32 ref!
+        {
+            uint64_t rng = 0x51A7C401ull;
+            std::vector<__nv_bfloat16> h_norm(kHCDim), h_winj(kHC * kHCDim);
+            std::vector<uint8_t> h_wd(kHCRank * kHCDim), h_wu(kHCDim * kHCRank);
+            std::vector<float> h_sd(kHCRank), h_su(kHCDim);
+            for (int i = 0; i < kHCDim; ++i) h_norm[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.4f);
+            for (int i = 0; i < kHC * kHCDim; ++i) h_winj[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.08f);
+            for (int i = 0; i < kHCRank; ++i) h_sd[i] = 0.01f + rand_uniform01(rng) * 0.02f;
+            for (int i = 0; i < kHCDim; ++i)  h_su[i] = 0.01f + rand_uniform01(rng) * 0.02f;
+            for (auto& b : h_wd) { __nv_fp8_e4m3 x((rand_uniform01(rng) - 0.5f) * 4.0f); b = x.__x; }
+            for (auto& b : h_wu) { __nv_fp8_e4m3 x((rand_uniform01(rng) - 0.5f) * 4.0f); b = x.__x; }
+            auto fp8_raw_to_f32 = [](uint8_t b) -> float { __nv_fp8_e4m3 x; x.__x = b; return float(x); };
+
+            GpuBuf d_norm, d_wd, d_sd, d_wu, d_su, d_winj, d_hyp, d_mix, d_inj, d_xn, d_dn, d_up, d_fp8;
+            d_norm.alloc(h_norm.size() * 2);
+            d_wd.alloc(h_wd.size()); d_sd.alloc(h_sd.size() * 4);
+            d_wu.alloc(h_wu.size()); d_su.alloc(h_su.size() * 4);
+            d_winj.alloc(h_winj.size() * 2);
+            d_hyp.alloc(32ull * kHCDim * 2);
+            d_mix.alloc(32ull * kHidden * 2);
+            d_inj.alloc(32ull * kHC * 4);
+            d_xn.alloc(32ull * kHCDim * 2);
+            d_dn.alloc(32ull * kHCRank * 2);
+            d_up.alloc(32ull * kHCDim * 2);
+            d_fp8.alloc(4ull << 20);
+            CUDA_CHECK(cudaMemcpy(d_norm.ptr, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_wd.ptr,   h_wd.data(),   d_wd.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_sd.ptr,   h_sd.data(),   d_sd.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_wu.ptr,   h_wu.data(),   d_wu.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_su.ptr,   h_su.data(),   d_su.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_winj.ptr, h_winj.data(), d_winj.bytes, cudaMemcpyHostToDevice));
+
+            HC4Weights hc{};
+            hc.hc_norm = d_norm.as<__nv_bfloat16>();
+            hc.down = {kHCRank, kHCDim, DenseDType::FP8, nullptr, d_wd.as<uint8_t>(), d_sd.as<float>()};
+            hc.up   = {kHCDim, kHCRank, DenseDType::FP8, nullptr, d_wu.as<uint8_t>(), d_su.as<float>()};
+            hc.block_inject = d_winj.as<__nv_bfloat16>();
+
+            const int test_ts[] = {1, 4, 8, 16, 32};
+            for (int T : test_ts) {
+                std::vector<__nv_bfloat16> h_hyp((size_t)T * kHCDim);
+                for (auto& v : h_hyp) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 2.0f);
+                CUDA_CHECK(cudaMemcpy(d_hyp.ptr, h_hyp.data(), (size_t)T * kHCDim * 2, cudaMemcpyHostToDevice));
+                hc4_mix(cb, hc, d_hyp.as<__nv_bfloat16>(), d_mix.as<__nv_bfloat16>(), d_inj.as<float>(),
+                        d_xn.as<__nv_bfloat16>(), d_dn.as<__nv_bfloat16>(), d_up.as<__nv_bfloat16>(),
+                        d_fp8.as<__nv_bfloat16>(), T, 0, false);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> got_mix((size_t)T * kHidden);
+                std::vector<float> got_inj((size_t)T * kHC);
+                CUDA_CHECK(cudaMemcpy(got_mix.data(), d_mix.ptr, (size_t)T * kHidden * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_inj.data(), d_inj.ptr, (size_t)T * kHC * 4, cudaMemcpyDeviceToHost));
+                // Check token 0 and token T-1 against exact CPU FP32 ref!
+                float max_mix_e = 0.0f, max_inj_e = 0.0f;
+                int check_toks[2] = {0, T - 1};
+                for (int ci = 0; ci < (T == 1 ? 1 : 2); ++ci) {
+                    int t = check_toks[ci];
+                    std::vector<float> xn(kHCDim);
+                    for (int s = 0; s < kHC; ++s) {
+                        double ss = 0.0;
+                        for (int d = 0; d < kHidden; ++d) {
+                            float x = __bfloat162float(h_hyp[(size_t)t * kHCDim + s * kHidden + d]);
+                            ss += (double)x * (double)x;
+                        }
+                        float inv = 1.0f / std::sqrt((float)(ss / kHidden) + kRmsEps);
+                        for (int d = 0; d < kHidden; ++d) {
+                            int idx = s * kHidden + d;
+                            float x = __bfloat162float(h_hyp[(size_t)t * kHCDim + idx]);
+                            float w = 1.0f + __bfloat162float(h_norm[idx]);
+                            xn[idx] = __bfloat162float(__float2bfloat16(x * inv * w));
+                        }
+                    }
+                    std::vector<float> dn(kHCRank);
+                    for (int r = 0; r < kHCRank; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < kHCDim; ++k)
+                            acc += (double)fp8_raw_to_f32(h_wd[(size_t)r * kHCDim + k]) * (double)xn[k];
+                        float v = (float)(acc * h_sd[r]) * 0.25f;
+                        dn[r] = __bfloat162float(__float2bfloat16(v / (1.0f + std::exp(-v))));
+                    }
+                    for (int k = 0; k < kHC; ++k) {
+                        double acc = 0.0;
+                        for (int i = 0; i < kHCDim; ++i)
+                            acc += (double)__bfloat162float(h_winj[(size_t)k * kHCDim + i]) * (double)xn[i];
+                        float ref_i = 2.0f / (1.0f + std::exp(-(float)acc * 0.25f));
+                        max_inj_e = std::max(max_inj_e, std::fabs(got_inj[(size_t)t * kHC + k] - ref_i));
+                    }
+                    for (int d = 0; d < kHidden; ++d) {
+                        double mix = 0.0;
+                        for (int s = 0; s < kHC; ++s) {
+                            int r = s * kHidden + d;
+                            double acc = 0.0;
+                            for (int c = 0; c < kHCRank; ++c)
+                                acc += (double)fp8_raw_to_f32(h_wu[(size_t)r * kHCRank + c]) * (double)dn[c];
+                            float gate = 1.0f / (1.0f + std::exp(-(float)(acc * h_su[r])));
+                            mix += (double)xn[r] * (double)gate;
+                        }
+                        float ref_m = __bfloat162float(__float2bfloat16((float)(mix * 0.25)));
+                        max_mix_e = std::max(max_mix_e, std::fabs(__bfloat162float(got_mix[(size_t)t * kHidden + d]) - ref_m));
+                    }
+                }
+                if (max_mix_e > 2e-2f || max_inj_e > 1e-3f) {
+                    fprintf(stderr, "FAIL hc4_mix_decode_v2 T=%d max_mix_e=%g max_inj_e=%g\n", T, max_mix_e, max_inj_e);
+                    cublasDestroy(cb);
+                    return false;
+                }
+                fprintf(stderr, "  [PASS] hc4_mix_decode_v2 (T=%2d) exact vs CPU FP32 ref (mix_err=%g, inj_err=%g)!\n", T, max_mix_e, max_inj_e);
+            }
+        }
         cublasDestroy(cb);
     }
     return true;
