@@ -29,7 +29,11 @@ void qsa_forward(cublasHandle_t cublas,
                  int T,
                  bool is_verify,
                  cudaStream_t stream,
-                 const int32_t* d_pos_start = nullptr);
+                 const int32_t* d_pos_start = nullptr,
+                 const int32_t* d_mrope_pos3 = nullptr,
+                 int mrope_stride = 0,
+                 int rope_delta = 0,
+                 const int32_t* d_rope_delta = nullptr);
 
 void qsa_forward_batch(cublasHandle_t cublas,
                        const QsaWeights& w,
@@ -50,7 +54,8 @@ void qsa_forward_batch(cublasHandle_t cublas,
                        const int*     pos_starts,      // [B]
                        int B, int blk,                 // blk <= 8
                        bool is_verify,
-                       cudaStream_t stream);
+                       cudaStream_t stream,
+                       const int*     rope_deltas = nullptr);
 
 // Static-CUDA-Graph-safe 3D-grid batched QSA forward (1 launch per phase across all B slots!).
 void qsa_forward_batch_meta(cublasHandle_t cublas,

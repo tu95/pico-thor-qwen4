@@ -98,6 +98,29 @@ constexpr int kDfSelTopK     = 16;
 constexpr int kDfNumTaps     = 5;
 constexpr int kDfTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
 
+// Native Qwen4-VL Vision Encoder (model.visual.*: 27-layer ViT + 2x2 Spatial Merger, 851.8 MiB BF16)
+constexpr int   kVisDepth          = 27;
+constexpr int   kVisHidden         = 1152;
+constexpr int   kVisHeads          = 16;
+constexpr int   kVisHeadDim        = kVisHidden / kVisHeads; // 72
+constexpr int   kVisIntermediate   = 4304;
+constexpr int   kVisInChannels     = 3;
+constexpr int   kVisPatchSize      = 16;
+constexpr int   kVisTemporalPatch  = 2;
+constexpr int   kVisPatchDim       = kVisInChannels * kVisTemporalPatch * kVisPatchSize * kVisPatchSize; // 1536
+constexpr int   kVisSpatialMerge   = 2;
+constexpr int   kVisMergeUnit      = kVisSpatialMerge * kVisSpatialMerge; // 4
+constexpr int   kVisMergerDim      = kVisHidden * kVisMergeUnit;          // 4608
+constexpr int   kVisPosEmbedCount  = 2304;                                // 48 x 48
+constexpr int   kVisPosGridSide    = 48;
+constexpr float kVisRopeTheta      = 10000.0f;
+constexpr float kVisLayerNormEps   = 1e-6f;
+constexpr int   kVisionStartTokenId = 248053;
+constexpr int   kVisionEndTokenId   = 248054;
+constexpr int   kImagePadTokenId    = 248056;
+constexpr int   kVideoPadTokenId    = 248057;
+constexpr int   kMaxImagesPerReq    = 32;
+
 // Runtime limits
 constexpr int kMaxSlots      = 8;
 constexpr int kMaxChunk      = 4096;
@@ -148,7 +171,7 @@ struct StepMeta {
     int32_t pos_start;
     int32_t anchor_token;
     float   temperature;
-    int32_t _pad;
+    int32_t rope_delta; // M-RoPE offset (0 for pure text; negative after images)
 };
 
 // GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
@@ -162,6 +185,7 @@ constexpr int kMaxPenaltyToks = 4096;
 
 struct BatchStepMeta {
     int32_t pos_start[kMaxSlots];
+    int32_t rope_delta[kMaxSlots]; // Per-slot M-RoPE delta (0 for pure text; added to RoPE pos only, never KV idx!)
     int32_t anchor_token[kMaxSlots];
     int32_t n_commit[kMaxSlots];
     float   temperature[kMaxSlots];

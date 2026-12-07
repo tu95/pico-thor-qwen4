@@ -29,6 +29,7 @@ void print_usage(const char* prog) {
         "  --dflash2 DIR          Raw HF Qwen4-35B-A3B-Dflash2 directory (optional)\n"
         "  --lora DIR             Optional abliteration LoRA adapter dir or safetensors file\n"
         "  --no-dflash            Disable DFlash2 speculative decoding\n"
+        "  --no-vision            Skip loading model.visual.* ViT weights (pure text mode)\n"
         "  --dense-dtype bf16|fp8 Dense projection dtype in VRAM (default: bf16)\n"
         "  --kv-dtype fp8|bf16    QSA KV cache dtype (default: fp8)\n"
         "  --max-slots N          Max concurrent slots 1..8 (default: 4)\n"
@@ -81,10 +82,14 @@ bool is_fd_disconnected(int fd) {
     return false;
 }
 
-// Dual IPC protocol over Unix socket for server.py:
-//   1) Legacy ASCII:  REQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <stop_csv> <prompt_ids_csv>\n
+// Triple IPC protocol over Unix socket for server.py:
+//   1) Legacy ASCII:  REQ  <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <stop_csv> <prompt_ids_csv>\n
 //   2) Binary fast:   BREQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <pres_pen> <freq_pen> <rep_pen> <n_stop> <n_prompt>\n
 //                     followed immediately by (n_stop + n_prompt) * 4 little-endian int32 bytes!
+//   3) Multimodal:    VREQ <req_id> <max_tokens> <temp> <top_p> <top_k> <seed> <pres_pen> <freq_pen> <rep_pen> <n_stop> <n_prompt> <n_images>\n
+//                     followed by (n_stop + n_prompt) * 4 int32 bytes, then n_images records of:
+//                     [int32 token_offset, int32 grid_t, int32 grid_h, int32 grid_w, uint64 content_hash] (24 B)
+//                     + (grid_t * grid_h * grid_w * 1536 * 2) bytes raw BF16 patches!
 // Response lines:
 //   TOK <req_id> <token_id>\n
 //   END <req_id> <prompt_toks> <comp_toks> <verify_steps> <prefill_ms> <decode_ms> <finish_reason> <cached_toks>\n
@@ -119,22 +124,29 @@ struct QueuedReq {
     std::string req_id;
     pico::SamplingParams sp;
     std::vector<int32_t> prompt_ids;
+    std::vector<pico::VisionImageInput> images;
 };
 
 struct PendingClient {
+    enum class State { HEADER, TOKENS, IMG_HDR, IMG_DATA };
     int fd = -1;
     std::string in_buf;
-    bool   breq_hdr_parsed = false;
-    size_t breq_body_off   = 0;
-    size_t breq_need_bytes = 0;
-    int    breq_n_stop     = 0;
-    int    breq_n_prompt   = 0;
+    State  state             = State::HEADER;
+    size_t cursor            = 0;
+    int    breq_n_stop       = 0;
+    int    breq_n_prompt     = 0;
+    int    breq_n_images     = 0;
+    size_t total_img_bytes   = 0;
+    size_t cur_img_need      = 0;
+    size_t cur_img_got       = 0;
+    pico::VisionImageInput cur_img;
     QueuedReq breq_pending;
 };
 
 struct RunningJob {
     int fd = -1;
     std::string req_id;
+    int n_images = 0;
     bool client_dead = false;
     pico::Engine::ActiveSession sess;
 };
@@ -158,8 +170,9 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
         ::close(sfd);
         return 1;
     }
-    fprintf(stderr, "[pico-qwen4] Continuous-batching IPC daemon listening on %s (max_slots=%d)\n",
-            sock_path.c_str(), eng.config().max_slots);
+    fprintf(stderr, "[pico-qwen4] Continuous-batching IPC daemon listening on %s (max_slots=%d, vision=%s)\n",
+            sock_path.c_str(), eng.config().max_slots,
+            eng.weights().vision.loaded ? "on" : "off");
 
     std::vector<PendingClient> pending;
     std::deque<QueuedReq> queue;
@@ -204,7 +217,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         break;
                     }
                 }
-                if (!c.breq_hdr_parsed) {
+                if (c.state == PendingClient::State::HEADER) {
                     size_t nl = c.in_buf.find('\n');
                     if (nl != std::string::npos) {
                         std::string line = c.in_buf.substr(0, nl);
@@ -213,17 +226,24 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                             write_all_fd(c.fd, "PONG\n");
                             ::close(c.fd);
                             c.fd = -1;
-                        } else if (line.rfind("BREQ ", 0) == 0) {
+                        } else if (line.rfind("BREQ ", 0) == 0 || line.rfind("VREQ ", 0) == 0) {
+                            const bool is_vreq = (line[0] == 'V');
                             std::istringstream iss(line.substr(5));
                             QueuedReq qr;
-                            int n_stop = 0, n_prompt = 0;
-                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
-                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed
-                                      >> qr.sp.presence_penalty >> qr.sp.frequency_penalty >> qr.sp.repetition_penalty
-                                      >> n_stop >> n_prompt)
-                                || n_stop < 0 || n_stop > 1024 || n_prompt < 0
-                                || n_prompt > eng.config().max_context + 4096) {
+                            int n_stop = 0, n_prompt = 0, n_images = 0;
+                            bool parsed = (bool)(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+                                                     >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed
+                                                     >> qr.sp.presence_penalty >> qr.sp.frequency_penalty >> qr.sp.repetition_penalty
+                                                     >> n_stop >> n_prompt);
+                            if (parsed && is_vreq) parsed = (bool)(iss >> n_images);
+                            if (!parsed || n_stop < 0 || n_stop > 1024 || n_prompt < 0
+                                || n_prompt > eng.config().max_context + 4096
+                                || n_images < 0 || n_images > pico::kMaxImagesPerReq) {
                                 write_all_fd(c.fd, "ERR bad_request\n");
+                                ::close(c.fd);
+                                c.fd = -1;
+                            } else if (n_images > 0 && !eng.weights().vision.loaded) {
+                                write_all_fd(c.fd, "ERR vision_disabled\n");
                                 ::close(c.fd);
                                 c.fd = -1;
                             } else if (n_prompt == 0) {
@@ -239,14 +259,16 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                                 ::close(c.fd);
                                 c.fd = -1;
                             } else {
-                                c.breq_hdr_parsed = true;
-                                c.breq_body_off   = nl + 1;
+                                c.state           = PendingClient::State::TOKENS;
+                                c.cursor          = nl + 1;
                                 c.breq_n_stop     = n_stop;
                                 c.breq_n_prompt   = n_prompt;
-                                c.breq_need_bytes = (size_t)(n_stop + n_prompt) * sizeof(int32_t);
+                                c.breq_n_images   = n_images;
+                                c.total_img_bytes = 0;
                                 c.breq_pending    = std::move(qr);
-                                if (c.in_buf.capacity() < c.breq_body_off + c.breq_need_bytes) {
-                                    c.in_buf.reserve(c.breq_body_off + c.breq_need_bytes);
+                                size_t tok_bytes  = (size_t)(n_stop + n_prompt) * sizeof(int32_t);
+                                if (c.in_buf.capacity() < c.cursor + tok_bytes) {
+                                    c.in_buf.reserve(c.cursor + tok_bytes);
                                 }
                             }
                         } else if (line.rfind("REQ ", 0) == 0) {
@@ -289,9 +311,13 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         c.fd = -1;
                     }
                 }
-                if (c.fd >= 0 && c.breq_hdr_parsed) {
-                    if (c.in_buf.size() >= c.breq_body_off + c.breq_need_bytes) {
-                        const char* p = c.in_buf.data() + c.breq_body_off;
+                // Incremental streaming parser for BREQ / VREQ binary body
+                constexpr size_t kMaxTotalVisionBytes = 512ull << 20;
+                while (c.fd >= 0 && c.state != PendingClient::State::HEADER) {
+                    if (c.state == PendingClient::State::TOKENS) {
+                        const size_t need = (size_t)(c.breq_n_stop + c.breq_n_prompt) * sizeof(int32_t);
+                        if (c.in_buf.size() - c.cursor < need) break;
+                        const char* p = c.in_buf.data() + c.cursor;
                         c.breq_pending.sp.stop_token_ids.resize((size_t)c.breq_n_stop);
                         if (c.breq_n_stop > 0) {
                             std::memcpy(c.breq_pending.sp.stop_token_ids.data(), p,
@@ -301,13 +327,80 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         c.breq_pending.prompt_ids.resize((size_t)c.breq_n_prompt);
                         std::memcpy(c.breq_pending.prompt_ids.data(), p,
                                     (size_t)c.breq_n_prompt * sizeof(int32_t));
-                        c.breq_pending.fd = c.fd;
-                        c.fd = -1; // ownership transferred to queue
-                        queue.push_back(std::move(c.breq_pending));
-                    } else if (eof) {
-                        ::close(c.fd);
-                        c.fd = -1;
+                        c.cursor += need;
+                        if (c.cursor == c.in_buf.size()) {
+                            c.in_buf.clear();
+                            c.cursor = 0;
+                        }
+                        if (c.breq_n_images == 0) {
+                            c.breq_pending.fd = c.fd;
+                            c.fd = -1; // ownership transferred to queue
+                            queue.push_back(std::move(c.breq_pending));
+                            break;
+                        }
+                        c.breq_pending.images.reserve((size_t)c.breq_n_images);
+                        c.state = PendingClient::State::IMG_HDR;
+                    } else if (c.state == PendingClient::State::IMG_HDR) {
+                        constexpr size_t kImgHdrBytes = 4 * sizeof(int32_t) + sizeof(uint64_t); // 24 B
+                        if (c.in_buf.size() - c.cursor < kImgHdrBytes) break;
+                        const char* p = c.in_buf.data() + c.cursor;
+                        pico::VisionImageInput img;
+                        std::memcpy(&img.token_offset, p + 0,  sizeof(int32_t));
+                        std::memcpy(&img.grid_t,       p + 4,  sizeof(int32_t));
+                        std::memcpy(&img.grid_h,       p + 8,  sizeof(int32_t));
+                        std::memcpy(&img.grid_w,       p + 12, sizeof(int32_t));
+                        std::memcpy(&img.content_hash, p + 16, sizeof(uint64_t));
+                        c.cursor += kImgHdrBytes;
+                        const bool valid_grid =
+                            (img.grid_t >= 1 && img.grid_t <= 64) &&
+                            (img.grid_h >= pico::kVisSpatialMerge && img.grid_h <= 512 &&
+                             (img.grid_h % pico::kVisSpatialMerge) == 0) &&
+                            (img.grid_w >= pico::kVisSpatialMerge && img.grid_w <= 512 &&
+                             (img.grid_w % pico::kVisSpatialMerge) == 0);
+                        const int64_t n_patches = valid_grid ? ((int64_t)img.grid_t * img.grid_h * img.grid_w) : 0;
+                        const int64_t n_merged  = valid_grid ? ((int64_t)img.grid_t * (img.grid_h / pico::kVisSpatialMerge) *
+                                                                (img.grid_w / pico::kVisSpatialMerge)) : 0;
+                        const size_t patch_bytes = valid_grid ? ((size_t)n_patches * pico::kVisPatchDim * sizeof(uint16_t)) : 0;
+                        if (!valid_grid || n_patches > 65536 ||
+                            img.token_offset < 0 || img.token_offset + n_merged > c.breq_n_prompt ||
+                            c.total_img_bytes + patch_bytes > kMaxTotalVisionBytes) {
+                            write_all_fd(c.fd, "ERR bad_image_payload\n");
+                            ::close(c.fd);
+                            c.fd = -1;
+                            break;
+                        }
+                        img.patches_bf16.resize((size_t)n_patches * pico::kVisPatchDim);
+                        c.cur_img         = std::move(img);
+                        c.cur_img_need    = patch_bytes;
+                        c.cur_img_got     = 0;
+                        c.total_img_bytes += patch_bytes;
+                        c.state           = PendingClient::State::IMG_DATA;
+                    } else if (c.state == PendingClient::State::IMG_DATA) {
+                        const size_t avail = c.in_buf.size() - c.cursor;
+                        if (avail == 0) break;
+                        const size_t take = std::min(avail, c.cur_img_need - c.cur_img_got);
+                        std::memcpy(reinterpret_cast<char*>(c.cur_img.patches_bf16.data()) + c.cur_img_got,
+                                    c.in_buf.data() + c.cursor, take);
+                        c.cursor      += take;
+                        c.cur_img_got += take;
+                        if (c.cursor == c.in_buf.size()) {
+                            c.in_buf.clear();
+                            c.cursor = 0;
+                        }
+                        if (c.cur_img_got < c.cur_img_need) break;
+                        c.breq_pending.images.push_back(std::move(c.cur_img));
+                        if ((int)c.breq_pending.images.size() >= c.breq_n_images) {
+                            c.breq_pending.fd = c.fd;
+                            c.fd = -1; // ownership transferred to queue
+                            queue.push_back(std::move(c.breq_pending));
+                            break;
+                        }
+                        c.state = PendingClient::State::IMG_HDR;
                     }
+                }
+                if (c.fd >= 0 && eof) {
+                    ::close(c.fd);
+                    c.fd = -1;
                 }
             }
             for (size_t i = 0; i < pending.size(); ) {
@@ -361,11 +454,19 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                                           j.sess.stats.cached_tokens);
                     write_all_fd(j.fd, std::string(ebuf, (size_t)n));
                 }
-                fprintf(stderr, "[pico-qwen4] req=%s slot=%d prompt=%d cached=%d comp=%d pf=%.1fms dec=%.1fms fin=%s\n",
-                        j.req_id.c_str(), j.sess.slot_id, j.sess.stats.prompt_tokens,
-                        j.sess.stats.cached_tokens, j.sess.stats.completion_tokens,
-                        j.sess.stats.prefill_ms, j.sess.stats.decode_ms,
-                        j.client_dead ? "client_closed" : j.sess.stats.finish_reason.c_str());
+                if (j.n_images > 0) {
+                    fprintf(stderr, "[pico-qwen4] req=%s slot=%d prompt=%d cached=%d imgs=%d comp=%d pf=%.1fms dec=%.1fms fin=%s\n",
+                            j.req_id.c_str(), j.sess.slot_id, j.sess.stats.prompt_tokens,
+                            j.sess.stats.cached_tokens, j.n_images, j.sess.stats.completion_tokens,
+                            j.sess.stats.prefill_ms, j.sess.stats.decode_ms,
+                            j.client_dead ? "client_closed" : j.sess.stats.finish_reason.c_str());
+                } else {
+                    fprintf(stderr, "[pico-qwen4] req=%s slot=%d prompt=%d cached=%d comp=%d pf=%.1fms dec=%.1fms fin=%s\n",
+                            j.req_id.c_str(), j.sess.slot_id, j.sess.stats.prompt_tokens,
+                            j.sess.stats.cached_tokens, j.sess.stats.completion_tokens,
+                            j.sess.stats.prefill_ms, j.sess.stats.decode_ms,
+                            j.client_dead ? "client_closed" : j.sess.stats.finish_reason.c_str());
+                }
                 ::close(j.fd);
                 eng.free_slot(j.sess.slot_id);
                 running.erase(running.begin() + (ptrdiff_t)i);
@@ -383,7 +484,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
         while (!queue.empty() && (int)running.size() < eng.config().max_slots) {
             QueuedReq qr = std::move(queue.front());
             queue.pop_front();
-            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids);
+            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids, qr.images.empty() ? nullptr : &qr.images);
             if (sid < 0) {
                 queue.push_front(std::move(qr));
                 break;
@@ -392,7 +493,9 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
             auto job = std::make_unique<RunningJob>();
             job->fd = qr.fd;
             job->req_id = std::move(qr.req_id);
+            job->n_images = (int)qr.images.size();
             job->sess.prompt_ids = std::move(qr.prompt_ids);
+            job->sess.images = std::move(qr.images);
             job->sess.params = std::move(qr.sp);
             RunningJob* raw_job = job.get();
             job->sess.on_token = [raw_job](int32_t tok) -> bool {
@@ -487,6 +590,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2")     cfg.dflash2_dir = need("--dflash2");
         else if (a == "--lora")        cfg.lora_dir = need("--lora");
         else if (a == "--no-dflash")   cfg.enable_dflash = false;
+        else if (a == "--no-vision")   cfg.enable_vision = false;
         else if (a == "--dense-dtype") {
             std::string v = need("--dense-dtype");
             cfg.dense_dtype = (v == "fp8") ? pico::DenseDType::FP8 : pico::DenseDType::BF16;

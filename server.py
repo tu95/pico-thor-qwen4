@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import struct
 import sys
 import time
 import uuid
@@ -23,14 +24,25 @@ from typing import Any
 
 import tiktoken
 
+from vision_preprocess import (
+    MAX_IMAGES_PER_REQ,
+    ProcessedImage,
+    VisionInputError,
+    estimate_image_tokens,
+    preprocess_image_spec,
+)
+
 # Official Qwen4 special token IDs (from tokenizer_config.json)
-TOK_ENDOFTEXT = 248044
-TOK_IM_START  = 248045
-TOK_IM_END    = 248046
-TOK_TOOL_O    = 248058
-TOK_TOOL_C    = 248059
-TOK_THINK_O   = 248068
-TOK_THINK_C   = 248069
+TOK_ENDOFTEXT    = 248044
+TOK_IM_START     = 248045
+TOK_IM_END       = 248046
+TOK_VISION_START = 248053
+TOK_VISION_END   = 248054
+TOK_IMAGE_PAD    = 248056
+TOK_TOOL_O       = 248058
+TOK_TOOL_C       = 248059
+TOK_THINK_O      = 248068
+TOK_THINK_C      = 248069
 
 QWEN4_PAT_STR = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
@@ -171,6 +183,59 @@ def _default_temperature() -> float:
     return 1.0  # Official Qwen4 generation_config.json default (avoids greedy thinking loops)
 
 
+def build_ipc_frames(
+    req_id: str,
+    prompt_ids: list[int],
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    seed: int,
+    stop_ids: list[int],
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    repetition_penalty: float = 1.0,
+    images: list[ProcessedImage] | None = None,
+    use_ascii: bool = False,
+) -> list[bytes]:
+    """Build IPC byte frames matching pico-qwen4 REQ / BREQ / VREQ wire formats exactly."""
+    if images:
+        hdr = (
+            f"VREQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} "
+            f"{presence_penalty:.6f} {frequency_penalty:.6f} {repetition_penalty:.6f} "
+            f"{len(stop_ids)} {len(prompt_ids)} {len(images)}\n"
+        ).encode("ascii")
+        arr = array.array("i", stop_ids)
+        arr.extend(prompt_ids)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        frames: list[bytes] = [hdr, arr.tobytes()]
+        for img in images:
+            frames.append(
+                struct.pack("<iiiiQ", img.token_offset, img.grid_t, img.grid_h, img.grid_w, img.content_hash)
+            )
+            frames.append(img.patches_bf16)
+        return frames
+
+    if use_ascii and presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
+        stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
+        prompt_csv = ",".join(map(str, prompt_ids))
+        return [
+            f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
+        ]
+
+    hdr = (
+        f"BREQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} "
+        f"{presence_penalty:.6f} {frequency_penalty:.6f} {repetition_penalty:.6f} "
+        f"{len(stop_ids)} {len(prompt_ids)}\n"
+    ).encode("ascii")
+    arr = array.array("i", stop_ids)
+    arr.extend(prompt_ids)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return [hdr, arr.tobytes()]
+
+
 class PicoEngineClient:
     """Async client to pico-qwen4 Unix domain socket (true multi-slot continuous batching + instant cancel)."""
 
@@ -214,38 +279,39 @@ class PicoEngineClient:
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         repetition_penalty: float = 1.0,
+        images: list[ProcessedImage] | None = None,
     ):
         req_id = uuid.uuid4().hex[:12]
         use_ascii = os.environ.get("PICO_IPC_ASCII", "0") == "1"
 
-        def _build_cmd() -> bytes:
-            if use_ascii and presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
-                stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
-                prompt_csv = ",".join(map(str, prompt_ids))
-                return f"REQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv}\n".encode("ascii")
-            hdr = (
-                f"BREQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} "
-                f"{presence_penalty:.6f} {frequency_penalty:.6f} {repetition_penalty:.6f} "
-                f"{len(stop_ids)} {len(prompt_ids)}\n"
-            ).encode("ascii")
-            arr = array.array("i", stop_ids)
-            arr.extend(prompt_ids)
-            if sys.byteorder != "little":
-                arr.byteswap()
-            return hdr + arr.tobytes()
-
-        cmd_bytes = await asyncio.to_thread(_build_cmd)
+        frames = await asyncio.to_thread(
+            build_ipc_frames,
+            req_id,
+            prompt_ids,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            seed,
+            stop_ids,
+            presence_penalty,
+            frequency_penalty,
+            repetition_penalty,
+            images,
+            use_ascii,
+        )
         if cancel_event is not None and cancel_event.is_set():
             return
 
-        # Open dedicated Unix socket per request for true 4-slot batched scheduling in pico-qwen4!
+        # Open dedicated Unix socket per request for true multi-slot batched scheduling in pico-qwen4!
         reader, writer = await asyncio.open_unix_connection(self.sock_path, limit=64 * 1024 * 1024)
         self._last_alive_ts = time.monotonic()
         self._active_reqs += 1
         cancel_task: asyncio.Task | None = None
         read_task: asyncio.Task | None = None
         try:
-            writer.write(cmd_bytes)
+            for chunk in frames:
+                writer.write(chunk)
             await writer.drain()
             if cancel_event is not None:
                 cancel_task = asyncio.create_task(cancel_event.wait())
@@ -296,6 +362,8 @@ class PicoEngineClient:
                 elif line.startswith("ERR "):
                     if "context_length_exceeded" in line:
                         raise ContextLengthError(line)
+                    if "vision_disabled" in line or "bad_image_payload" in line:
+                        raise VisionInputError(line)
                     raise RuntimeError(line)
         finally:
             self._active_reqs = max(0, self._active_reqs - 1)
@@ -316,6 +384,153 @@ class PicoEngineClient:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+def _is_image_part(blk: Any) -> bool:
+    return isinstance(blk, dict) and blk.get("type") in ("image", "image_url", "input_image")
+
+
+def _to_openai_image_part(blk: dict[str, Any]) -> dict[str, Any]:
+    """Normalize Anthropic `image` / Responses `input_image` / OpenAI `image_url` into OpenAI `image_url`."""
+    bt = blk.get("type")
+    if bt == "image_url":
+        iu = blk.get("image_url")
+        if isinstance(iu, dict):
+            return {"type": "image_url", "image_url": dict(iu)}
+        if isinstance(iu, str):
+            out_iu: dict[str, Any] = {"url": iu}
+            if blk.get("detail"):
+                out_iu["detail"] = blk["detail"]
+            return {"type": "image_url", "image_url": out_iu}
+        return dict(blk)
+    if bt == "input_image":
+        url = blk.get("image_url") or blk.get("url") or ""
+        if isinstance(url, dict):
+            out_iu = dict(url)
+        else:
+            out_iu = {"url": str(url)}
+        if blk.get("detail") and "detail" not in out_iu:
+            out_iu["detail"] = blk["detail"]
+        return {"type": "image_url", "image_url": out_iu}
+    if bt == "image":
+        src = blk.get("source")
+        if isinstance(src, dict):
+            stype = (src.get("type") or "").strip().lower()
+            if stype == "base64":
+                mt = src.get("media_type") or "image/png"
+                data = src.get("data") or ""
+                out_iu = {"url": f"data:{mt};base64,{data}"}
+                if blk.get("detail"):
+                    out_iu["detail"] = blk["detail"]
+                return {"type": "image_url", "image_url": out_iu}
+            if stype == "url":
+                out_iu = {"url": src.get("url") or ""}
+                if blk.get("detail"):
+                    out_iu["detail"] = blk["detail"]
+                return {"type": "image_url", "image_url": out_iu}
+        val = blk.get("image") or blk.get("url") or blk.get("image_url") or ""
+        out_iu = dict(val) if isinstance(val, dict) else {"url": str(val)}
+        if blk.get("detail") and "detail" not in out_iu:
+            out_iu["detail"] = blk["detail"]
+        return {"type": "image_url", "image_url": out_iu}
+    return dict(blk)
+
+
+def normalize_multimodal_messages(
+    messages: list[dict[str, Any]],
+    tool_supports_images: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Fast scan & normalize multimodal OpenAI messages for Qwen4 encoding_qwen4.py.
+    Returns (normalized_messages, ordered_image_specs).
+    For pure-text conversations, returns (messages, []) with zero copies.
+    """
+    has_any_img = False
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(_is_image_part(p) for p in c):
+            has_any_img = True
+            break
+    if not has_any_img:
+        return messages, []
+
+    norm_msgs: list[dict[str, Any]] = []
+    image_specs: list[dict[str, Any]] = []
+    for m in messages:
+        c = m.get("content")
+        if not (isinstance(c, list) and any(_is_image_part(p) for p in c)):
+            norm_msgs.append(m)
+            continue
+
+        role = m.get("role", "user")
+        norm_parts: list[dict[str, Any]] = []
+        tool_text_parts: list[str] = []
+        tool_img_parts: list[dict[str, Any]] = []
+        for blk in c:
+            if _is_image_part(blk):
+                img_part = _to_openai_image_part(blk)
+                image_specs.append(img_part)
+                norm_parts.append(img_part)
+                tool_img_parts.append(img_part)
+            elif isinstance(blk, dict):
+                if blk.get("type") in ("text", "input_text", "output_text") or "text" in blk:
+                    txt = str(blk.get("text", ""))
+                    norm_parts.append({"type": "text", "text": txt})
+                    tool_text_parts.append(txt)
+                else:
+                    norm_parts.append(blk)
+            elif isinstance(blk, str):
+                norm_parts.append({"type": "text", "text": blk})
+                tool_text_parts.append(blk)
+
+        if role == "tool" and not tool_supports_images:
+            # Fallback when encoding_qwen4.py only accepts string content on role="tool":
+            # preserve tool text in tool_response and attach images in an adjacent user turn.
+            tmsg = dict(m)
+            tmsg["content"] = "\n".join(tool_text_parts)
+            norm_msgs.append(tmsg)
+            norm_msgs.append({"role": "user", "content": tool_img_parts})
+        else:
+            nm = dict(m)
+            nm["content"] = norm_parts
+            norm_msgs.append(nm)
+
+    if len(image_specs) > MAX_IMAGES_PER_REQ:
+        raise VisionInputError(f"too many images in request ({len(image_specs)} > max {MAX_IMAGES_PER_REQ})")
+    return norm_msgs, image_specs
+
+
+def expand_image_pad_tokens(
+    base_ids: list[int],
+    merged_counts: list[int],
+) -> tuple[list[int], list[int]]:
+    """
+    Replace each single TOK_IMAGE_PAD (248056) emitted by encoding_qwen4.py with N_merged copies
+    of TOK_IMAGE_PAD, returning (expanded_prompt_ids, per_image_token_offsets).
+    """
+    if not merged_counts:
+        return base_ids, []
+    expanded: list[int] = []
+    offsets: list[int] = []
+    img_idx = 0
+    n_imgs = len(merged_counts)
+    for tid in base_ids:
+        if tid == TOK_IMAGE_PAD:
+            if img_idx >= n_imgs:
+                raise VisionInputError(
+                    f"prompt contains more <|image_pad|> tokens than image inputs (expected {n_imgs})"
+                )
+            cnt = merged_counts[img_idx]
+            offsets.append(len(expanded))
+            expanded.extend([TOK_IMAGE_PAD] * cnt)
+            img_idx += 1
+        else:
+            expanded.append(tid)
+    if img_idx != n_imgs:
+        raise VisionInputError(
+            f"image placeholder mismatch: rendered {img_idx} <|image_pad|> tokens for {n_imgs} images"
+        )
+    return expanded, offsets
 
 
 # ============================================================================
@@ -369,8 +584,9 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
                 entry["tool_calls"] = tcalls
             msgs.append(entry)
         else:
-            # user message may contain text and/or tool_result blocks
-            user_texts = []
+            # user message may contain text, image, and/or tool_result blocks (which may also contain images!)
+            user_parts: list[dict[str, Any]] = []
+            user_has_img = False
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
@@ -378,18 +594,48 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
                 if bt == "tool_result":
                     rc = blk.get("content", "")
                     if isinstance(rc, list):
-                        rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
-                    msgs.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": blk.get("tool_use_id", ""),
-                            "content": str(rc),
-                        }
-                    )
+                        rc_has_img = any(_is_image_part(x) for x in rc)
+                        if rc_has_img:
+                            rc_parts: list[dict[str, Any]] = []
+                            for x in rc:
+                                if _is_image_part(x):
+                                    rc_parts.append(_to_openai_image_part(x))
+                                elif isinstance(x, dict) and x.get("type") == "text":
+                                    rc_parts.append({"type": "text", "text": x.get("text", "")})
+                            msgs.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": blk.get("tool_use_id", ""),
+                                    "content": rc_parts,
+                                }
+                            )
+                        else:
+                            rc_str = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
+                            msgs.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": blk.get("tool_use_id", ""),
+                                    "content": rc_str,
+                                }
+                            )
+                    else:
+                        msgs.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": blk.get("tool_use_id", ""),
+                                "content": str(rc),
+                            }
+                        )
                 elif bt == "text":
-                    user_texts.append(blk.get("text", ""))
-            if user_texts:
-                msgs.append({"role": "user", "content": "".join(user_texts)})
+                    user_parts.append({"type": "text", "text": blk.get("text", "")})
+                elif _is_image_part(blk):
+                    user_parts.append(_to_openai_image_part(blk))
+                    user_has_img = True
+            if user_parts:
+                if user_has_img:
+                    msgs.append({"role": "user", "content": user_parts})
+                else:
+                    msgs.append({"role": "user", "content": "".join(p["text"] for p in user_parts)})
 
     tools_out = None
     if body.get("tools"):
@@ -409,7 +655,7 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
 
 
 def responses_input_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list[dict] | None]:
-    """Convert OpenAI Responses API (/v1/responses/input_tokens) body to OpenAI chat messages + tools."""
+    """Convert OpenAI Responses API (/v1/responses & /v1/responses/input_tokens) body to OpenAI chat messages + tools."""
     msgs: list[dict] = []
     instr = body.get("instructions")
     if isinstance(instr, str) and instr:
@@ -441,32 +687,63 @@ def responses_input_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict]
                 })
             elif it == "function_call_output":
                 out_v = item.get("output", "")
-                if not isinstance(out_v, str):
-                    out_v = json.dumps(out_v, ensure_ascii=False)
-                msgs.append({
-                    "role": "tool",
-                    "tool_call_id": item.get("call_id", ""),
-                    "content": out_v,
-                })
+                if isinstance(out_v, list) and any(_is_image_part(x) for x in out_v):
+                    out_parts: list[dict[str, Any]] = []
+                    for x in out_v:
+                        if _is_image_part(x):
+                            out_parts.append(_to_openai_image_part(x))
+                        elif isinstance(x, dict) and "text" in x:
+                            out_parts.append({"type": "text", "text": str(x["text"])})
+                        elif isinstance(x, str):
+                            out_parts.append({"type": "text", "text": x})
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": item.get("call_id", ""),
+                        "content": out_parts,
+                    })
+                else:
+                    if not isinstance(out_v, str):
+                        out_v = json.dumps(out_v, ensure_ascii=False)
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": item.get("call_id", ""),
+                        "content": out_v,
+                    })
             else:
                 role = item.get("role", "user")
                 if role == "developer":
                     role = "system"
                 c = item.get("content", "")
                 if isinstance(c, list):
-                    parts = []
-                    for blk in c:
-                        if isinstance(blk, dict):
-                            if "text" in blk:
-                                parts.append(str(blk["text"]))
-                            elif "content" in blk and isinstance(blk["content"], str):
-                                parts.append(blk["content"])
-                        elif isinstance(blk, str):
-                            parts.append(blk)
-                    c = "".join(parts)
-                elif not isinstance(c, str):
-                    c = str(c)
-                msgs.append({"role": role, "content": c})
+                    has_img = any(_is_image_part(blk) for blk in c)
+                    if has_img:
+                        mm_parts: list[dict[str, Any]] = []
+                        for blk in c:
+                            if _is_image_part(blk):
+                                mm_parts.append(_to_openai_image_part(blk))
+                            elif isinstance(blk, dict):
+                                if "text" in blk:
+                                    mm_parts.append({"type": "text", "text": str(blk["text"])})
+                                elif "content" in blk and isinstance(blk["content"], str):
+                                    mm_parts.append({"type": "text", "text": blk["content"]})
+                            elif isinstance(blk, str):
+                                mm_parts.append({"type": "text", "text": blk})
+                        msgs.append({"role": role, "content": mm_parts})
+                    else:
+                        parts = []
+                        for blk in c:
+                            if isinstance(blk, dict):
+                                if "text" in blk:
+                                    parts.append(str(blk["text"]))
+                                elif "content" in blk and isinstance(blk["content"], str):
+                                    parts.append(blk["content"])
+                            elif isinstance(blk, str):
+                                parts.append(blk)
+                        msgs.append({"role": role, "content": "".join(parts)})
+                else:
+                    if not isinstance(c, str):
+                        c = str(c)
+                    msgs.append({"role": role, "content": c})
 
     tools_out = None
     if body.get("tools"):
@@ -498,6 +775,31 @@ class PicoHttpServer:
         self.tok = LightweightQwen4Tokenizer(model_dir)
         self.enc_mod = load_encoding_qwen4(model_dir)
         self.engine = PicoEngineClient(sock_path)
+        self._tool_supports_images = self._probe_tool_image_support()
+
+    def _probe_tool_image_support(self) -> bool:
+        try:
+            enc = self.enc_mod.Qwen4ChatEncoder(self.tok)
+            probe_msgs = [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "snap", "arguments": "{}"}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    ],
+                },
+            ]
+            ids = enc.render_tokens(probe_msgs, None, add_generation_prompt=True)
+            return TOK_IMAGE_PAD in ids
+        except Exception:
+            return False
 
     @staticmethod
     async def _watch_client_eof(reader: asyncio.StreamReader, cancel_event: asyncio.Event):
@@ -579,8 +881,8 @@ class PicoHttpServer:
             elif method == "POST" and path == "/v1/messages/count_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = anthropic_to_openai_messages(body)
-                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
-                await self.send_json(writer, 200, {"input_tokens": len(prompt_ids)})
+                n_toks = await asyncio.to_thread(self.count_prompt_tokens, messages, tools, body)
+                await self.send_json(writer, 200, {"input_tokens": n_toks})
             elif method == "POST" and path == "/v1/responses":
                 disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
@@ -588,8 +890,8 @@ class PicoHttpServer:
             elif method == "POST" and path == "/v1/responses/input_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = responses_input_to_openai_messages(body)
-                prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
-                await self.send_json(writer, 200, {"object": "response.input_tokens", "input_tokens": len(prompt_ids)})
+                n_toks = await asyncio.to_thread(self.count_prompt_tokens, messages, tools, body)
+                await self.send_json(writer, 200, {"object": "response.input_tokens", "input_tokens": n_toks})
             else:
                 await self.send_json(writer, 404, {"error": f"not found: {method} {path}"})
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
@@ -601,6 +903,16 @@ class PicoHttpServer:
                         writer,
                         400,
                         {"error": {"message": str(e), "type": "invalid_request_error", "code": "context_length_exceeded"}},
+                    )
+                except Exception:
+                    pass
+        except VisionInputError as e:
+            if not sse_started:
+                try:
+                    await self.send_json(
+                        writer,
+                        400,
+                        {"error": {"message": str(e), "type": "invalid_request_error", "code": "invalid_image"}},
                     )
                 except Exception:
                     pass
@@ -749,6 +1061,28 @@ class PicoHttpServer:
             reasoning_effort=reasoning_effort,
         )
 
+    def render_prompt_multimodal(
+        self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]
+    ) -> tuple[list[int], list[ProcessedImage]]:
+        norm_msgs, image_specs = normalize_multimodal_messages(messages, self._tool_supports_images)
+        base_ids = self.render_prompt(norm_msgs, tools, body)
+        if not image_specs:
+            return base_ids, []
+        processed = [preprocess_image_spec(spec) for spec in image_specs]
+        expanded_ids, offsets = expand_image_pad_tokens(base_ids, [p.num_merged_tokens for p in processed])
+        for p, off in zip(processed, offsets):
+            p.token_offset = off
+        return expanded_ids, processed
+
+    def count_prompt_tokens(self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]) -> int:
+        norm_msgs, image_specs = normalize_multimodal_messages(messages, self._tool_supports_images)
+        base_ids = self.render_prompt(norm_msgs, tools, body)
+        if not image_specs:
+            return len(base_ids)
+        counts = [estimate_image_tokens(spec) for spec in image_specs]
+        expanded_ids, _ = expand_image_pad_tokens(base_ids, counts)
+        return len(expanded_ids)
+
     def _validate_prompt_len(self, prompt_ids: list[int]):
         max_prompt = self.max_context - 8
         if not prompt_ids:
@@ -768,8 +1102,9 @@ class PicoHttpServer:
         t0 = time.perf_counter()
         messages = self._apply_response_format(body.get("messages") or [], body.get("response_format"))
         tools = body.get("tools")
-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
+        img_tag = f" imgs={len(images)}" if images else ""
 
         raw_max = body.get("max_completion_tokens")
         if raw_max is None:
@@ -803,7 +1138,7 @@ class PicoHttpServer:
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
                 cancel_event=cancel_event, keepalive_sec=4.0,
                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
             ):
                 if ev == "keepalive":
                     await self._send_sse_keepalive(writer)
@@ -890,7 +1225,7 @@ class PicoHttpServer:
             writer.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8"))
             await writer.drain()
             print(
-                f"[req] path=/v1/chat/completions stream=1 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+                f"[req] path=/v1/chat/completions stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={fin} wall={time.perf_counter()-t0:.2f}s",
                 flush=True,
             )
@@ -903,7 +1238,7 @@ class PicoHttpServer:
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
             cancel_event=cancel_event, keepalive_sec=0.0,
             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty,
+            repetition_penalty=repetition_penalty, images=images or None,
         ):
             if ev == "tok":
                 gen_ids.append(payload)
@@ -955,7 +1290,7 @@ class PicoHttpServer:
         }
         await self.send_json(writer, 200, resp)
         print(
-            f"[req] path=/v1/chat/completions stream=0 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+            f"[req] path=/v1/chat/completions stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={finish_reason} wall={time.perf_counter()-t0:.2f}s",
             flush=True,
         )
@@ -1032,8 +1367,9 @@ class PicoHttpServer:
     ) -> bool:
         t0 = time.perf_counter()
         messages, tools = anthropic_to_openai_messages(body)
-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
+        img_tag = f" imgs={len(images)}" if images else ""
 
         max_tokens = max(1, _opt_int(body.get("max_tokens"), 4096))
         temperature = max(0.0, _opt_float(body.get("temperature"), _default_temperature()))
@@ -1056,7 +1392,7 @@ class PicoHttpServer:
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
                 cancel_event=cancel_event, keepalive_sec=0.0,
                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
             ):
                 if ev == "tok":
                     gen_ids.append(payload)
@@ -1110,7 +1446,7 @@ class PicoHttpServer:
             }
             await self.send_json(writer, 200, resp)
             print(
-                f"[req] path=/v1/messages stream=0 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+                f"[req] path=/v1/messages stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={stop_reason} wall={time.perf_counter()-t0:.2f}s",
                 flush=True,
             )
@@ -1164,7 +1500,7 @@ class PicoHttpServer:
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
             cancel_event=cancel_event, keepalive_sec=4.0,
             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty,
+            repetition_penalty=repetition_penalty, images=images or None,
         ):
             if ev == "keepalive":
                 await send_ev("ping", {"type": "ping"})
@@ -1286,7 +1622,7 @@ class PicoHttpServer:
         )
         await send_ev("message_stop", {"type": "message_stop"})
         print(
-            f"[req] path=/v1/messages stream=1 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+            f"[req] path=/v1/messages stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={stop_reason} wall={time.perf_counter()-t0:.2f}s",
             flush=True,
         )
@@ -1300,8 +1636,9 @@ class PicoHttpServer:
         text_cfg = body.get("text") if isinstance(body.get("text"), dict) else {}
         fmt = text_cfg.get("format") or body.get("response_format")
         messages = self._apply_response_format(messages, fmt)
-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
+        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
         self._validate_prompt_len(prompt_ids)
+        img_tag = f" imgs={len(images)}" if images else ""
 
         raw_max = body.get("max_output_tokens")
         if raw_max is None:
@@ -1327,7 +1664,7 @@ class PicoHttpServer:
                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
                 cancel_event=cancel_event, keepalive_sec=0.0,
                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
             ):
                 if ev == "tok":
                     gen_ids.append(payload)
@@ -1392,7 +1729,7 @@ class PicoHttpServer:
                 resp["incomplete_details"] = {"reason": "max_output_tokens"}
             await self.send_json(writer, 200, resp)
             print(
-                f"[req] path=/v1/responses stream=0 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+                f"[req] path=/v1/responses stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
                 flush=True,
             )
@@ -1512,7 +1849,7 @@ class PicoHttpServer:
             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
             cancel_event=cancel_event, keepalive_sec=4.0,
             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty,
+            repetition_penalty=repetition_penalty, images=images or None,
         ):
             if ev == "keepalive":
                 await self._send_sse_keepalive(writer)
@@ -1609,7 +1946,7 @@ class PicoHttpServer:
             final_resp["incomplete_details"] = {"reason": "max_output_tokens"}
         await send_resp_ev("response.incomplete" if status == "incomplete" else "response.completed", {"response": final_resp})
         print(
-            f"[req] path=/v1/responses stream=1 prompt={p_toks} cached={cached_toks} comp={c_toks} "
+            f"[req] path=/v1/responses stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
             flush=True,
         )

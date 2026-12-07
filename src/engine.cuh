@@ -11,6 +11,7 @@
 #include "kernels/qsa.cuh"
 #include "kernels/moe_nvfp4.cuh"
 #include "kernels/dflash2.cuh"
+#include "kernels/vision.cuh"
 
 #include <chrono>
 #include <cstdint>
@@ -31,7 +32,35 @@ struct EngineConfig {
     int        max_slots   = 4;
     int        max_context = 262144;
     bool       enable_dflash = true;
+    bool       enable_vision = true;
 };
+
+struct VisionImageInput {
+    int32_t  token_offset = 0;         // index in prompt_ids of first <|image_pad|> token
+    int32_t  grid_t       = 1;         // temporal patch grid (1 for still images)
+    int32_t  grid_h       = 0;         // spatial patch grid H (even, multiple of kVisSpatialMerge)
+    int32_t  grid_w       = 0;         // spatial patch grid W (even, multiple of kVisSpatialMerge)
+    uint64_t content_hash = 0;         // 64-bit content hash over (grid_t, grid_h, grid_w, patches_bf16)
+    std::vector<uint16_t> patches_bf16; // [grid_t * grid_h * grid_w * kVisPatchDim] raw BF16 patches
+
+    int num_patches() const { return grid_t * grid_h * grid_w; }
+    int num_merged_tokens() const {
+        return grid_t * (grid_h / kVisSpatialMerge) * (grid_w / kVisSpatialMerge);
+    }
+};
+
+struct CachedImageTag {
+    int32_t  token_offset = 0;
+    int32_t  num_tokens   = 0;
+    uint64_t hash         = 0;
+};
+
+// Compute Qwen4-VL 3D M-RoPE positions [3, prompt_len] (T, H, W planes) and decode rope_delta = (max_pos + 1) - prompt_len.
+// Matches HuggingFace Qwen3VLModel.get_rope_index bit-for-bit.
+void build_qwen4_mrope_positions(int prompt_len,
+                                 const std::vector<VisionImageInput>& images,
+                                 std::vector<int32_t>& out_pos3,
+                                 int32_t& out_mrope_delta);
 
 struct SamplingParams {
     float temperature = 0.0f;           // 0.0 = exact greedy
@@ -66,6 +95,7 @@ constexpr int kSlotTotalCkpts  = kSlotTipCkpts + kSlotAnchorCkpts;
 struct PrefixCheckpoint {
     int      pos = 0;             // 0 = invalid/empty
     int32_t  prev_tokens[2] = {kEosTokenId, kEosTokenId};
+    int32_t  mrope_delta = 0;     // M-RoPE decode offset at this checkpoint (0 for pure text)
     bool     has_df_ring = false; // true for Tip slots (allocated with df_k_ring/df_v_ring)
     bool     df_ring_populated = false;
     int      df_valid_from = 0;   // earliest valid position in df_ring when df_ring_populated
@@ -85,6 +115,7 @@ struct SlotState {
     int  seq_len = 0;
     int32_t pending_token = -1;
     int32_t prev_tokens[2] = {kEosTokenId, kEosTokenId}; // last 2 committed tokens for PLE n-gram
+    int32_t mrope_delta = 0;                             // Qwen4-VL M-RoPE offset for decode/verify (0 for pure text)
 
     // GPU persistent state for this slot
     GpuBuf gdn_S;           // [30, 32, 128, 128] FP32 = 60 MiB
@@ -102,9 +133,10 @@ struct SlotState {
     GpuBuf pen_freqs;       // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token freqs)
 
     // In-slot bit-exact prefix cache metadata & GPU checkpoints
-    std::vector<int32_t> cached_tokens;
-    uint64_t             last_used_seq = 0;
-    PrefixCheckpoint     ckpts[kSlotTotalCkpts];
+    std::vector<int32_t>        cached_tokens;
+    std::vector<CachedImageTag> cached_images;
+    uint64_t                    last_used_seq = 0;
+    PrefixCheckpoint            ckpts[kSlotTotalCkpts];
 
     void reset(cudaStream_t st);
     void clear_prefix_cache();
@@ -170,6 +202,22 @@ public:
         std::vector<int32_t> h_pen_freqs;
         bool pen_dirty = false;
 
+        // Per-session multimodal vision inputs & transient prefill-only GPU buffers
+        // (encoded_images & d_mrope_pos3 are freed immediately once prefill finishes -> 0 decode VRAM!)
+        std::vector<VisionImageInput> images;
+        int32_t                       prompt_mrope_delta = 0;
+        std::vector<GpuBuf>           encoded_images;
+        GpuBuf                        d_mrope_pos3;
+
+        void release_vision_prefill_buffers() {
+            encoded_images.clear();
+            d_mrope_pos3.free();
+            for (auto& img : images) {
+                img.patches_bf16.clear();
+                img.patches_bf16.shrink_to_fit();
+            }
+        }
+
         void init_penalties() {
             pen_freq_map.clear();
             h_pen_ids.clear();
@@ -205,7 +253,8 @@ public:
     };
 
     int  alloc_slot();
-    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids);
+    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
+                               const std::vector<VisionImageInput>* images = nullptr);
     void free_slot(int slot_id);
     void clear_all_prefix_caches();
     void start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache = true);
@@ -234,7 +283,8 @@ private:
                         bool capture_aux,
                         bool compute_logits,
                         bool logits_last_only,
-                        const uint16_t* preloaded_ple_host = nullptr);
+                        const uint16_t* preloaded_ple_host = nullptr,
+                        const ActiveSession* vis_sess = nullptr);
 
     // Batched multi-slot target forward for B concurrent slots (blk=8 verify or blk=1 decode)!
     void forward_target_batch(int B,
@@ -256,7 +306,8 @@ private:
                                  bool compute_logits,
                                  bool logits_last_only,
                                  const int32_t* d_pos_start,
-                                 bool run_argmax);
+                                 bool run_argmax,
+                                 const int32_t* d_rope_delta = nullptr);
 
     // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..4, any slot permutation!)
     void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const;
@@ -275,7 +326,9 @@ private:
 
     void commit_verify_states(SlotState& slot, int pos_start, int n_commit, cudaStream_t stream, int batch_idx = 0);
 
-    int  find_best_checkpoint(const SlotState& slot, const std::vector<int32_t>& prompt_ids) const;
+    int  find_best_checkpoint(const SlotState& slot,
+                              const std::vector<int32_t>& prompt_ids,
+                              const std::vector<VisionImageInput>* images = nullptr) const;
     int  slot_max_ckpt_pos(const SlotState& slot) const;
     void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);

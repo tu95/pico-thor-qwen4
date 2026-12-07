@@ -126,7 +126,8 @@ bool ModelWeights::load(const std::string& target_dir,
                         const std::string& dflash2_dir,
                         const std::string& lora_dir,
                         DenseDType dense_dtype,
-                        std::string& err) {
+                        std::string& err,
+                        bool enable_vision) {
     auto t0 = std::chrono::steady_clock::now();
     dense_dtype_ = dense_dtype;
 
@@ -545,6 +546,54 @@ bool ModelWeights::load(const std::string& target_dir,
             }
         }
 
+        // Load optional native Qwen4-VL Vision Encoder (333 BF16 tensors = 851.8 MiB, 100% lossless BF16!)
+        const char* vis_env = std::getenv("PICO_ENABLE_VISION");
+        const bool vis_allow = enable_vision && !(vis_env && std::strcmp(vis_env, "0") == 0);
+        if (vis_allow && repo.find("model.visual.patch_embed.proj.weight") != nullptr) {
+            const size_t vram_before_vis = vram_bytes_;
+            fprintf(stderr, "[pico-qwen4] Loading native Qwen4-VL Vision Encoder (27L ViT + 2x2 Merger, BF16)...\n");
+            vision.patch_proj_w = load_bf16_raw("model.visual.patch_embed.proj.weight", (size_t)kVisHidden * kVisPatchDim);
+            vision.patch_proj_b = load_bf16_raw("model.visual.patch_embed.proj.bias",   (size_t)kVisHidden);
+            vision.pos_embed    = load_bf16_raw("model.visual.pos_embed.weight",        (size_t)kVisPosEmbedCount * kVisHidden);
+            if (!vision.patch_proj_w || !vision.patch_proj_b || !vision.pos_embed) {
+                cleanup(); return false;
+            }
+            for (int l = 0; l < kVisDepth; ++l) {
+                VisionBlockWeights& vb = vision.blocks[l];
+                std::string vp = "model.visual.blocks." + std::to_string(l) + ".";
+                vb.norm1_w = load_bf16_raw(vp + "norm1.weight",         (size_t)kVisHidden);
+                vb.norm1_b = load_bf16_raw(vp + "norm1.bias",           (size_t)kVisHidden);
+                vb.norm2_w = load_bf16_raw(vp + "norm2.weight",         (size_t)kVisHidden);
+                vb.norm2_b = load_bf16_raw(vp + "norm2.bias",           (size_t)kVisHidden);
+                vb.qkv_w   = load_bf16_raw(vp + "attn.qkv.weight",      (size_t)3 * kVisHidden * kVisHidden);
+                vb.qkv_b   = load_bf16_raw(vp + "attn.qkv.bias",        (size_t)3 * kVisHidden);
+                vb.proj_w  = load_bf16_raw(vp + "attn.proj.weight",     (size_t)kVisHidden * kVisHidden);
+                vb.proj_b  = load_bf16_raw(vp + "attn.proj.bias",       (size_t)kVisHidden);
+                vb.fc1_w   = load_bf16_raw(vp + "mlp.linear_fc1.weight",(size_t)kVisIntermediate * kVisHidden);
+                vb.fc1_b   = load_bf16_raw(vp + "mlp.linear_fc1.bias",  (size_t)kVisIntermediate);
+                vb.fc2_w   = load_bf16_raw(vp + "mlp.linear_fc2.weight",(size_t)kVisHidden * kVisIntermediate);
+                vb.fc2_b   = load_bf16_raw(vp + "mlp.linear_fc2.bias",  (size_t)kVisHidden);
+                if (!vb.norm1_w || !vb.norm1_b || !vb.norm2_w || !vb.norm2_b ||
+                    !vb.qkv_w || !vb.qkv_b || !vb.proj_w || !vb.proj_b ||
+                    !vb.fc1_w || !vb.fc1_b || !vb.fc2_w || !vb.fc2_b) {
+                    cleanup(); return false;
+                }
+            }
+            vision.merger_norm_w = load_bf16_raw("model.visual.merger.norm.weight",       (size_t)kVisHidden);
+            vision.merger_norm_b = load_bf16_raw("model.visual.merger.norm.bias",         (size_t)kVisHidden);
+            vision.merger_fc1_w  = load_bf16_raw("model.visual.merger.linear_fc1.weight", (size_t)kVisMergerDim * kVisMergerDim);
+            vision.merger_fc1_b  = load_bf16_raw("model.visual.merger.linear_fc1.bias",   (size_t)kVisMergerDim);
+            vision.merger_fc2_w  = load_bf16_raw("model.visual.merger.linear_fc2.weight", (size_t)kHidden * kVisMergerDim);
+            vision.merger_fc2_b  = load_bf16_raw("model.visual.merger.linear_fc2.bias",   (size_t)kHidden);
+            if (!vision.merger_norm_w || !vision.merger_norm_b || !vision.merger_fc1_w ||
+                !vision.merger_fc1_b || !vision.merger_fc2_w || !vision.merger_fc2_b) {
+                cleanup(); return false;
+            }
+            vision.loaded = true;
+            fprintf(stderr, "[pico-qwen4] Loaded Vision Encoder: 27L ViT + Merger (%.1f MiB BF16 VRAM)\n",
+                    (double)(vram_bytes_ - vram_before_vis) / (1024.0 * 1024.0));
+        }
+
         // Load optional DFlash2 drafter directly from its raw BF16 safetensors
         if (!dflash2_dir.empty()) {
             SafetensorsRepo df_repo;
@@ -723,10 +772,11 @@ bool ModelWeights::load(const std::string& target_dir,
 
     cleanup();
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, ablate=%dL)\n",
+    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, vision=%s, ablate=%dL)\n",
             sec, (double)vram_bytes_ / (double)(1ull << 30),
             dense_dtype_ == DenseDType::FP8 ? "fp8" : "bf16",
             dflash2.loaded ? "on" : "off",
+            vision.loaded ? "on" : "off",
             ablate_layers_loaded);
     return true;
 }
