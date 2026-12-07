@@ -1374,10 +1374,11 @@ void Engine::forward_target(SlotState& slot,
         for (size_t i = 0; i < vis_sess->images.size(); ++i) {
             if (i < vis_sess->encoded_images.size() && vis_sess->encoded_images[i].ptr) {
                 const VisionImageInput& img = vis_sess->images[i];
-                vision_scatter_to_hc4(ws_hyper_.as<__nv_bfloat16>(),
-                                      vis_sess->encoded_images[i].as<__nv_bfloat16>(),
+                vision_scatter_to_hc4(vis_sess->encoded_images[i].as<__nv_bfloat16>(),
+                                      ws_hyper_.as<__nv_bfloat16>(),
+                                      pos_start, T,
                                       img.token_offset, img.num_merged_tokens(),
-                                      pos_start, T, stream_main_);
+                                      stream_main_);
             }
         }
     }
@@ -2438,7 +2439,6 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
                                    cudaMemcpyHostToDevice, stream_main_));
 
         s.encoded_images.resize(s.images.size());
-        bool encoded_any = false;
         for (size_t i = 0; i < s.images.size(); ++i) {
             const VisionImageInput& img = s.images[i];
             const int n_merged = img.num_merged_tokens();
@@ -2452,7 +2452,6 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
                                 s.encoded_images[i].as<__nv_bfloat16>(),
                                 ws_shared_big_.ptr, ws_shared_big_.bytes,
                                 stream_main_);
-            encoded_any = true;
         }
         // Sync before h_pos3 goes out of scope & before releasing host patch buffers so async H2D copies never race.
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
@@ -2460,7 +2459,6 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
             img.patches_bf16.clear();
             img.patches_bf16.shrink_to_fit();
         }
-        (void)encoded_any;
         slot.mrope_delta = s.prompt_mrope_delta;
     } else {
         slot.mrope_delta = 0;

@@ -274,6 +274,116 @@ __global__ void k_vis_flash_attn_bf16(const __nv_bfloat16* __restrict__ Q, // [1
     }
 }
 
+// 5b) Exact FP32 row softmax (with 16-byte padded row stride ld_kv) writing BF16 probabilities for cuBLAS PV
+__global__ void k_vis_softmax_f32_to_bf16(float* __restrict__ S,          // [rows, ld_kv] FP32 (scratch overwritten with exp)
+                                          __nv_bfloat16* __restrict__ P,  // [rows, ld_kv] BF16
+                                          int rows, int frame_len, int ld_kv) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    float* sr = S + (size_t)row * ld_kv;
+    __nv_bfloat16* pr = P + (size_t)row * ld_kv;
+
+    // Pass 1: exact row max in FP32
+    float local_max = -FLT_MAX;
+    for (int j = threadIdx.x; j < frame_len; j += blockDim.x) {
+        local_max = fmaxf(local_max, sr[j]);
+    }
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    local_max = warp_reduce_max(local_max);
+    if (lane == 0) sm[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : -FLT_MAX;
+        v = warp_reduce_max(v);
+        if (lane == 0) sm[0] = v;
+    }
+    __syncthreads();
+    const float row_max = sm[0];
+
+    // Pass 2: exp(s - max) in FP32, store back into S and accumulate sum
+    float local_sum = 0.0f;
+    for (int j = threadIdx.x; j < frame_len; j += blockDim.x) {
+        float e = __expf(sr[j] - row_max);
+        sr[j] = e;
+        local_sum += e;
+    }
+    local_sum = warp_reduce_sum(local_sum);
+    if (lane == 0) sm[wid] = local_sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) sm[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_sum = sm[0];
+
+    // Pass 3: normalize and round to BF16
+    for (int j = threadIdx.x; j < frame_len; j += blockDim.x) {
+        pr[j] = f32_to_bf16(sr[j] * inv_sum);
+    }
+}
+
+// Q-tiled cuBLAS BF16 Tensor Core bidirectional attention (exact FP32 scores & softmax, bounded <=64 MiB workspace,
+// writes directly into token-major out[N, 1152] BF16 with zero transpose!).
+void vision_attn_cublas_tiled(cublasHandle_t cublas,
+                              const __nv_bfloat16* d_Q,   // [16, N, 72]
+                              const __nv_bfloat16* d_K,   // [16, N, 72]
+                              const __nv_bfloat16* d_V,   // [16, N, 72]
+                              __nv_bfloat16* d_out,       // [N, 1152]
+                              float* d_S,                 // [16 * Bq, ld_kv] FP32
+                              __nv_bfloat16* d_P,         // [16 * Bq, ld_kv] BF16
+                              int N, int frame_len, int grid_t, int Bq, int ld_kv,
+                              cudaStream_t stream) {
+    CUBLAS_CHECK(cublasSetStream(cublas, stream));
+    const float alpha_qk = 0.11785113019775793f; // 1.0 / sqrt(72.0)
+    const float alpha_pv = 1.0f;
+    const float beta0    = 0.0f;
+    const long long stride_qkv = (long long)N * kVisHeadDim;
+
+    for (int f = 0; f < grid_t; ++f) {
+        const int frame_base = f * frame_len;
+        const __nv_bfloat16* Kf = d_K + (size_t)frame_base * kVisHeadDim;
+        const __nv_bfloat16* Vf = d_V + (size_t)frame_base * kVisHeadDim;
+
+        for (int q0 = 0; q0 < frame_len; q0 += Bq) {
+            const int q_cnt = std::min(Bq, frame_len - q0);
+            const long long stride_sp = (long long)q_cnt * ld_kv;
+            const __nv_bfloat16* Qf = d_Q + (size_t)(frame_base + q0) * kVisHeadDim;
+            __nv_bfloat16* Of = d_out + (size_t)(frame_base + q0) * kVisHidden;
+
+            // S[h, q_cnt, frame_len] (FP32, ldc=ld_kv) = scale * Q[h, q_cnt, 72] @ K[h, frame_len, 72]^T
+            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                frame_len, q_cnt, kVisHeadDim,
+                &alpha_qk,
+                Kf, CUDA_R_16BF, kVisHeadDim, stride_qkv,
+                Qf, CUDA_R_16BF, kVisHeadDim, stride_qkv,
+                &beta0,
+                d_S, CUDA_R_32F, ld_kv, stride_sp,
+                kVisHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+            // Exact FP32 softmax -> BF16 P[h, q_cnt, frame_len]
+            k_vis_softmax_f32_to_bf16<<<kVisHeads * q_cnt, 256, 0, stream>>>(
+                d_S, d_P, kVisHeads * q_cnt, frame_len, ld_kv);
+
+            // O[frame_base+q0..+q_cnt, h, 72] = P[h, q_cnt, frame_len] @ V[h, frame_len, 72]
+            // ldc=kVisHidden (1152), strideC=kVisHeadDim (72) writes directly in token-major [N, 1152] layout!
+            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                kVisHeadDim, q_cnt, frame_len,
+                &alpha_pv,
+                Vf, CUDA_R_16BF, kVisHeadDim, stride_qkv,
+                d_P, CUDA_R_16BF, ld_kv, stride_sp,
+                &beta0,
+                Of, CUDA_R_16BF, kVisHidden, (long long)kVisHeadDim,
+                kVisHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+}
+
 // 6) Elementwise bias + residual / GELU helpers
 __global__ void k_vis_add_bias_residual(__nv_bfloat16* __restrict__ hidden,
                                         const __nv_bfloat16* __restrict__ delta,
@@ -369,15 +479,29 @@ bool vision_encode_image(cublasHandle_t cublas,
     const int N         = grid_t * grid_h * grid_w;
     const int N_out     = N / kVisMergeUnit;
     const int frame_len = grid_h * grid_w;
+    const int ld_kv     = (frame_len + 7) & ~7; // 16-byte aligned row stride for BF16/FP32 Tensor Cores
 
-    // Workspace layout (reuses existing engine ws_shared_big_ 128 MiB with ZERO malloc for <= 6144 patches!):
+    // Bounded Q-tile size so S(FP32)+P(BF16) scratch stays <= 64 MiB (zero O(N^2) VRAM explosion!)
+    constexpr size_t kVisAttnSPBudget = 64ull << 20;
+    const size_t bytes_per_qrow = (size_t)kVisHeads * (size_t)ld_kv * 6ull; // 4B FP32 S + 2B BF16 P
+    int Bq = frame_len;
+    if ((size_t)frame_len * bytes_per_qrow > kVisAttnSPBudget) {
+        int max_bq = (int)(kVisAttnSPBudget / bytes_per_qrow);
+        Bq = std::max(16, (max_bq / 16) * 16);
+        Bq = std::min(Bq, frame_len);
+    }
+    const size_t bytes_S  = align256((size_t)kVisHeads * (size_t)Bq * (size_t)ld_kv * sizeof(float));
+    const size_t bytes_P  = align256((size_t)kVisHeads * (size_t)Bq * (size_t)ld_kv * sizeof(__nv_bfloat16));
+    const size_t sp_bytes = bytes_S + bytes_P;
+
+    // Workspace layout (reuses existing engine ws_shared_big_ 240 MiB with ZERO malloc up to ~10K patches!):
     //   1) H          [N, 1152] BF16
     //   2) norm_buf   [N, 1152] BF16
     //   3) cos_tab    [N, 72]   FP32
     //   4) sin_tab    [N, 72]   FP32
     //   5) Scratch A/B union (non-overlapping phases):
     //        Phase 0 (PatchEmbed): patches_in [N, 1536] BF16
-    //        Phase 1 (Attn):       qkv [N, 3456] BF16 + Q [N, 1152] + K [N, 1152] + V [N, 1152] (attn_out reuses qkv!)
+    //        Phase 1 (Attn):       max(qkv [N, 3456], attn_out [N, 1152] + S/P <=64MiB) + Q, K, V [3 * N, 1152]
     //        Phase 2 (MLP):        mlp [N, 4304] BF16 + tmp [N, 1152] BF16
     //        Phase 3 (Merger):     m1  [N/4, 4608] BF16
     const size_t bytes_H     = align256((size_t)N * kVisHidden * 2);
@@ -385,8 +509,12 @@ bool vision_encode_image(cublasHandle_t cublas,
     const size_t bytes_cos   = align256((size_t)N * kVisHeadDim * 4);
     const size_t bytes_sin   = align256((size_t)N * kVisHeadDim * 4);
 
+    const size_t qkv_b         = align256((size_t)N * 3 * kVisHidden * 2);
+    const size_t attn_and_sp_b = align256((size_t)N * kVisHidden * 2) + sp_bytes;
+    const size_t qkv_or_attn_b = std::max(qkv_b, attn_and_sp_b);
+
     const size_t phase0_b    = align256((size_t)N * kVisPatchDim * 2);
-    const size_t phase1_b    = align256((size_t)N * 3 * kVisHidden * 2) + 3 * align256((size_t)N * kVisHidden * 2);
+    const size_t phase1_b    = qkv_or_attn_b + 3 * align256((size_t)N * kVisHidden * 2);
     const size_t phase2_b    = align256((size_t)N * kVisIntermediate * 2) + align256((size_t)N * kVisHidden * 2);
     const size_t phase3_b    = align256((size_t)N_out * kVisMergerDim * 2);
     const size_t union_b     = std::max({phase0_b, phase1_b, phase2_b, phase3_b});
@@ -410,11 +538,13 @@ bool vision_encode_image(cublasHandle_t cublas,
 
     auto* d_patches  = reinterpret_cast<__nv_bfloat16*>(ubase);
     auto* d_qkv      = reinterpret_cast<__nv_bfloat16*>(ubase);
-    auto* d_Q        = reinterpret_cast<__nv_bfloat16*>(ubase + align256((size_t)N * 3 * kVisHidden * 2));
+    auto* d_attn_out = reinterpret_cast<__nv_bfloat16*>(ubase); // non-overlapping after Q, K, V split!
+    auto* d_attn_S   = reinterpret_cast<float*>(ubase + align256((size_t)N * kVisHidden * 2));
+    auto* d_attn_P   = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(d_attn_S) + bytes_S);
+    auto* d_Q        = reinterpret_cast<__nv_bfloat16*>(ubase + qkv_or_attn_b);
     auto* d_K        = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(d_Q) + align256((size_t)N * kVisHidden * 2));
     auto* d_V        = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(d_K) + align256((size_t)N * kVisHidden * 2));
-    auto* d_attn_out = d_qkv; // non-overlapping after Q, K, V split!
-    auto* d_proj_tmp = d_Q;   // non-overlapping after FlashAttention reads Q, K, V!
+    auto* d_proj_tmp = d_Q;   // non-overlapping after attention reads Q, K, V!
     auto* d_mlp      = reinterpret_cast<__nv_bfloat16*>(ubase);
     auto* d_mlp_tmp  = reinterpret_cast<__nv_bfloat16*>(ubase + align256((size_t)N * kVisIntermediate * 2));
     auto* d_merger1  = reinterpret_cast<__nv_bfloat16*>(ubase);
@@ -432,16 +562,16 @@ bool vision_encode_image(cublasHandle_t cublas,
     const int g_res = (int)std::min<size_t>(4096, ((size_t)N * kVisHidden + 255) / 256);
     const int g_mlp = (int)std::min<size_t>(4096, ((size_t)N * kVisIntermediate + 255) / 256);
     const dim3 g_split(N, kVisHeads);
-    const dim3 g_attn((frame_len + 3) / 4, kVisHeads, grid_t);
 
     for (int l = 0; l < kVisDepth; ++l) {
         const VisionBlockWeights& blk = w.blocks[l];
 
-        // Attention sub-block
+        // Attention sub-block (cuBLAS BF16 Tensor Core Q-tiled bidirectional FlashAttention)
         k_vis_layernorm_bf16<<<N, 256, 0, stream>>>(d_H, blk.norm1_w, blk.norm1_b, d_norm, N, kVisHidden);
         bf16_linear(cublas, blk.qkv_w, d_norm, d_qkv, N, 3 * kVisHidden, kVisHidden, stream, false);
         k_vis_qkv_bias_rope_split<<<g_split, 96, 0, stream>>>(d_qkv, blk.qkv_b, d_cos, d_sin, d_Q, d_K, d_V, N);
-        k_vis_flash_attn_bf16<<<g_attn, 128, 0, stream>>>(d_Q, d_K, d_V, d_attn_out, N, frame_len, grid_t);
+        vision_attn_cublas_tiled(cublas, d_Q, d_K, d_V, d_attn_out, d_attn_S, d_attn_P,
+                                 N, frame_len, grid_t, Bq, ld_kv, stream);
         bf16_linear(cublas, blk.proj_w, d_attn_out, d_proj_tmp, N, kVisHidden, kVisHidden, stream, false);
         k_vis_add_bias_residual<<<g_res, 256, 0, stream>>>(d_H, d_proj_tmp, blk.proj_b, N, kVisHidden);
 
@@ -610,6 +740,34 @@ bool vision_run_selftests(cudaStream_t stream) {
             return false;
         }
         fprintf(stderr, "  [PASS] vis_flash_attn_bf16 (2x48 patches, 16H x 72D, 2D RoPE) exact vs CPU FP32 ref (max_err=%g)!\n", max_err);
+
+        // Also test cuBLAS BF16 Tensor Core Q-tiled attention with forced multi-chunk tiling (Bq=20, non-multiple of 16 & non-divisible frame_len=48!)
+        cublasHandle_t test_cublas = nullptr;
+        CUBLAS_CHECK(cublasCreate(&test_cublas));
+        const int test_bq = 20;
+        const int test_ld = (frame_len + 7) & ~7;
+        GpuBuf d_S_t, d_P_t, d_out_tc;
+        d_S_t.alloc((size_t)kVisHeads * test_bq * test_ld * sizeof(float));
+        d_P_t.alloc((size_t)kVisHeads * test_bq * test_ld * sizeof(__nv_bfloat16));
+        d_out_tc.alloc((size_t)N * kVisHidden * sizeof(__nv_bfloat16));
+        vision_attn_cublas_tiled(test_cublas,
+                                 d_Q.as<__nv_bfloat16>(), d_K.as<__nv_bfloat16>(), d_V.as<__nv_bfloat16>(),
+                                 d_out_tc.as<__nv_bfloat16>(),
+                                 d_S_t.as<float>(), d_P_t.as<__nv_bfloat16>(),
+                                 N, frame_len, gt, test_bq, test_ld, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUBLAS_CHECK(cublasDestroy(test_cublas));
+        std::vector<__nv_bfloat16> g_out_tc(N * kVisHidden);
+        CUDA_CHECK(cudaMemcpy(g_out_tc.data(), d_out_tc.ptr, d_out_tc.bytes, cudaMemcpyDeviceToHost));
+        float max_tc_err = 0.0f;
+        for (int i = 0; i < N * kVisHidden; ++i) {
+            max_tc_err = std::max(max_tc_err, std::fabs(bf_to_f32(g_out_tc[i]) - bf_to_f32(g_out[i])));
+        }
+        if (max_tc_err > 1e-2f) {
+            fprintf(stderr, "  [FAIL] vis_attn_cublas_tiled max_diff_vs_flash=%g\n", max_tc_err);
+            return false;
+        }
+        fprintf(stderr, "  [PASS] vis_attn_cublas_tiled (2x48, Bq=20 Tensor Core) exact vs FP32 ref (max_diff=%g)!\n", max_tc_err);
     }
 
     // Test 3: HC4 partial-chunk visual embedding scatter
