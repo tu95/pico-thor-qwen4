@@ -1508,6 +1508,227 @@ __global__ void k_gdn_chunk64_prep_16hk(const __nv_bfloat16* __restrict__ qkv,  
     }
 }
 
+// Fused Conv1D + SiLU + L2Norm Q/K + Parallel g_cum + Chunk-64 Prep (ZERO qkv_act global traffic, 0 spills!)
+//   - Eliminates 100% of qkv_act write+read (1.92 GB @ 2K / 3.84 GB @ 4K) AND k_gdn_conv1d_silu launch!
+//   - Exact 0-ULP bit-exact match with k_gdn_conv1d_silu_2d_v4 + k_gdn_chunk64_prep_16hk!
+//   - Grid = (n_chunks, 16, 2) = 128 CTAs, Block = 128 (4 warps: each warp owns 8 consecutive tokens!)
+__global__ void __launch_bounds__(128, 4)
+k_gdn_conv_prep_fused_16hk(const __nv_bfloat16* __restrict__ qkv_raw,    // [T, 8192] base at t=0
+                           const float* __restrict__ qkv_row_scale,      // [8192] or nullptr
+                           const __nv_bfloat16* __restrict__ conv_w,     // [8192, 4]
+                           const __nv_bfloat16* __restrict__ conv_state, // [3, 8192] initial state at t=0 (RO)
+                           const float* __restrict__ g_buf,              // [ts, 32] (offset by t0)
+                           const float* __restrict__ beta_buf,           // [ts, 32] (offset by t0)
+                           __nv_bfloat16* __restrict__ buf_Q,            // [n_chunks, 16, 64, 128]
+                           __nv_bfloat16* __restrict__ buf_K,            // [n_chunks, 16, 64, 128]
+                           __nv_bfloat16* __restrict__ buf_K_beta_g,     // [n_chunks, 32, 64, 128]
+                           __nv_bfloat16* __restrict__ buf_V_beta,       // [n_chunks, 32, 64, 128]
+                           __nv_bfloat16* __restrict__ buf_Q_dec,        // [n_chunks, 32, 128, 128]
+                           __nv_bfloat16* __restrict__ buf_K_dec,        // [n_chunks, 32, 64, 128]
+                           float* __restrict__ buf_g_cum,                // [n_chunks, 32, 64]
+                           int t0,
+                           int ts) {
+    const int c    = blockIdx.x;
+    const int hk   = blockIdx.y; // 0..15
+    const int zhalf = blockIdx.z; // 0: tokens 0..31, 1: tokens 32..63
+    const int hv0  = hk * 2;
+    const int hv1  = hv0 + 1;
+    const int tid  = threadIdx.x; // 0..127
+    const int lane = tid & 31;    // 0..31 -> 4 contiguous channels
+    const int wid  = tid >> 5;    // 0..3  -> 8 consecutive tokens
+
+    __shared__ float sm_gcum[2][kGdnB];
+    __shared__ float sm_beta[2][kGdnB];
+    __shared__ float sm_eq[2][kGdnB];
+    __shared__ float sm_ek[2][kGdnB];
+    __shared__ float sm_w0sum[2];
+    __shared__ uint2 sm_cw[4][128];  // 4 KiB: [Q, K, V0, V1][128 ch] x 4 BF16 taps
+    __shared__ float sm_qsc[4][128]; // 2 KiB: [Q, K, V0, V1][128 ch] row_scale
+
+    const int grp_ch[4] = { hk * 128, 2048 + hk * 128, 4096 + hv0 * 128, 4096 + hv1 * 128 };
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int ch = grp_ch[g] + tid;
+        sm_cw[g][tid]  = __ldg(reinterpret_cast<const uint2*>(conv_w + (size_t)ch * 4));
+        sm_qsc[g][tid] = qkv_row_scale ? __ldg(qkv_row_scale + ch) : 1.0f;
+    }
+
+    // Parallel 64-elem inclusive scan for hv0 (warps 0..1) and hv1 (warps 2..3)
+    {
+        const int h_loc = wid >> 1;
+        const int hv    = hv0 + h_loc;
+        const int idx   = (wid & 1) * 32 + lane;
+        const int t     = c * kGdnB + idx;
+        float gv = (t < ts) ? __ldg(g_buf + (size_t)t * kGdnVHeads + hv) : 0.0f;
+        float bv = (t < ts) ? __ldg(beta_buf + (size_t)t * kGdnVHeads + hv) : 0.0f;
+        float acc = gv;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            float up = __shfl_up_sync(0xFFFFFFFFu, acc, off);
+            if (lane >= off) acc += up;
+        }
+        if ((wid & 1) == 0 && lane == 31) sm_w0sum[h_loc] = acc;
+        sm_beta[h_loc][idx] = bv;
+        sm_gcum[h_loc][idx] = acc;
+    }
+    __syncthreads();
+
+    {
+        const int h_loc = wid >> 1;
+        const int hv    = hv0 + h_loc;
+        const int idx   = (wid & 1) * 32 + lane;
+        float acc = sm_gcum[h_loc][idx];
+        if ((wid & 1) == 1) {
+            acc += sm_w0sum[h_loc];
+            sm_gcum[h_loc][idx] = acc;
+        }
+        if (zhalf == 0) {
+            buf_g_cum[((size_t)c * kGdnVHeads + hv) * kGdnB + idx] = acc;
+        }
+    }
+    __syncthreads();
+
+    {
+        const int h_loc = wid >> 1;
+        const int idx   = (wid & 1) * 32 + lane;
+        const float gi  = sm_gcum[h_loc][idx];
+        sm_eq[h_loc][idx] = __expf(gi);
+        sm_ek[h_loc][idx] = __expf(sm_gcum[h_loc][kGdnB - 1] - gi);
+    }
+    __syncthreads();
+
+    __nv_bfloat16* dst_q   = buf_Q        + ((size_t)c * kGdnKHeads + hk)  * (kGdnB * 128);
+    __nv_bfloat16* dst_k   = buf_K        + ((size_t)c * kGdnKHeads + hk)  * (kGdnB * 128);
+    __nv_bfloat16* dst_kb0 = buf_K_beta_g + ((size_t)c * kGdnVHeads + hv0) * (kGdnB * 128);
+    __nv_bfloat16* dst_kb1 = buf_K_beta_g + ((size_t)c * kGdnVHeads + hv1) * (kGdnB * 128);
+    __nv_bfloat16* dst_vb0 = buf_V_beta   + ((size_t)c * kGdnVHeads + hv0) * (kGdnB * 128);
+    __nv_bfloat16* dst_vb1 = buf_V_beta   + ((size_t)c * kGdnVHeads + hv1) * (kGdnB * 128);
+    __nv_bfloat16* dst_qd0 = buf_Q_dec    + (((size_t)c * kGdnVHeads + hv0) * (2 * kGdnB) + kGdnB) * 128;
+    __nv_bfloat16* dst_qd1 = buf_Q_dec    + (((size_t)c * kGdnVHeads + hv1) * (2 * kGdnB) + kGdnB) * 128;
+    __nv_bfloat16* dst_kd0 = buf_K_dec    + ((size_t)c * kGdnVHeads + hv0) * (kGdnB * 128);
+    __nv_bfloat16* dst_kd1 = buf_K_dec    + ((size_t)c * kGdnVHeads + hv1) * (kGdnB * 128);
+    const uint2 z2 = make_uint2(0u, 0u);
+
+    const int i_beg   = zhalf * 32 + wid * 8;
+    const int i_end   = i_beg + 8;
+    const int t_beg   = c * kGdnB + i_beg;
+    const int tg_beg  = t0 + t_beg;
+    const int d0      = lane * 4;
+
+    // 3-tap conv1d shift registers for Q, K, V0, V1 (4 groups x 4 lanes-dims = 16 floats per tap)
+    float s0[4][4], s1[4][4], s2[4][4];
+    auto load_tap = [&](int tg, float dst[4][4]) {
+        if (tg < 0) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint2 sv = __ldg(reinterpret_cast<const uint2*>(conv_state + (size_t)(3 + tg) * kGdnQKVDim + grp_ch[g] + d0));
+                const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+                float2 f0 = __bfloat1622float2(sp[0]), f1 = __bfloat1622float2(sp[1]);
+                dst[g][0] = f0.x; dst[g][1] = f0.y; dst[g][2] = f1.x; dst[g][3] = f1.y;
+            }
+        } else {
+            const __nv_bfloat16* row = qkv_raw + (size_t)tg * kGdnQKVDim;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t lo, hi;
+                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(lo), "=r"(hi) : "l"(row + grp_ch[g] + d0));
+                uint2 rv = make_uint2(lo, hi);
+                const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                float2 f0 = __bfloat1622float2(rp[0]), f1 = __bfloat1622float2(rp[1]);
+                dst[g][0] = f0.x * sm_qsc[g][d0 + 0];
+                dst[g][1] = f0.y * sm_qsc[g][d0 + 1];
+                dst[g][2] = f1.x * sm_qsc[g][d0 + 2];
+                dst[g][3] = f1.y * sm_qsc[g][d0 + 3];
+            }
+        }
+    };
+
+    if (t_beg < ts) {
+        load_tap(tg_beg - 3, s0);
+        load_tap(tg_beg - 2, s1);
+        load_tap(tg_beg - 1, s2);
+    }
+
+    for (int i = i_beg; i < i_end; ++i) {
+        const int t = c * kGdnB + i;
+        const size_t row_off = (size_t)i * 128;
+        if (t < ts) {
+            const __nv_bfloat16* row = qkv_raw + (size_t)(t0 + t) * kGdnQKVDim;
+            __nv_bfloat162 act2[4][2];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t lo, hi;
+                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(lo), "=r"(hi) : "l"(row + grp_ch[g] + d0));
+                uint2 rv = make_uint2(lo, hi);
+                const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                float2 f0 = __bfloat1622float2(rp[0]), f1 = __bfloat1622float2(rp[1]);
+                float x[4] = {
+                    f0.x * sm_qsc[g][d0 + 0], f0.y * sm_qsc[g][d0 + 1],
+                    f1.x * sm_qsc[g][d0 + 2], f1.y * sm_qsc[g][d0 + 3]
+                };
+                float o[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint2 cw = sm_cw[g][d0 + u];
+                    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&cw);
+                    float2 wa = __bfloat1622float2(wp[0]), wb = __bfloat1622float2(wp[1]);
+                    float a = fmaf(wa.x, s0[g][u], fmaf(wa.y, s1[g][u], fmaf(wb.x, s2[g][u], wb.y * x[u])));
+                    o[u] = silu_f32(a);
+                    s0[g][u] = s1[g][u]; s1[g][u] = s2[g][u]; s2[g][u] = x[u];
+                }
+                act2[g][0] = __floats2bfloat162_rn(o[0], o[1]);
+                act2[g][1] = __floats2bfloat162_rn(o[2], o[3]);
+            }
+
+            float2 q0 = __bfloat1622float2(act2[0][0]), q1 = __bfloat1622float2(act2[0][1]);
+            float2 k0 = __bfloat1622float2(act2[1][0]), k1 = __bfloat1622float2(act2[1][1]);
+
+            float sq = fmaf(q0.x, q0.x, fmaf(q0.y, q0.y, fmaf(q1.x, q1.x, q1.y * q1.y)));
+            float sk = fmaf(k0.x, k0.x, fmaf(k0.y, k0.y, fmaf(k1.x, k1.x, k1.y * k1.y)));
+            sq = warp_reduce_sum(sq);
+            sk = warp_reduce_sum(sk);
+            const float inv_q = rsqrtf(sq + kRmsEps) * 0.08838834764831845f;
+            const float inv_k = rsqrtf(sk + kRmsEps);
+            __nv_bfloat162 qb0 = __floats2bfloat162_rn(q0.x * inv_q, q0.y * inv_q);
+            __nv_bfloat162 qb1 = __floats2bfloat162_rn(q1.x * inv_q, q1.y * inv_q);
+            __nv_bfloat162 kb0 = __floats2bfloat162_rn(k0.x * inv_k, k0.y * inv_k);
+            __nv_bfloat162 kb1 = __floats2bfloat162_rn(k1.x * inv_k, k1.y * inv_k);
+            reinterpret_cast<uint2*>(dst_q + row_off)[lane] = make_uint2(*reinterpret_cast<uint32_t*>(&qb0), *reinterpret_cast<uint32_t*>(&qb1));
+            reinterpret_cast<uint2*>(dst_k + row_off)[lane] = make_uint2(*reinterpret_cast<uint32_t*>(&kb0), *reinterpret_cast<uint32_t*>(&kb1));
+            q0 = __bfloat1622float2(qb0); q1 = __bfloat1622float2(qb1);
+            k0 = __bfloat1622float2(kb0); k1 = __bfloat1622float2(kb1);
+
+            {
+                const float2 v0 = __bfloat1622float2(act2[2][0]), v1 = __bfloat1622float2(act2[2][1]);
+                const float b = sm_beta[0][i], eq = sm_eq[0][i], ek = sm_ek[0][i], beq = b * eq;
+                reinterpret_cast<uint2*>(dst_kb0 + row_off)[lane] = make_uint2(pack_bf162_rn(k0.x * beq, k0.y * beq), pack_bf162_rn(k1.x * beq, k1.y * beq));
+                reinterpret_cast<uint2*>(dst_vb0 + row_off)[lane] = make_uint2(pack_bf162_rn(v0.x * b,   v0.y * b),   pack_bf162_rn(v1.x * b,   v1.y * b));
+                reinterpret_cast<uint2*>(dst_qd0 + row_off)[lane] = make_uint2(pack_bf162_rn(q0.x * eq,  q0.y * eq),  pack_bf162_rn(q1.x * eq,  q1.y * eq));
+                reinterpret_cast<uint2*>(dst_kd0 + row_off)[lane] = make_uint2(pack_bf162_rn(k0.x * ek,  k0.y * ek),  pack_bf162_rn(k1.x * ek,  k1.y * ek));
+            }
+            {
+                const float2 v0 = __bfloat1622float2(act2[3][0]), v1 = __bfloat1622float2(act2[3][1]);
+                const float b = sm_beta[1][i], eq = sm_eq[1][i], ek = sm_ek[1][i], beq = b * eq;
+                reinterpret_cast<uint2*>(dst_kb1 + row_off)[lane] = make_uint2(pack_bf162_rn(k0.x * beq, k0.y * beq), pack_bf162_rn(k1.x * beq, k1.y * beq));
+                reinterpret_cast<uint2*>(dst_vb1 + row_off)[lane] = make_uint2(pack_bf162_rn(v0.x * b,   v0.y * b),   pack_bf162_rn(v1.x * b,   v1.y * b));
+                reinterpret_cast<uint2*>(dst_qd1 + row_off)[lane] = make_uint2(pack_bf162_rn(q0.x * eq,  q0.y * eq),  pack_bf162_rn(q1.x * eq,  q1.y * eq));
+                reinterpret_cast<uint2*>(dst_kd1 + row_off)[lane] = make_uint2(pack_bf162_rn(k0.x * ek,  k0.y * ek),  pack_bf162_rn(k1.x * ek,  k1.y * ek));
+            }
+        } else {
+            reinterpret_cast<uint2*>(dst_q   + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_k   + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_kb0 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_kb1 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_vb0 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_vb1 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_qd0 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_qd1 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_kd0 + row_off)[lane] = z2;
+            reinterpret_cast<uint2*>(dst_kd1 + row_off)[lane] = z2;
+        }
+    }
+}
+
 // Kernel 1 V2 (Half-Warp 128-bit uint4 + ld.global.cs on dead qkv_act_sub + 128-CTA 1.0-wave!):
 // 2x wider loads & stores (16B uint4 vs 8B uint2), 4-step half-warp L2Norm shuffle, 2x better SM load balance!
 // Grid = (n_chunks, 16, 2), Block = 128 (4 warps = 8 half-warps x 4 iters = 32 tokens/CTA!)
@@ -3979,7 +4200,7 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
                            cudaStream_t stream) {
     static const int gdn_opt_mask = []() {
         const char* e = std::getenv("PICO_GDN_OPT_MASK");
-        return e ? std::atoi(e) : 831; // 63(base) | 256(inter_v2) | 512(solve_v2 + unp_u4); bit10=macro8, bit11=conv_v4, bit12=prep_u4
+        return e ? std::atoi(e) : 9023; // 831 | 8192(fused conv1d+silu+prep, zero qkv_act!)
     }();
     const int macro_chunks = (T >= 512 && (gdn_opt_mask & 1024)) ? 8 : kGdnMacroChunks;
     const int macro_T      = macro_chunks * kGdnB;
@@ -4012,7 +4233,8 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
     float* buf_QK = reinterpret_cast<float*>(buf_U);
     __nv_bfloat16* buf_O_inter = buf_V_beta;
 
-    const bool use_conv_v4 = ((gdn_opt_mask & 2048) != 0);
+    const bool use_conv_prep_fused = ((gdn_opt_mask & 8192) != 0) && (conv_w != nullptr) && (conv_state != nullptr);
+    const bool use_conv_v4 = ((gdn_opt_mask & 2048) != 0) || use_conv_prep_fused;
     float* S_work = S_state;
     __nv_bfloat16* conv_work = conv_state;
     if (!update_state) {
@@ -4061,71 +4283,81 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
         const float* g_sub    = g_buf    + (size_t)t0 * kGdnVHeads;
         const float* beta_sub = beta_buf + (size_t)t0 * kGdnVHeads;
 
-        // 0) Optional fused Conv1d + SiLU on the [ts, 8192] macro-tile
-        m0();
-        if (conv_w && conv_work && qkv_act_sub) {
-            if (use_conv_v4) {
-                dim3 g_conv(kGdnQKVDim / 256, (ts + 63) / 64);
-                k_gdn_conv1d_silu_2d_v4<<<g_conv, 128, 0, stream>>>(
-                    qkv_raw, qkv_row_scale, conv_w, conv_work, qkv_act_sub, t0, ts);
-            } else if (gdn_opt_mask & 32) {
-                dim3 g_conv(kGdnQKVDim / 256, (ts + 31) / 32);
-                k_gdn_conv1d_silu_2d_fast<<<g_conv, 256, 0, stream>>>(
-                    qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub, ts);
-                k_gdn_update_conv_state_scaled<<<(kGdnQKVDim / 4 + 255) / 256, 256, 0, stream>>>(
-                    qkv_in_sub, qkv_row_scale, conv_work, ts);
-            } else if (gdn_opt_mask & 1) {
-                dim3 g_conv(kGdnQKVDim / 256, (ts + 63) / 64);
-                k_gdn_conv1d_silu_2d<<<g_conv, 256, 0, stream>>>(
-                    qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub, ts);
-                k_gdn_update_conv_state_scaled<<<(kGdnQKVDim / 4 + 255) / 256, 256, 0, stream>>>(
-                    qkv_in_sub, qkv_row_scale, conv_work, ts);
-            } else {
-                k_gdn_conv1d_silu<<<(kGdnQKVDim + 255) / 256, 256, 0, stream>>>(
-                    qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    ts, /*update_state=*/true);
-            }
-            qkv_in_sub = qkv_act_sub;
-        }
-        m1(t_conv);
-
-        // 1) Prep: L2Norm Q/K + parallel prefix-sum g_cum + decayed Q/K/V
-        m0();
-        if (gdn_opt_mask & 4096) {
+        // 0+1) Fused Conv1d + SiLU + Prep (ZERO qkv_act traffic!) OR separate conv + prep!
+        if (use_conv_prep_fused) {
+            m0();
             dim3 g_ch16_2(n_chunks, kGdnKHeads, 2);
-            if (conv_w != nullptr) {
-                k_gdn_chunk64_prep_16hk_u4<true><<<g_ch16_2, 128, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
-            } else {
-                k_gdn_chunk64_prep_16hk_u4<false><<<g_ch16_2, 128, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
-            }
-        } else if (gdn_opt_mask & 4) {
-            dim3 g_ch16(n_chunks, kGdnKHeads);
-            if (conv_w != nullptr) {
-                k_gdn_chunk64_prep_16hk<true><<<g_ch16, 256, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
-            } else {
-                k_gdn_chunk64_prep_16hk<false><<<g_ch16, 256, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
-            }
+            k_gdn_conv_prep_fused_16hk<<<g_ch16_2, 128, 0, stream>>>(
+                qkv_raw, qkv_row_scale, conv_w, conv_work,
+                g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                buf_WQ, buf_K_dec, buf_g_cum, t0, ts);
+            m1(t_prep);
         } else {
-            if (conv_w != nullptr) {
-                k_gdn_chunk64_prep<true><<<g_ch, 128, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
-            } else {
-                k_gdn_chunk64_prep<false><<<g_ch, 128, 0, stream>>>(
-                    qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
-                    buf_WQ, buf_K_dec, buf_g_cum, ts);
+            m0();
+            if (conv_w && conv_work && qkv_act_sub) {
+                if (use_conv_v4) {
+                    dim3 g_conv(kGdnQKVDim / 256, (ts + 63) / 64);
+                    k_gdn_conv1d_silu_2d_v4<<<g_conv, 128, 0, stream>>>(
+                        qkv_raw, qkv_row_scale, conv_w, conv_work, qkv_act_sub, t0, ts);
+                } else if (gdn_opt_mask & 32) {
+                    dim3 g_conv(kGdnQKVDim / 256, (ts + 31) / 32);
+                    k_gdn_conv1d_silu_2d_fast<<<g_conv, 256, 0, stream>>>(
+                        qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub, ts);
+                    k_gdn_update_conv_state_scaled<<<(kGdnQKVDim / 4 + 255) / 256, 256, 0, stream>>>(
+                        qkv_in_sub, qkv_row_scale, conv_work, ts);
+                } else if (gdn_opt_mask & 1) {
+                    dim3 g_conv(kGdnQKVDim / 256, (ts + 63) / 64);
+                    k_gdn_conv1d_silu_2d<<<g_conv, 256, 0, stream>>>(
+                        qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub, ts);
+                    k_gdn_update_conv_state_scaled<<<(kGdnQKVDim / 4 + 255) / 256, 256, 0, stream>>>(
+                        qkv_in_sub, qkv_row_scale, conv_work, ts);
+                } else {
+                    k_gdn_conv1d_silu<<<(kGdnQKVDim + 255) / 256, 256, 0, stream>>>(
+                        qkv_in_sub, qkv_row_scale, conv_w, conv_work, qkv_act_sub,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        ts, /*update_state=*/true);
+                }
+                qkv_in_sub = qkv_act_sub;
             }
+            m1(t_conv);
+
+            // 1) Prep: L2Norm Q/K + parallel prefix-sum g_cum + decayed Q/K/V
+            m0();
+            if (gdn_opt_mask & 4096) {
+                dim3 g_ch16_2(n_chunks, kGdnKHeads, 2);
+                if (conv_w != nullptr) {
+                    k_gdn_chunk64_prep_16hk_u4<true><<<g_ch16_2, 128, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                } else {
+                    k_gdn_chunk64_prep_16hk_u4<false><<<g_ch16_2, 128, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                }
+            } else if (gdn_opt_mask & 4) {
+                dim3 g_ch16(n_chunks, kGdnKHeads);
+                if (conv_w != nullptr) {
+                    k_gdn_chunk64_prep_16hk<true><<<g_ch16, 256, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                } else {
+                    k_gdn_chunk64_prep_16hk<false><<<g_ch16, 256, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                }
+            } else {
+                if (conv_w != nullptr) {
+                    k_gdn_chunk64_prep<true><<<g_ch, 128, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                } else {
+                    k_gdn_chunk64_prep<false><<<g_ch, 128, 0, stream>>>(
+                        qkv_in_sub, g_sub, beta_sub, buf_Q, buf_K, buf_K_beta_g, buf_V_beta,
+                        buf_WQ, buf_K_dec, buf_g_cum, ts);
+                }
+            }
+            m1(t_prep);
         }
-        m1(t_prep);
 
         // 2) Batched tcgen05 KK = K @ K^T and QK = Q @ K^T (16 heads only!)
         m0();

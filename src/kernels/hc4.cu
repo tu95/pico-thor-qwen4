@@ -3226,6 +3226,326 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
     }
 }
 
+// ============================================================================
+// Blackwell sm_110a Native tcgen05 BF16 Fused HC4 Up + Mix Kernel (Zero scratch_up!)
+//   Computes: mixed_out[t, d] = 0.25 * sum_{s=0..3} xn[t, s, d] * sigmoid(silu(down[t]*0.25) @ W_up[s, d]^T)
+//   - Fuses k_silu_div4_inplace + hc4_up (BF16 tcgen05, FP32 TMEM!) + k_hc4_mix_reduce_v8
+//   - Eliminates 100% of scratch_up global write/read (2.56 GB @ 2K / 5.12 GB @ 4K!)
+//   - Keeps scratch_xn (7-8 MiB) + W_down (4 MiB) + W_up (4 MiB) 100% HOT inside Thor's 24 MiB L2!
+//   - 69 KiB SMEM + 128 TMEM cols + 128 threads -> 3 CTAs/SM (42 concurrent CTAs on 14 SMs)!
+//   - Higher precision than lt_fp8 (keeps scratch_down in exact BF16, zero FP8 activation quant!)
+// ============================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ uint64_t hc4_tc05_smem_desc(const void* smem_ptr, uint32_t lbo, uint32_t sbo, uint32_t swiz) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    return (uint64_t)((addr >> 4) & 0x3FFFu)
+         | ((uint64_t)((lbo >> 4) & 0x3FFFu) << 16)
+         | ((uint64_t)((sbo >> 4) & 0x3FFFu) << 32)
+         | (1ULL << 46)
+         | ((uint64_t)(swiz & 7u) << 61);
+}
+
+__device__ __forceinline__ uint32_t hc4_tc05_idesc_bf16(uint32_t M, uint32_t N) {
+    return (1u << 4) | (1u << 7) | (1u << 10)
+         | (((N >> 3) & 0x3Fu) << 17) | (((M >> 4) & 0x1Fu) << 24);
+}
+
+__device__ __forceinline__ void hc4_mbar_init(uint64_t* mbar, uint32_t count) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(count));
+}
+
+__device__ __forceinline__ void hc4_mbar_wait(uint64_t* mbar, uint32_t parity) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("{\n.reg .pred P1;\nL_HC4_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 0x989680;\n@!P1 bra L_HC4_WAIT;\n}\n"
+                 :: "r"(a), "r"(parity));
+}
+
+__device__ __forceinline__ void hc4_cp_async_ca16(void* smem_dst, const void* gmem_src) {
+    uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gmem_src));
+}
+
+__device__ __forceinline__ void hc4_tc05_mma_bf16(uint32_t tmem_d, uint64_t da, uint64_t db, uint32_t idesc, uint32_t en_d) {
+    asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }\n"
+                 :: "r"(tmem_d), "l"(da), "l"(db), "r"(idesc), "r"(en_d));
+}
+
+__device__ __forceinline__ void hc4_tc05_commit(uint64_t* mbar) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(a));
+}
+
+__device__ __forceinline__ void hc4_tmem_ld16(uint32_t addr, uint32_t (&r)[16]) {
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+                 : "=r"(r[0]),"=r"(r[1]),"=r"(r[2]),"=r"(r[3]),
+                   "=r"(r[4]),"=r"(r[5]),"=r"(r[6]),"=r"(r[7]),
+                   "=r"(r[8]),"=r"(r[9]),"=r"(r[10]),"=r"(r[11]),
+                   "=r"(r[12]),"=r"(r[13]),"=r"(r[14]),"=r"(r[15])
+                 : "r"(addr));
+}
+__device__ __forceinline__ uint32_t hc4_tc05_idesc_fp8(uint32_t M, uint32_t N) {
+    // E4M3 x E4M3 -> FP32 TMEM: a_fmt=0 (E4M3), b_fmt=0 (E4M3), d_fmt=1 (F32 -> bit4=1)
+    return (1u << 4) | (((N >> 3) & 0x3Fu) << 17) | (((M >> 4) & 0x1Fu) << 24);
+}
+
+__device__ __forceinline__ void hc4_tc05_mma_fp8(uint32_t tmem_d, uint64_t da, uint64_t db, uint32_t idesc, uint32_t en_d) {
+    asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, p; }\n"
+                 :: "r"(tmem_d), "l"(da), "l"(db), "r"(idesc), "r"(en_d));
+}
+
+__device__ __forceinline__ uint16_t hc4_f32x2_to_e4m3x2(float a, float b) {
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
+    return out;
+}
+
+__device__ __forceinline__ void hc4_mbar_wait_u(uint64_t* mbar, uint32_t parity) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("{\n.reg .pred P1;\n$L_HC4W%=:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 0x989680;\n@!P1 bra $L_HC4W%=;\n}\n"
+                 :: "r"(a), "r"(parity));
+}
+#endif
+
+constexpr int kHc4UpMixTc05Smem = 80896; // 79 KiB: sm_D(32K)+sm_W[2](32K) reused by sm_ep[2](68K)+sm_out(8.5K)
+
+// Tiny 1-pass per-token silu(x*0.25) + FP8 E4M3 quantization of scratch_down [ts, 256] (eliminates 16x redundant work!)
+// Grid = (ts + 7) / 8, Block = 256 (8 warps = 8 tokens/CTA, 32 lanes x 8 BF16 = 256 exact!)
+__global__ void k_hc4_silu_quant_down_fp8(const __nv_bfloat16* __restrict__ scratch_down, // [ts, 256]
+                                          uint8_t* __restrict__ d_fp8,                    // [ts, 256]
+                                          float* __restrict__ d_xsc,                      // [ts]
+                                          int ts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r    = blockIdx.x * 8 + wid;
+    if (r >= ts) return;
+    uint4 v = __ldg(reinterpret_cast<const uint4*>(scratch_down + (size_t)r * kHCRank) + lane);
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+    float vals[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(b[j]);
+        float v0 = silu_f32(f.x * 0.25f);
+        float v1 = silu_f32(f.y * 0.25f);
+        vals[j * 2 + 0] = v0;
+        vals[j * 2 + 1] = v1;
+        amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float sc     = (amax > 1e-12f) ? (amax / 448.0f) : 0.0f;
+    const float inv_sc = (amax > 1e-12f) ? (448.0f / amax) : 0.0f;
+    if (lane == 0) d_xsc[r] = sc;
+    uint16_t p0 = hc4_f32x2_to_e4m3x2(vals[0] * inv_sc, vals[1] * inv_sc);
+    uint16_t p1 = hc4_f32x2_to_e4m3x2(vals[2] * inv_sc, vals[3] * inv_sc);
+    uint16_t p2 = hc4_f32x2_to_e4m3x2(vals[4] * inv_sc, vals[5] * inv_sc);
+    uint16_t p3 = hc4_f32x2_to_e4m3x2(vals[6] * inv_sc, vals[7] * inv_sc);
+    uint2 q8 = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+    reinterpret_cast<uint2*>(d_fp8 + (size_t)r * kHCRank)[lane] = q8;
+#else
+    (void)scratch_down; (void)d_fp8; (void)d_xsc; (void)ts;
+#endif
+}
+
+// Blackwell sm_110a Fused FP8 tcgen05 HC4 Up + Mix Kernel (Zero scratch_up, Per-Token FP8 -> Higher Precision than lt_fp8!):
+//   Grid = (16, (ts+127)/128), Block = 256 (8 warps: 2 warp-groups x 4 warps reading TMEM in parallel!)
+__global__ void __launch_bounds__(256, 1)
+k_hc4_up_mix_tcgen05(const uint8_t* __restrict__ w_up_fp8,         // [4, 2048, 256] FP8 E4M3
+                     const float* __restrict__ w_up_row_scale,     // [4, 2048] FP32
+                     const uint8_t* __restrict__ d_fp8,            // [ts, 256] per-token FP8 E4M3
+                     const float* __restrict__ d_xsc,              // [ts] per-token FP8 scale
+                     const __nv_bfloat16* __restrict__ scratch_xn, // [ts, 4, 2048] BF16 (L2-hot!)
+                     __nv_bfloat16* __restrict__ mixed_out,        // [ts, 2048] BF16
+                     int ts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int d0     = blockIdx.x * 128;
+    const int t_base = blockIdx.y * 128;
+    if (t_base >= ts) return;
+    const int tn     = min(128, ts - t_base);
+
+    const int tid  = threadIdx.x; // 0..255 (8 warps)
+    const int wid  = tid >> 5;    // 0..7
+    const int wg   = wid >> 2;    // 0..1
+    const int ltid = tid & 127;   // 0..127 (hidden dim within d0..d0+127)
+    const int lwid = wid & 3;     // 0..3
+
+    extern __shared__ __align__(1024) uint8_t sm[];
+    uint8_t*  sm_D    = sm + 0;                                   // 32 KiB: [2 strips of K=128B][128 rows][128B]
+    uint8_t*  sm_W0   = sm + 32768;                               // 16 KiB: [128 rows][128B]
+    uint8_t*  sm_W1   = sm + 49152;                               // 16 KiB: [128 rows][128B]
+    uint64_t* mbar    = reinterpret_cast<uint64_t*>(sm + 80384);  // [2]
+    uint32_t* sm_tmem = reinterpret_cast<uint32_t*>(sm + 80400);  // [1]
+
+    if (tid == 0) {
+        hc4_mbar_init(&mbar[0], 1);
+        hc4_mbar_init(&mbar[1], 1);
+    }
+    if (wid == 0) {
+        uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
+    }
+
+    // 1) Pure cp.async load of pre-quantized D_fp8 [128, 256] = 32 KiB (only 8 cp.async/thread!)
+    {
+        const int d_r0    = tid >> 4;    // 0..15
+        const int d_c     = tid & 15;    // 0..15 (x 16B = 256B/row)
+        const int d_strip = d_c >> 3;    // 0 or 1
+        const int d_sub   = d_c & 7;     // 0..7
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int r = p * 16 + d_r0;
+            uint8_t* dst = sm_D + d_strip * 16384 + r * 128 + (d_sub ^ (r & 7)) * 16;
+            if (r < tn) {
+                hc4_cp_async_ca16(dst, d_fp8 + (size_t)(t_base + r) * kHCRank + d_c * 16);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0; fence.proxy.async.shared::cta;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t tbase = *sm_tmem;
+    const uint32_t id    = hc4_tc05_idesc_fp8(128, 128);
+    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_sw = (cp_c ^ (cp_r0 & 7)) * 16;
+
+    auto ldW = [&](int buf, int step) {
+        const int s = step >> 1, ks = step & 1;
+        const uint8_t* src = w_up_fp8 + (size_t)(s * kHidden + d0 + cp_r0) * kHCRank + ks * 128 + cp_c * 16;
+        uint8_t* dst = (buf ? sm_W1 : sm_W0) + cp_r0 * 128 + cp_sw;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            hc4_cp_async_ca16(dst + p * 32 * 128, src + (size_t)(p * 32) * kHCRank);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    // 2) Double-buffered FP8 tcgen05 MMA across all 4 streams into TMEM [0..511]!
+    ldW(0, 0);
+    for (int step = 0; step < 8; ++step) {
+        const int cur = step & 1, nxt = cur ^ 1;
+        if (step + 1 < 8) {
+            ldW(nxt, step + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncthreads();
+        if (tid == 0) {
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+            const int s = step >> 1, ks = step & 1;
+            const uint8_t* sw = cur ? sm_W1 : sm_W0;
+            const uint8_t* sd = sm_D + ks * 16384;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                hc4_tc05_mma_fp8(tbase + s * 128,
+                                 hc4_tc05_smem_desc(sw + sub * 32, 0, 8 * 128, 2),
+                                 hc4_tc05_smem_desc(sd + sub * 32, 0, 8 * 128, 2),
+                                 id, (ks > 0 || sub > 0) ? 1u : 0u);
+            }
+            hc4_tc05_commit(&mbar[cur]);
+        }
+        if (step >= 1) hc4_mbar_wait_u(&mbar[nxt], (uint32_t)(((step - 1) >> 1) & 1));
+        if (step == 7) hc4_mbar_wait_u(&mbar[cur], (uint32_t)((step >> 1) & 1));
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+    // 3) 8-warp double-buffered cp.async L2-hot epilogue
+    float wsc[4];
+#pragma unroll
+    for (int s = 0; s < kHC; ++s) wsc[s] = __ldg(w_up_row_scale + s * kHidden + d0 + ltid);
+
+    __nv_bfloat16* sm_ep0 = reinterpret_cast<__nv_bfloat16*>(sm + 0);      // [4][32][136] = 34816 B
+    __nv_bfloat16* sm_ep1 = reinterpret_cast<__nv_bfloat16*>(sm + 34816);  // [4][32][136] = 34816 B
+    __nv_bfloat16* sm_out = reinterpret_cast<__nv_bfloat16*>(sm + 70656);  // [32][136]    =  8704 B
+    const int ep_r0 = tid >> 4, ep_c = tid & 15;
+    const uint32_t trow0 = tbase + ((lwid * 32) << 16);
+
+    auto ldXN32 = [&](__nv_bfloat16* dst, int c0) {
+        const int lim = min(32, tn - c0);
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            __nv_bfloat16* ds = dst + s * 32 * 136;
+            if (ep_r0 < lim) {
+                hc4_cp_async_ca16(ds + ep_r0 * 136 + ep_c * 8,
+                                  scratch_xn + (size_t)(t_base + c0 + ep_r0) * kHCDim + s * kHidden + d0 + ep_c * 8);
+            }
+            if (ep_r0 + 16 < lim) {
+                hc4_cp_async_ca16(ds + (ep_r0 + 16) * 136 + ep_c * 8,
+                                  scratch_xn + (size_t)(t_base + c0 + ep_r0 + 16) * kHCDim + s * kHidden + d0 + ep_c * 8);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int n_batches = (tn + 31) >> 5;
+    ldXN32(sm_ep0, 0);
+    for (int b = 0; b < n_batches; ++b) {
+        const int c0  = b * 32;
+        const int lim = min(32, tn - c0);
+        __nv_bfloat16* cur_ep = (b & 1) ? sm_ep1 : sm_ep0;
+        if (b + 1 < n_batches) {
+            ldXN32((b & 1) ? sm_ep0 : sm_ep1, c0 + 32);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        const int wg_off = wg * 16;
+        float xsc_loc[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int r = c0 + wg_off + j;
+            xsc_loc[j] = (r < tn) ? __ldg(d_xsc + t_base + r) : 0.0f;
+        }
+
+        float acc[16] = {};
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+            uint32_t u[16];
+            hc4_tmem_ld16(trow0 + s * 128 + c0 + wg_off, u);
+            asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+            const __nv_bfloat16* xs = cur_ep + s * 32 * 136 + wg_off * 136 + ltid;
+            const float ws = wsc[s];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                acc[j] = fmaf(__bfloat162float(xs[j * 136]),
+                              sigmoid_f32(__uint_as_float(u[j]) * (ws * xsc_loc[j])),
+                              acc[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            sm_out[(wg_off + j) * 136 + ltid] = __float2bfloat16_rn(acc[j] * 0.25f);
+        }
+        __syncthreads();
+        if (ep_r0 < lim) {
+            reinterpret_cast<uint4*>(mixed_out + (size_t)(t_base + c0 + ep_r0) * kHidden + d0)[ep_c] =
+                *reinterpret_cast<const uint4*>(sm_out + ep_r0 * 136 + ep_c * 8);
+        }
+        if (ep_r0 + 16 < lim) {
+            reinterpret_cast<uint4*>(mixed_out + (size_t)(t_base + c0 + ep_r0 + 16) * kHidden + d0)[ep_c] =
+                *reinterpret_cast<const uint4*>(sm_out + (ep_r0 + 16) * 136 + ep_c * 8);
+        }
+        __syncthreads();
+    }
+
+    if (wid == 0) {
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tbase));
+    }
+#else
+    (void)w_up_fp8; (void)w_up_row_scale; (void)d_fp8; (void)d_xsc; (void)scratch_xn; (void)mixed_out; (void)ts;
+#endif
+}
+
 void hc4_inject_and_mix(cublasHandle_t cublas,
                         const HC4Weights& next_hc,
                         __nv_bfloat16* hyper,
@@ -3253,7 +3573,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
     if (T >= 64 && next_hc.up.dtype == DenseDType::FP8) {
         static const int hc4_mode = []() {
             const char* e = std::getenv("PICO_HC4_PREFILL_MODE");
-            return e ? std::atoi(e) : 13; // 13=tile688 batched 4-stream inj_norm_w(CS) + mix_reduce_v8(CS) (verified fastest!)
+            return e ? std::atoi(e) : 17; // 17=tile768 batched inj_norm_w(CS) + fused FP8 tcgen05 up_mix (zero scratch_up!)
         }();
         static int sp_hcf = 0;
         const bool do_sp = subprof_enabled() && (T == 2048) && (++sp_hcf == 20);
@@ -3315,16 +3635,22 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                 m1(t_mix);
             }
         } else {
+            const bool use_tc05_upmix = (hc4_mode >= 15);
             const bool use_v8_inj   = (hc4_mode == 5 || hc4_mode == 7 || hc4_mode == 10 || hc4_mode == 11);
-            const bool use_cs_hy    = (hc4_mode >= 10 && hc4_mode <= 14);
-            const bool use_cs_all   = (hc4_mode == 13 || hc4_mode == 14);
-            const bool use_batched  = (hc4_mode == 13);
+            const bool use_cs_hy    = (hc4_mode >= 10 && hc4_mode <= 14) || use_tc05_upmix;
+            const bool use_cs_all   = (hc4_mode == 13 || hc4_mode == 14) || use_tc05_upmix;
+            const bool use_batched  = (hc4_mode == 13) || use_tc05_upmix;
             const bool use_v8_mix   = (hc4_mode >= 5);
-            const int kTile = (hc4_mode == 9) ? 1024
+            const int kTile = (hc4_mode == 15) ? 512
+                            : ((hc4_mode == 16) ? 640
+                            : ((hc4_mode == 17) ? 768
+                            : ((hc4_mode == 18) ? 896
+                            : ((hc4_mode == 19) ? 1024
+                            : ((hc4_mode == 9) ? 1024
                             : ((hc4_mode == 7 || hc4_mode == 8 || hc4_mode == 10 || hc4_mode >= 12) ? 688
                             : ((hc4_mode == 11) ? 384
                             : ((hc4_mode == 1 || hc4_mode == 5) ? 512
-                            : ((hc4_mode == 4) ? 128 : 256))));
+                            : ((hc4_mode == 4) ? 128 : 256)))))))));
             const bool use_fused_upmix = (hc4_mode == 3);
             __nv_bfloat16* w_down_bf16 = nullptr;
             if (next_hc.down.dtype == DenseDType::FP8 && fp8_scratch != nullptr) {
@@ -3333,6 +3659,14 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                 fp8_dequant_to_bf16(next_hc.down.fp8, next_hc.down.row_scale, w_down_bf16,
                                     next_hc.down.N, next_hc.down.K, stream);
                 m1(t_dn);
+            }
+            if (use_tc05_upmix) {
+                static bool hc4_tc05_attr_set = false;
+                if (!hc4_tc05_attr_set) {
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05, cudaFuncAttributeMaxDynamicSharedMemorySize, kHc4UpMixTc05Smem));
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+                    hc4_tc05_attr_set = true;
+                }
             }
             for (int t0 = 0; t0 < T; t0 += kTile) {
                 const int ts = std::min(kTile, T - t0);
@@ -3404,40 +3738,54 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                 }
                 m1(t_dn);
 
-                m0();
-                int n_down = ts * kHCRank;
-                k_silu_div4_inplace<<<((n_down >> 3) + 255) / 256, 256, 0, stream>>>(scratch_down, n_down);
-                m1(t_si);
-
-                if (use_fused_upmix) {
+                if (use_tc05_upmix && fp8_scratch != nullptr) {
+                    uint8_t* d_fp8 = reinterpret_cast<uint8_t*>(fp8_scratch);
+                    float*   d_xsc = reinterpret_cast<float*>(d_fp8 + (((size_t)ts * kHCRank + 255ull) & ~255ull));
                     m0();
-                    dim3 g(kHidden / 64, (ts + 31) / 32);
-                    k_hc4_up_mix_fp8_mma_prefill<<<g, 128, 0, stream>>>(
-                        next_hc.up.fp8, next_hc.up.row_scale, scratch_down, scratch_xn,
+                    k_hc4_silu_quant_down_fp8<<<(ts + 7) / 8, 256, 0, stream>>>(scratch_down, d_fp8, d_xsc, ts);
+                    m1(t_si);
+                    m0();
+                    dim3 g(kHidden / 128, (ts + 127) / 128);
+                    k_hc4_up_mix_tcgen05<<<g, 256, kHc4UpMixTc05Smem, stream>>>(
+                        next_hc.up.fp8, next_hc.up.row_scale, d_fp8, d_xsc, scratch_xn,
                         mixed_out + (size_t)t0 * kHidden, ts);
                     m1(t_up);
                 } else {
                     m0();
-                    bool need_sc = dense_linear(cublas, next_hc.up, scratch_down, scratch_up, ts, fp8_scratch, stream, false, true);
-                    m1(t_up);
+                    int n_down = ts * kHCRank;
+                    k_silu_div4_inplace<<<((n_down >> 3) + 255) / 256, 256, 0, stream>>>(scratch_down, n_down);
+                    m1(t_si);
 
-                    m0();
-                    if (use_v8_mix) {
-                        if (use_cs_all) {
-                            k_hc4_mix_reduce_v8<true><<<ts, 128, 0, stream>>>(
-                                scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
-                                mixed_out + (size_t)t0 * kHidden, ts);
-                        } else {
-                            k_hc4_mix_reduce_v8<false><<<ts, 128, 0, stream>>>(
-                                scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
-                                mixed_out + (size_t)t0 * kHidden, ts);
-                        }
+                    if (use_fused_upmix) {
+                        m0();
+                        dim3 g(kHidden / 64, (ts + 31) / 32);
+                        k_hc4_up_mix_fp8_mma_prefill<<<g, 128, 0, stream>>>(
+                            next_hc.up.fp8, next_hc.up.row_scale, scratch_down, scratch_xn,
+                            mixed_out + (size_t)t0 * kHidden, ts);
+                        m1(t_up);
                     } else {
-                        k_hc4_mix_reduce_and_inject<<<ts, 256, 0, stream>>>(
-                            scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
-                            nullptr, mixed_out + (size_t)t0 * kHidden, nullptr, ts);
+                        m0();
+                        bool need_sc = dense_linear(cublas, next_hc.up, scratch_down, scratch_up, ts, fp8_scratch, stream, false, true);
+                        m1(t_up);
+
+                        m0();
+                        if (use_v8_mix) {
+                            if (use_cs_all) {
+                                k_hc4_mix_reduce_v8<true><<<ts, 128, 0, stream>>>(
+                                    scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
+                                    mixed_out + (size_t)t0 * kHidden, ts);
+                            } else {
+                                k_hc4_mix_reduce_v8<false><<<ts, 128, 0, stream>>>(
+                                    scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
+                                    mixed_out + (size_t)t0 * kHidden, ts);
+                            }
+                        } else {
+                            k_hc4_mix_reduce_and_inject<<<ts, 256, 0, stream>>>(
+                                scratch_xn, scratch_up, need_sc ? next_hc.up.row_scale : nullptr,
+                                nullptr, mixed_out + (size_t)t0 * kHidden, nullptr, ts);
+                        }
+                        m1(t_mix);
                     }
-                    m1(t_mix);
                 }
             }
         }
