@@ -6,7 +6,7 @@
 
 # pico-thor-qwen4
 
-面向 **NVIDIA DRIVE Thor**（Blackwell `sm_110a`）从零手写的纯 CUDA C++ / PTX 推理引擎与生产级 HTTP 服务，零 PyTorch / 零 `transformers`，直接加载原始 Hugging Face Safetensors 权重运行 **`Qwen4-35B-A3B-NVFP4` + `FP8 DFlash2`**（100% 零妥协无损 BF16 稀疏索引，最高 **`8 × 262K`** 静态全预分配并发）。
+面向 **NVIDIA DRIVE Thor**（Blackwell `sm_110a`）从零手写的纯 CUDA C++ / PTX 推理引擎与生产级 HTTP 服务，零 PyTorch / 零 `transformers`，直接加载原始 Hugging Face Safetensors 权重运行 **`Qwen4-35B-A3B-NVFP4` + `FP8 DFlash2` + 原生无损 BF16 27L 视觉编码器**（100% 零妥协无损 BF16 稀疏索引，严格遵循 NVFP4 基础上零精度损失原则，最高 **`8 × 262K`** 静态全预分配并发）。
 
 ---
 
@@ -24,15 +24,16 @@
 
 ![pico-thor-qwen4 benchmark overview](assets/benchmarks.png)
 
-### 1. 单流与 4 路并发解码（全采样模式实测，默认 FP8 DFlash2 + LoRA）
+### 1. 单流与 4 路并发解码（全采样模式实测，默认 FP8 DFlash2 + LoRA + 原生视觉）
 
 | 测试场景 | 输出长度 | 关闭思考（`t=0`） | 开启思考（`t=0`） | 生产随机（`temp=1.0, top_k=20, top_p=0.95`） | 校验 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **单流 Code（`code_1x`）** | 320 tok | **`164.3 tok/s`** | **`157.6 tok/s`** | **`126.7 tok/s`** | PASS |
-| **单流散文（`prose_1x`）** | 320 tok | **`81.3 tok/s`** | **`84.6 tok/s`** | **`74.7 tok/s`** | PASS |
-| **单流 JSON（`struct_1x`）** | 320 tok | **`206.6 tok/s`** | **`153.0 tok/s`** | **`152.7 tok/s`** | PASS |
-| **4 路并发 Code（`code_4x`）** | 4×512 / 4×256 | **`254.8 dec`**（`235.9 wall`） | **`230.9 dec`**（`204.8 wall`） | **`229.8 dec`**（`214.7 wall`） | 4/4 PASS |
-| **4 路并发 JSON（`struct_4x`）** | 4×256 tok | **`317.0 dec`**（`289.2 wall`） | **`273.0 dec`**（`243.3 wall`） | **`276.6 dec`**（`233.0 wall`） | 4/4 PASS |
+| **单流 Code（`code_1x`）** | 320 tok | **`161.4 tok/s`** | **`149.1 tok/s`** | **`162.4 tok/s`** | PASS |
+| **单流散文（`prose_1x`）** | 320 tok | **`76.5 tok/s`** | **`78.3 tok/s`** | **`78.2 tok/s`** | PASS |
+| **单流 JSON（`struct_1x`）** | 320 tok | **`216.6 tok/s`** | **`162.0 tok/s`** | **`181.2 tok/s`** | PASS |
+| **4 路并发 Code（`code_4x`）** | 4×512 / 4×256 | **`250.3 dec`**（`231.1 wall`） | **`222.1 dec`**（`203.2 wall`） | **`236.1 dec`**（`207.9 wall`） | 4/4 PASS |
+| **4 路并发散文（`prose_4x`）** | 4×320 tok | **`181.8 dec`**（`171.4 wall`，单路 `46.0`） | — | — | 4/4 PASS |
+| **4 路并发 JSON（`struct_4x`）** | 4×256 tok | **`375.3 dec`**（`338.3 wall`） | **`245.9 dec`**（`217.0 wall`） | **`335.2 dec`**（`296.2 wall`） | 4/4 PASS |
 
 ### 2. 高并发 Code & 真实 Pi Coding Agent 实测（`8×262K` 完全物理隔离）
 
@@ -40,12 +41,12 @@
 
 | 并发数 | 模式 | 聚合 Decode (`tok/s`) | 端到端聚合 Wall (`tok/s`) | 单路中位速度 (`tok/s`) | TTFT p50 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **2 路** | 关闭思考 | **`164.3`** | `136.9` | **`82.2`** | `0.27 s` |
-| **4 路** | 关闭思考 | **`254.8`** | `235.9` | **`64.1`** | `0.26 s` |
-| **6 路** | 关闭思考 | **`252.8`** | `234.1` | **`40.8`** | `0.32 s` |
-| **8 路** | 关闭思考 | **`278.0`** | `257.5` | **`35.0`** | `0.39 s` |
-| **4 / 6 / 8 路** | 开启思考 | **`218.8 / 211.8 / 241.0`** | `205.2 / 202.6 / 229.2` | **`54.3 / 34.9 / 30.0`** | `0.25–0.39 s` |
-| **8 路结构化 JSON** | 关闭思考 (`256 tok`) | **`433.8`** | `386.4` | **`54.6`** | `0.46 s` |
+| **2 路** | 关闭思考 | **`167.3`** | `159.7` | **`83.7`** | `0.19 s` |
+| **4 路** | 关闭思考 | **`245.3`** | `221.3` | **`61.2`** | `0.30 s` |
+| **6 路** | 关闭思考 | **`236.3`** | `214.0` | **`39.0`** | `0.41 s` |
+| **8 路** | 关闭思考 | **`269.1`** | `249.5` | **`33.1`** | `0.52 s` |
+| **4 / 6 / 8 路** | 开启思考 | **`219.1 / 234.5 / 243.5`** | `198.3 / 213.6 / 229.9` | **`53.9 / 37.9 / 30.1`** | `0.27–0.48 s` |
+| **8 路结构化 JSON** | 关闭思考 (`256 tok`) | **`433.6`** | `383.5` | **`53.7`** | `0.45 s` |
 
 **（b）真实 Pi Coding Agent 多轮并发（每路 ~16K 仓库上下文 + 6 个工具定义）**
 
@@ -64,11 +65,11 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 
 | 上下文长度 | 实测 Prompt | 冷 Prefill (`tok/s`) | 冷 TTFT | 关闭思考 Decode | 开启思考 Decode | 捞针校验 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,599 tok` | **`5,682.3 tok/s`** | `4.15 s` | **`77.2 tok/s`** | **`101.4 tok/s`** | `ALPHA-9042-THOR` 命中 |
-| **`34K`** | `34,170 tok` | **`5,373.6 tok/s`** | `6.36 s` | **`75.8 tok/s`** | **`108.8 tok/s`** | 精准命中 |
-| **`136K`** | `136,414 tok` | **`5,145.9 tok/s`** | `26.51 s` | **`76.8 tok/s`** | **`83.5 tok/s`** | 精准命中 |
-| **`205K`** | `204,576 tok` | **`4,961.1 tok/s`** | `41.24 s` | **`60.7 tok/s`** | **`90.6 tok/s`** | 精准命中 |
-| **`256K`** | `256,414 tok` | **`4,825.3 tok/s`** | `53.14 s` | **`67.5 tok/s`** | **`93.1 tok/s`** | `COBALT-7391-ALPHA` 命中 |
+| **`24K`** | `23,656 tok` | **`5,660.7 tok/s`** | `4.18 s` | **`71.9 tok/s`** | **`77.2 tok/s`** | `ALPHA-9042-THOR` 命中 |
+| **`34K`** | `34,196 tok` | **`5,625.7 tok/s`** | `6.08 s` | **`73.2 tok/s`** | **`107.4 tok/s`** | `BRAVO-3819-NANO` 命中 |
+| **`136K`** | `138,702 tok` | **`5,171.7 tok/s`** | `26.82 s` | **`66.4 tok/s`** | **`101.7 tok/s`** | `ZETA-5184-BLACKWELL` 命中 |
+| **`205K`** | `208,000 tok` | **`4,991.1 tok/s`** | `41.67 s` | **`72.6 tok/s`** | **`89.9 tok/s`** | `DELTA-6207-ORIN` 命中 |
+| **`256K`** | `259,031 tok` | **`4,846.4 tok/s`** | `53.45 s` | **`63.7 tok/s`** | **`82.3 tok/s`** | `COBALT-7391-ALPHA` 命中 |
 
 *注：260K 长上下文单流开启 DFlash2 峰值解码达 **`105.7 tok/s`**（纯目标模型 `--no-dflash` 为 **`60.6 tok/s`**）。*
 
@@ -81,25 +82,34 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 | **2 × 146K 纯 Code**（关闭思考） | **`79.2 tok/s`**（TTFT `0.19 s`） | **`97.7 tok/s`**（TTFT `0.41 s`） | **`176.9 tok/s`**（均 `~88.5`/路） | 对比短上下文 2 路（`82.2`/路）**基本零衰减** |
 | **2 × 146K 长文/架构分析**（关闭思考） | **`53.3 tok/s`** | **`48.1 tok/s`** | **`101.4 tok/s`**（均 `~50.7`/路） | QSA Top-512 稀疏 + GDN $O(1)$ 状态 |
 
-### 4. 硬件内存带宽压榨上限（不开 DFlash2 投机解码，Roofline）
+### 4. 硬件内存带宽压榨上限（不开 DFlash2 投机解码，Roofline · 零精度损失）
 
-完全关闭投机解码（`--no-dflash`）时，纯目标解码受限于 Thor 实测 256-bit LPDDR5X 硬件带宽天花板（**`263.2 GB/s`**）。**4 路与 8 路并发已压榨至 `96–98%` 物理带宽极限，纯目标解码基本已到头**：
+完全关闭投机解码（`--no-dflash`）时，纯目标解码受限于 Thor 256-bit LPDDR5X-8533 硬件带宽（理论针脚上限 `273.1 GB/s`，实测单核连续只读极限 **`265.7–268.4 GB/s`**，`591` 个空 CUDA Graph 节点底噪 `0.35 ms`）。本轮通过 **0-ULP GDN `M=4` 延迟写回、HC4 单波次调度（`48/66 regs`）、MoE S1 Tensor Core MMA + 336-CTA 动态队列、PLE 5→2 融合与 28-CTA 并行 argmax**，在不降任何精度前提下将纯解码全面推至硬件物理极限：
 
-| 并发 | 每步必读字节数（权重 + GDN 状态） | `263.2 GB/s` 物理理论上限 | 实测耗时与速度 | 硬件带宽利用率 | 说明 |
+| 并发（`pos=2K`，26L LoRA） | 每步必读字节数（`gdn_M=4` 零损延迟写回） | 物理传输底线 | 实测耗时与速度（CUDA Graph） | 相对 v0.2.1 提升 | 说明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **单流 `B=1`** | **`~3.05 GB`**（稠密/LM `2.35` + 8 活跃专家 `0.57` + GDN `0.13`） | `11.6 ms`（`86.3 tok/s`） | **`13.52 ms`（`74.0 tok/s`）** | **`85.8%`** | `LM Head 99.6%`、`GDN 98%`；余量在 `HC4×80` 与 `MoE T=1` |
-| **4 路 `B=4`** | **`~5.02 GB`**（~30 活跃专家 `2.12` + 稠密/LM `2.40` + 4×GDN `0.50`） | `19.1 ms`（`210 agg`） | **`19.39 ms`（`206 agg`）** | **`98.2%`** | **已达硬件物理带宽极限** |
-| **8 路 `B=8`** | **`~7.29 GB`**（~55 活跃专家 `3.89` + 稠密/LM `2.40` + 8×GDN `1.00`） | `~25.0 ms`（`~320 agg`） | **`25.94 ms`（`308 agg`）** | **`~96–98%`** | **已达硬件物理带宽极限**；更高吞吐由 DFlash2 摊薄实现 |
+| **单流 `B=1`** | **`~3.01 GB`**（GDN `1.09` + MoE `0.73` + LM `0.51` + HC4 `0.35` + QSA `0.31`） | `11.68 ms`（含 `0.35ms` Graph 底噪） | **`12.86 ms`（`77.8 tok/s`）** | **`+4.0%–5.1%`** | Phase 0 `12.67 ms (78.9 tok/s)`，全模型有效带宽 **`~89.5%`** |
+| **4 路 `B=4`** | **`~4.83 GB`**（~30 活跃专家 + 稠密/LM + 4×GDN `M=4`） | `~18.2 ms` | **`18.12 ms`（`220.8 agg`，单路 `55.2`）** | **`+7.2%–9.5%`** | **已达硬件物理带宽极限** |
+| **8 路 `B=8`** | **`~6.91 GB`**（~55 活跃专家 + 稠密/LM + 8×GDN `M=4`） | `~23.0 ms` | **`23.25 ms`（`344.1 agg`，单路 `43.0`）** | **`+11.7%`** | **已达硬件物理带宽极限**；更高单流吞吐由 DFlash2 摊薄实现 |
 
-### 5. 开源标准质量评测与零妥协精度验收
+### 5. 原生 Qwen4-VL 多模态视觉实测（100% 无损 BF16 27L ViT）
+
+引擎默认直接加载原始 Safetensors 中的 **27 层 BF16 Vision Transformer + 2×2 Spatial Merger**（仅占 **`851.8 MiB`** 显存，可通过 `--no-vision` 关闭），支持 3D 交错 M-RoPE、OpenAI `image_url`（base64/data URI）与 Anthropic `image` block 原生接口；视觉注意力已升级为 **Q-tiled cuBLAS BF16 Tensor Core**（大图较标量注意力提速 **`6.6×–7.1×`**）：
+
+| 测试图片（线上 `8×262K` + DFlash2 + LoRA，关闭思考 `t=0`） | 视觉 + 文本总 Token | 端到端首字 TTFT（含 ViT 编码） | 后续流式 Decode | 识别验收 |
+| --- | ---: | ---: | ---: | --- |
+| **`assets/banner.png`**（高分横幅） | `1,879 tok` | **`2.83 s`** | **`107.2 tok/s`** | 精准识别文字与指标 |
+| **`assets/benchmarks.png`**（高分多图仪表盘） | `3,719 tok` | **`12.69 s`** | **`127.3 tok/s`** | 精准读取全部图表数据 |
+
+### 6. 开源标准质量评测与零妥协精度验收
 
 | 评测 / 校验项目 | 实测结果 |
 | --- | --- |
 | **OpenAI HumanEval 全套 164 题实跑单测**（关闭思考, `temp=0.0`, FP8 DFlash2 + LoRA） | **`154 / 164 = 93.90% Pass@1`**，单流均速 **`210.7 tok/s`** |
 | **GSM8K 100 题数学推理**（关闭思考, `temp=0.0`, FP8 DFlash2 + LoRA） | **`98 / 100 = 98.0% Exact Match`**，单流均速 **`164.7 tok/s`** |
 | **QSA 稀疏索引 Top-512 召回率**（无条件纯 BF16，零有损近似） | **`100.00%`（512/512）**；`tcgen05` Flash-Sparse-4 V4 全 FP32 TMEM 累加（`max_err = 0.00073`） |
-| **`--test-kernels`**（58 项 `sm_110a` PTX / `tcgen05` / MMA / WY / QSA / NVFP4 单测） | **58/58 全过**，0 编译警告，0 寄存器溢出 |
-| **`--test-parity`**（贪心 DFlash2 开 vs 关）与 **`--test-batch4`**（`blk=8`） | **100% 位级一致**（11/11 单流，4/4 并发槽位与单流逐位一致） |
+| **`--test-kernels`**（63 项 `sm_110a` PTX / `tcgen05` / MMA / WY / QSA / NVFP4 / 5 项视觉 ViT 单测） | **63/63 全过**，0 编译警告，0 寄存器溢出 |
+| **`--test-parity`**（贪心 DFlash2 开 vs 关）与 **`--test-batch4`**（`blk=8`） | **100% 位级一致**（4/4 并发槽位与单流逐位一致，`130.3 agg`；GDN `M=4` 与 `M=1` 全 4 路×128 tok 0-ULP 逐位一致） |
 | **`--test-prefix-cache`**（7 项：含跨槽 D2D 克隆与三级驱逐保护） | **7/7 全过**，`max_logit_diff = 0.000000`，`cos = 1.00000000` |
 | **20.9K 多轮前缀缓存 TTFT** | 直连 `5.44 s → 0.177 s`（**`30.7×`**）；经网关 `4,847 ms → 98 ms`（**`49.5×`**） |
 | **Claude Code 多小时真实编程负载**（`112K–173K` 长上下文，300+ 轮） | 缓存命中率 **`96.8%–99.2%`** · `pf_p50 = 356–574 ms` · `/health 8 ms` · `0` nvmap/OOM 报错 |
@@ -114,7 +124,7 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **轻量单路** | `1 × 262,144` | **`16384`** | `32.00 GiB` | `~23.6 GiB` | `~8.4 GiB` | `2048`（默认） | `~23 GiB` |
 | **默认推荐（生产首选）** | **`4 × 262,144`**（`1.05M` 总位置） | **`21760`** | **`42.50 GiB`** | **`~32.85 GiB`**（`2 Tip + 4 Anchor`） | **`~7.8 GiB`** | `2048`（默认） | **`~13.0 GiB`** |
-| **满载高并发（2M+ 上下文）** | **`8 × 262,144`**（`2.10M` 总位置） | **`24576`** | **`48.00 GiB`** | **`~45.19 GiB`**（自动 `1 Tip + 1 Anchor`） | **`2.81 GiB`** | **`1024`**（强烈建议） | **`~6.1 GiB`** |
+| **满载高并发（2M+ 上下文）** | **`8 × 262,144`**（`2.10M` 总位置） | **`24576`** | **`48.00 GiB`** | **`~46.11 GiB`**（含 852 MiB 视觉，`1 Tip + 1 Anchor`） | **`1.89 GiB`**（关视觉 `2.81 GiB`） | **`1024`**（强烈建议） | **`~5.7 GiB`** |
 
 ```bash
 # 一键应用 HugePages（默认 4×262K 填 21760；8×262K 填 24576）
@@ -132,7 +142,7 @@ cat /proc/sys/vm/nr_hugepages && free -h
 
 - **硬件**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，64 GiB 统一内存）
 - **编译链**：CUDA 12.8+ / 13.x（支持 `sm_110a`）、`g++`（C++20 + OpenMP）
-- **Python**：仅需 `tiktoken`（零 PyTorch / 零 `transformers`）：
+- **Python**：纯文本仅需 `tiktoken`，启用图片多模态输入需 `Pillow` 与 `numpy`（零 PyTorch / 零 `transformers`）：
 
 ```bash
 pip install -r requirements.txt
@@ -154,7 +164,7 @@ huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA --local-di
 ```bash
 make -j$(nproc)
 
-# 58 项内核自测 + DFlash2 100% 贪心逐位一致验证
+# 63 项内核自测（含 5 项视觉 ViT 单测）+ DFlash2 100% 贪心逐位一致验证
 ./build/pico-qwen4 --test-kernels
 ./build/pico-qwen4 --model models/Qwen4-35B-A3B-NVFP4 --dflash2 models/Qwen4-35B-A3B-Dflash2 \
   --dense-dtype fp8 --kv-dtype fp8 --test-parity --max-tokens 128
@@ -194,11 +204,12 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 
 ## 核心架构与工程设计
 
-- **硬件与默认配置**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，14 SMs @ 1.53 GHz，24 MiB L2，228 KiB SMEM/SM，512 TMEM cols，实测 256-bit LPDDR5X **`263.2 GB/s`**），`--dense-dtype fp8 --kv-dtype fp8`，默认 **FP8 DFlash2 + 共享 FP8 `lm_head`**（`PICO_DF2_NVFP4=0`，零额外量化、省 `170 MiB` 显存）。
+- **硬件与默认配置**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，14 SMs @ 1.53 GHz，24 MiB L2，228 KiB SMEM/SM，512 TMEM cols，实测 256-bit LPDDR5X 连续只读 **`265.7–268.4 GB/s`**），`--dense-dtype fp8 --kv-dtype fp8`，默认 **FP8 DFlash2 + 共享 FP8 `lm_head`** + **无损 BF16 27L ViT**（`--no-vision` 可关）。
+- **原生多模态视觉编码器（`src/kernels/vision.{cuh,cu}`, `server.py`）**：27 层 BF16 ViT + 2×2 Spatial Merger + 3D 交错 M-RoPE + Q-tiled cuBLAS BF16 Tensor Core 视觉注意力（大图提速 `6.6×–7.1×`），支持 `VREQ` 零拷贝视觉 IPC 与 OpenAI/Anthropic 图片接口。
 - **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：全 FP32 TMEM 累加、零哈希零排序直接 Union 构建、无条件 100% 位级精确 BF16 262K 稀疏索引，260K 解码采用 256-bit `v8` MMA 评分核与无分歧基数 Top-512 选择器。
-- **4 流 L2 常驻 `tcgen05` NVFP4 MoE + `v8` 融合解码（`src/kernels/moe_nvfp4.cu`）**：Prefill 4 流并发 NVFP4 + 重叠共享专家；Decode/Verify（`T=1..64`）单 CTA 融合 TopK8+Count+Prefix+Scatter、原生 256-bit `v8` GateUp 与零原子确定性树状规约；`cuBLASLt` `tcgen05` FP8 下探至 `M>=48`。
+- **4 流 L2 常驻 `tcgen05` NVFP4 MoE + 单波次 HC4 + `v8` 融合解码（`src/kernels/moe_nvfp4.cu`, `hc4.cu`, `ple.cu`, `dense.cu`）**：Prefill 4 流并发 NVFP4；Decode/Verify（`T=1..64`）单 CTA 融合路由、配对 `ue4m3x4` 解码、`S1` Tensor Core MMA、`336-CTA` 动态专家队列、HC4 单波次调度（`48/66 regs`）、PLE 5→2 融合与 28-CTA 并行 argmax。
 - **用户态 2-Way PLE 缓存 + 真异步 Layer-0 重叠预取（`src/safetensors.cpp`, `src/engine.cu`）**：Layer-1 巨型 PLE n-gram 表通过 `O_DIRECT` + 4 KiB 页合并回填实现 **0 显存占用**，与 GPU Layer-0 并行隐藏 NVMe I/O。
-- **精确 FP32 GDN & 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 持久 Chunk-64 Prefill；`B=1..8` 全槽位静态拆分 CUDA Graph、`B=1..8` 自适应 DFlash2 步长、GPU 精确 Radix Top-K 与惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ` 零拷贝二进制 IPC、4s SSE 心跳与秒级断连取消。
+- **精确 FP32 GDN（0-ULP `M=4` 延迟写回）& 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` 状态延迟写回 + 持久 Chunk-64 Prefill；`B=1..8` 全槽位静态拆分 CUDA Graph、`B=1..8` 自适应 DFlash2 步长、GPU 精确 Radix Top-K 与惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ`/`VREQ` 零拷贝二进制 IPC、4s SSE 心跳与秒级断连取消。
 
 ---
 
@@ -216,16 +227,17 @@ pico-thor-qwen4/
 │   ├── common.cuh             # Qwen4-35B-A3B & DFlash2 常量、sm_110a PTX 工具函数
 │   ├── safetensors.{hpp,cpp}  # HF safetensors 直读索引 + O_DIRECT 2-way PLE 缓存
 │   ├── weights.{cuh,cu}       # 异步权重加载 + 动态 FP8/NVFP4 缩放重排 + 正交 LoRA
-│   ├── engine.{cuh,cu}        # 静态 CUDA Graph、跨槽前缀缓存、连续批处理、58 项自测
-│   ├── main.cu                # CLI、--bench、--profile、自测与 BREQ Unix IPC 守护进程
+│   ├── engine.{cuh,cu}        # 静态 CUDA Graph、跨槽前缀缓存、连续批处理、63 项自测
+│   ├── main.cu                # CLI、--bench、--profile、自测与 BREQ/VREQ Unix IPC 守护进程
 │   └── kernels/
-│       ├── dense.{cuh,cu}     # 256-bit v8 FP8 GEMV、inline MMA、tcgen05 cuBLASLt、GPU Radix Top-K/Penalties
-│       ├── hc4.{cuh,cu}       # 4-stream Hyper-Connection 融合核 + 秩-2 正交投影
-│       ├── ple.{cuh,cu}       # Layer-1 Per-Layer N-gram Embedding + 空洞卷积
-│       ├── gdn.{cuh,cu}       # Gated DeltaNet：v8 T=1、FP32 WY-8、持久 Chunk-64 Prefill
+│       ├── dense.{cuh,cu}     # 256-bit v8 FP8 GEMV、inline MMA、tcgen05 cuBLASLt、28-CTA argmax、GPU Radix Top-K
+│       ├── hc4.{cuh,cu}       # 4-stream Hyper-Connection 单波次融合核 + 秩-2 正交投影
+│       ├── ple.{cuh,cu}       # Layer-1 Per-Layer N-gram Embedding + 5→2 融合空洞卷积
+│       ├── gdn.{cuh,cu}       # Gated DeltaNet：0-ULP M=4 延迟写回、FP32 WY-8、持久 Chunk-64 Prefill
 │       ├── qsa.{cuh,cu}       # Blackwell tcgen05 Flash-Sparse-4 V4 + 100% 精确 BF16 262K 索引器
-│       ├── moe_nvfp4.{cuh,cu} # 256E top-8 NVFP4 MoE（单 CTA 融合路由 + v8 解码 + 4-stream tcgen05）
-│       └── dflash2.{cuh,cu}   # 5 层 FP8 DFlash2 草稿器 + Split-14 注意力 + CandidateSelector
+│       ├── moe_nvfp4.{cuh,cu} # 256E top-8 NVFP4 MoE（单 CTA 融合路由 + S1 MMA + 336-CTA 动态队列 + 4-stream tcgen05）
+│       ├── dflash2.{cuh,cu}   # 5 层 FP8 DFlash2 草稿器 + Split-14 注意力 + CandidateSelector
+│       └── vision.{cuh,cu}    # 27 层 BF16 Qwen4-VL ViT + 2×2 Merger + Q-tiled cuBLAS Tensor Core 注意力 + 3D M-RoPE
 ├── server.py                  # OpenAI（Chat/Responses）& Anthropic 异步 HTTP 服务
 ├── serve-qwen4.sh             # 双进程看护脚本（pico-qwen4 + server.py, wait -n）
 ├── ensure_hugepages.sh        # Thor HugePages 内存页与 journald 上限启动守卫
@@ -238,8 +250,9 @@ pico-thor-qwen4/
 
 ## 持续优化与规划（Roadmap / TODO）
 
-- [ ] **调研 [`Piggy12/Qwen4-35B-A3B-dmtp`](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)**（尚未开始研究）：后续将评估该 DMTP 方案在 Thor 平台上的推理速度、投机接受率与可用性收益。
-- [ ] **调研 [`0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B`](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B)**（尚未开始研究）：后续将评估该 Loop4-HC 架构变体在推理速度、上下文质量与端侧可用性方面的适配可行性。
+- [ ] **调研 [`Piggy12/Qwen4-35B-A3B-dmtp`](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)**（原生 MTP 锚定首 token + DFlash2 协同草稿）：已确认板端 `Qwen4-35B-A3B-NVFP4` 自带完整 `mtp.*` 权重，后续评估其对接受长度与端到端速度的增益。
+- [ ] **调研 DFlash2 + DDTree 紧凑树式验证**（Issue `#3`）：评估面向 Thor GDN/MoE 带宽特点的紧凑分支验证收益。
+- [ ] **调研 [`0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B`](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B)**（潜在空间循环深度推理适配器）：评估其对推理质量与延迟的权衡。
 - [ ] **`8 × 262K` 高并发长稳压测与多槽动态调度进一步打磨**。
 
 ---
