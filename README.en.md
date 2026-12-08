@@ -65,13 +65,13 @@ Turn 1 validates 100% tool calling (`4/4`, `6/6`, `8/8`); Turn 2 hits **`99.1%�
 
 | Context Tier | Prompt Tokens | Cold Prefill (`tok/s`) | Cold TTFT | No-Thinking Decode | Thinking Decode | Needle Check |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,543 tok` | **`5,980.3 tok/s`** | `3.94 s` | **`65.0 tok/s`** | **`76.9 tok/s`** | `ALPHA-9042-THOR` exact |
-| **`34K`** | `33,981 tok` | **`5,970.9 tok/s`** | `5.69 s` | **`71.2 tok/s`** | **`70.2 tok/s`** | `BRAVO-3819-NANO` exact |
-| **`136K`** | `137,857 tok` | **`5,441.5 tok/s`** | `25.33 s` | **`62.3 tok/s`** | **`103.3 tok/s`** | `ZETA-5184-BLACKWELL` exact |
-| **`205K`** | `206,730 tok` | **`5,234.7 tok/s`** | `39.49 s` | **`62.1 tok/s`** | **`95.2 tok/s`** | `DELTA-6207-ORIN` exact |
-| **`256K`** | `257,424 tok` | **`5,093.2 tok/s`** | `50.54 s` | **`57.7 tok/s`** | **`89.6 tok/s`** | `COBALT-7391-ALPHA` exact |
+| **`24K`** | `23,470 tok` | **`6,715.1 tok/s`** | **`3.50 s`** | **`65.0 tok/s`** | **`76.9 tok/s`** | `ZEK-578112` exact |
+| **`34K`** | `33,854 tok` | **`6,723.1 tok/s`** | **`5.04 s`** | **`71.2 tok/s`** | **`70.2 tok/s`** | `ZEK-806344` exact |
+| **`136K`** | `139,089 tok` | **`6,137.3 tok/s`** | **`22.66 s`** | **`62.3 tok/s`** | **`103.3 tok/s`** | `ZEK-874723` exact |
+| **`205K`** | `209,169 tok` | **`5,888.4 tok/s`** | **`35.52 s`** | **`62.1 tok/s`** | **`95.2 tok/s`** | `ZEK-423156` exact |
+| **`256K`** | `260,709 tok` | **`5,740.4 tok/s`** | **`45.42 s`** | **`57.7 tok/s`** | **`89.6 tok/s`** | `ZEK-136851` exact |
 
-*Note: Table above is end-to-end live HTTP (incl. tokenization, IPC, and first-token decode). Pure GPU prefill (`--profile`, `T=2048`) reaches **`2K: 6,438 tok/s` (`318.1 ms`) · `24K: 6,353 tok/s` (`322.4 ms`) · `128K: 5,909 tok/s` (`346.6 ms`) · `256K: 5,486 tok/s` (`373.3 ms`)**. At 260K context, peak solo decode with DFlash2 reaches **`105.7 tok/s`** (pure target `--no-dflash`: **`60.6 tok/s`**).*
+*Note: Table above is end-to-end live HTTP (incl. tokenization, IPC, and first-token decode; with Thinking ON: `24K` `6,670.1 tok/s / 3.52 s`, `256K` `5,712.2 tok/s / 45.64 s`, 7/7 needle exact). Wave 2 delivers **`+12.3%–12.8%`** additional cold-prefill speedup over Wave 1 (`256K` TTFT `53.45 s → 50.54 s → 45.42 s`). At 260K context, peak solo decode with DFlash2 reaches **`105.7 tok/s`** (pure target `--no-dflash`: **`60.6 tok/s`**).*
 
 **(b) True 100% Overlapped `2 × 146K` (>128K) Concurrent Decode**
 
