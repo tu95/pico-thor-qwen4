@@ -88,15 +88,48 @@ Both slots load distinct ~146K repository contexts first (cold prefill **`6,190.
 | **2 × 146K Pure Code** (No-Thinking) | **`75.2 tok/s`** | **`113.5 tok/s`** | **`188.7 tok/s`** (`~94.4`/slot) | Near-zero drop vs short-context 2-way (`104.3`/slot) |
 | **2 × 146K Prose / Analysis** (No-Thinking) | **`39.9 tok/s`** | **`42.7 tok/s`** | **`82.5 tok/s`** (`~41.3`/slot) | QSA Top-512 sparse + $O(1)$ GDN state |
 
-### 4. Hardware Memory-Bandwidth Roofline (Pure Decode Without Speculative Decoding · Zero Precision Loss)
+### 4. Hardware Roofline Ceilings & Utilization Rates (Decode + Prefill · Strict Zero Precision Loss)
 
-Without speculative decoding (`--no-dflash`), decoding is bounded by Thor's 256-bit LPDDR5X-8533 memory bus (`273.1 GB/s` raw pin limit; **`265.7–268.4 GB/s`** measured streaming read peak; `0.35 ms` floor for `591` empty CUDA Graph node transitions). With **0-ULP deferred GDN `M=4` state writeback, single-wave HC4 (`48/66 regs`), MoE S1 Tensor Core MMA + 336-CTA dynamic queue, 5→2 fused PLE, and 28-CTA parallel argmax**, pure decode reaches the physical silicon wall across all batch sizes:
+> **Roofline Utilization Rate Definition**: `Utilization Rate = Physical Hardware Floor Time / Measured Engine Time × 100%` (closer to `100%` means closer to the physical silicon ceiling). All bounds are computed from the exact **NVIDIA DRIVE Thor-U (`p3960-0010`, `14 SMs @ 1.530 GHz`, `24 MiB L2`, `256-bit LPDDR5X-8533`)** silicon limits:
+> - **Memory Bandwidth Ceiling**: **`273.1 GB/s`** theoretical pin limit · **`266.0 GB/s`** measured streaming read peak (`265.7–268.4 GB/s`) · **`0.35 ms`** empty floor for `591` CUDA Graph node transitions.
+> - **Blackwell `sm_110a` 5th-Gen Tensor Core Dense Peaks** (`14 SMs × 1.530 GHz`): **BF16 `175.5 TFLOPS`** (ridge `660 FLOPs/Byte`) · **FP8 `351.0 TFLOPS`** (ridge `1,319 FLOPs/Byte`) · **NVFP4 `701.9 TFLOPS`** (ridge **`2,639 FLOPs/Byte`**; 2:4 sparse `1,403.8 TFLOPS`).
 
-| Concurrency (`pos=2K`, 26L LoRA) | Bytes / Step (`gdn_M=4`) | Physical Transfer Floor | Measured (CUDA Graph) | Gain vs v0.2.1 | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| **`B=1` Solo** | **`~3.01 GB`** (GDN `1.09` + MoE `0.73` + LM `0.51` + HC4 `0.35` + QSA `0.31`) | `11.68 ms` (incl. `0.35ms` graph floor) | **`12.87 ms` (`77.7 tok/s`)** | **`+4.0%–5.1%`** | Phase 0 `12.69 ms (78.8 tok/s)`, **`~89.5%`** peak DRAM BW |
-| **`B=4` Concurrent** | **`~4.83 GB`** (~30 experts + dense/LM + 4×GDN `M=4`) | `~18.2 ms` | **`18.12 ms` (`220.8 agg`, `55.2`/slot)** | **`+7.2%–9.5%`** | **At hardware bandwidth ceiling** |
-| **`B=8` Concurrent** | **`~6.91 GB`** (~55 experts + dense/LM + 8×GDN `M=4`) | `~23.0 ms` | **`23.24 ms` (`344.2 agg`, `43.0`/slot)** | **`+11.7%`** | **At hardware bandwidth ceiling**; higher solo speed via DFlash2 |
+#### (a) Pure Decode Hardware Memory-Bandwidth Roofline & Utilization Rate (`--no-dflash`, 26L LoRA, `pos=2K`)
+
+With **native 256-bit `ld/st.global.v8.u32`, 0-ULP deferred GDN `M=4` state writeback, single-wave HC4 (`48/66 regs`), MoE S1 Tensor Core MMA + 336-CTA dynamic queue, 5→2 fused PLE, and 28-CTA parallel argmax**, pure target decode hits the physical LPDDR5X wall across all batch sizes with **zero precision loss**:
+
+| Workload (CUDA Graph / Eager) | Mandatory Traffic / Step (`gdn_M=4`) | Physical Transfer Floor (`266 GB/s` / incl. Graph) | Measured Time & Speed | Effective BW | **Roofline Utilization Rate** (vs Measured BW / `273.1 GB/s` Pin) | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **LM Head Standalone (FP8 `248K×2K`)** | `0.509 GB` | `1.91 ms` (pin `1.86 ms`) | **`1.94 ms`** | **`262.4 GB/s`** | **`98.5%`** (pin `96.0%`) | **At physical silicon wall** |
+| **`B=1` Solo (CUDA Graph)** | `~3.01 GB` | `11.32 ms` (`+0.35ms` Graph = **`11.67 ms`**) | **`12.87 ms`** (`77.7 tok/s`, Ph0 `12.69 ms`) | **`233.9 GB/s`** (Ph0 `237.2`) | **`90.7%`** (Ph0 **`92.0%`** · pin `85.6% / 86.9%`) | **Near physical ceiling** |
+| **Speculative Verify `VERIFY_T8` (`1×8`)** | `~5.46 GB` | `20.53 ms` (pin `19.99 ms`) | **`21.74 ms`** (`368 tok/s`) | **`251.1 GB/s`** | **`94.4%`** (pin `92.0%`) | **At physical silicon wall** |
+| **`B=4` Concurrent (CUDA Graph)** | `~4.70 GB` (~28 active experts) | `17.67 ms` (`+0.35ms` Graph = **`18.02 ms`**) | **`18.12 ms`** (`220.8 agg`, `55.2`/slot) | **`259.4 GB/s`** | **`97.5%`** (incl. Graph **`99.4%`** · pin `95.0%`) | **At physical silicon wall** |
+| **`B=8` Concurrent (CUDA Graph)** | `~6.25 GB` (~44 active experts, w/ L2 reuse) | `~22.0–22.8 ms` (incl. Graph floor) | **`23.24 ms`** (`344.2 agg`, `43.0`/slot) | **`~260+ GB/s`** | **`~95%–98%`** | **At physical silicon wall**; higher solo speed via DFlash2 |
+
+#### (b) Prefill Component & Whole-Engine Hardware Roofline & Utilization Rate (`--profile`, `8×262K`, 26L LoRA, `v0.3.0`)
+
+Because Thor-U's NVFP4 ridge point is **`2,639 FLOPs/Byte`**, even at `T=4096` prefill simply streaming all 40 layers × 256 NVFP4 experts once from LPDDR5X costs **`18.29 GB / 266 GB/s = 68.7 ms`** (while pure NVFP4 Tensor Core compute takes only `14.7 ms`). Prefill remains predominantly **memory-bandwidth bound**:
+
+| Prefill Component / Stage | Primary Bound | Measured (`--profile`) | Strict Physical Floor (`266 GB/s` / Dense TC) | **Roofline Utilization Rate** | Status & Remaining Zero-Loss Headroom |
+| --- | --- | ---: | ---: | ---: | --- |
+| **LM Head** (last token FP8) | Memory BW | **`1.98 ms`** | `1.91 ms` | **`96.5%`** | **At physical silicon wall** |
+| **MoE40 (`T=2048`, Mode 9)** | Memory BW (`18.29 GB` W + `4.1 GB` act) | **`92.76 ms`** | `84.2 ms` (weights-only `68.7 ms`, compute `7.3 ms`) | **`90.8%`** | **Near physical wall** (`cuBLAS 13.11` Grouped + small-expert `tcgen05`) |
+| **MoE40 (`T=4096`, Mode 9)** | Memory BW (W + act + large-expert `gu_buf`) | **`152.56 ms`** | `99.7 ms` (zero-spill ideal) / `~114 ms` (chunked GEMM) | **`65.3%`** (`~75%` practical) | Large experts (`c>48`) spill BF16 `gu_buf`; native fused `tcgen05` SwiGLU could save `~25–35 ms` |
+| **Dense FP8 Large GEMMs** (`qkv_4k` / `out_2k`) | Compute / Writeback Ridge | **`23.89 / 5.44 ms`** | `~15.7 / 3.9 ms` (compute only) | **`65.6%–72.0%`** (`~90%+` at ridge) | `v0.3.0` boot-time FP8 autotuner eliminates 13.11 regressions (`230–253 TFLOPS`) |
+| **HC4 ×80 (`T=4096`, Mode 17)** | Memory BW (`hyper [4K, 8192] BF16 = 67 MiB`) | **`135.74 ms`** | `55.0 ms` (1-pass ideal) / `95.4 ms` (2-pass Mode 17) | **`40.5%`** (2-pass **`70.3%`**) | 4× wide residual exceeds 24 MiB L2 by ~3×; tighter L2-resident FP8 tiling could save `~30–45 ms` |
+| **GDN30 (`T=4096`, Chunk-64 WY)** | L2 / Memory + Serial Recurrence | **`160.21 ms`** | `46.2 ms` (FP8 proj `23.5 ms` + WY stream `22.7 ms`) | **`28.8%`** (proj `~62%`) | **Largest remaining prefill headroom**: `macro_chunks=8` (`~37 MiB > 24 MiB L2`) + 32-head tail wave on 14 SMs; deeper fusion could save `~40–60 ms` |
+| **QSA10 (`T=4096`, `24K → 256K`)** | Union KV Read + Exact BF16 Indexer Sort | **`93.79 → 170.00 ms`** | `22.1 → 36.3 ms` (ideal Top-2048 + idx GEMM) | **`23.5% → 21.3%`** (`~50–60%` union-adj.) | G=16 union inflates KV reads + 256K exact BF16 indexer scans 2.68B scores (zero-loss rule forbids lossy FP8 indexing); `~20–30 ms` scheduling/sort headroom |
+| **Full Engine `PREFILL_24K` (`T=2048`)** | Mixed | **`288.78 ms` (`7,092 tok/s`)** | `152.4 ms` (`13,438 tok/s`) · 2-pass `172.6 ms` | **`52.8%`** (2-pass **`59.8%`**) | `MoE40` already at `90.8%` |
+| **Full Engine `PREFILL_4K_24K` (`T=4096`)** | Mixed | **`549.60 ms` (`7,453 tok/s`)** | `228.9 ms` (`17,894 tok/s`) · 2-pass `269.3 ms` | **`41.6%`** (2-pass **`49.0%`**) | Practical engineering ceiling `~9.5–11K tok/s` (**`~70%–78%`** realized) |
+| **Full Engine `PREFILL_4K_128K` (`T=4096`)** | Mixed | **`578.55 ms` (`7,080 tok/s`)** | `235.3 ms` (`17,408 tok/s`) · 2-pass `275.7 ms` | **`40.7%`** (2-pass **`47.7%`**) | Flat long-context scaling |
+| **Full Engine `PREFILL_4K_256K` (`T=4096`)** | Mixed | **`625.83 ms` (`6,545 tok/s`)** | `243.1 ms` (`16,849 tok/s`) · 2-pass `283.5 ms` | **`38.8%`** (2-pass **`45.3%`**) | Sustains `6,545 tok/s` at 256K with 100% exact BF16 indexing |
+
+#### (c) Summary of `v0.3.0` Zero-Loss Optimizations
+
+1. **`cuBLAS 13.11.0.59` Hybrid Grouped NVFP4 MoE (Mode 9)**: Automatically activates when `cublasLtGetVersion() >= 130400` — native `sm_110a` grouped `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` for small experts (overlapped with Shared Expert) + zero-sync chunked `cuBLAS 13.11` Grouped NVFP4 GEMM for large experts (`T<3072 -> K=2, st=1, th=56`; `T>=3072 -> K=8, st=2, th=48`). Cuts standalone MoE from `133.38 → 126.05 ms` (`+5.8%`) at `T=2048` and `188.14 → 184.63 ms` (`+1.9%`) at `T=4096`, with automatic Mode 5 fallback on CUDA 13.2.
+2. **One-Time Boot-Time FP8 Heuristic Autotuner (~70 ms)**: Benchmarks `cublasLt` FP8 heuristic candidates once at startup (`get_fp8_plan` / `lt_warmup_prefill_plans`) to eliminate datacenter-tile regressions on Thor's 14 SMs (`qkv_4k 28.07 → 23.89 ms`, `pleK_4k 16.50 → 14.36 ms`, `out_2k 7.28 → 5.44 ms`).
+3. **Cumulative Zero-Loss Engine Stack (Round 4 Decode + Prefill Waves 1 & 2)**: 0-ULP deferred GDN `M=4` writeback, HC4 Mode 17 8-warp 512-TMEM fusion, QSA 2-CTA/SM 5-warp 2D-TMA exact BF16 indexing, GDN fused `conv_prep_16hk` + 2-CTA/SM `tcgen05` Chunk-64, unified `B=1..8` split static CUDA Graphs, and native lossless BF16 27L Qwen4-VL Vision Encoder.
+4. **Self-Contained Offline CUDA 13 + `cuBLAS 13.11` Runtime & Embedded Relative `RPATH`**: `Makefile` auto-detects `./cuda13/` and embeds `DT_RPATH` (`$ORIGIN/../cuda13/...`), paired with GitHub Release `v0.3.0` + `./scripts/setup_cuda13_thor.sh` so even a stock CUDA 12.x DRIVE OS Thor car unit runs at full `v0.3.0` speed with zero OS/driver changes, no `nvcc`/`g++`, and zero `LD_LIBRARY_PATH` setup.
 
 ### 5. Native Qwen4-VL Multimodal Vision (100% Lossless BF16 27L ViT)
 
