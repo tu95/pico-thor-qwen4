@@ -26,10 +26,12 @@ void gdn_forward(cublasHandle_t cublas,
                  __nv_bfloat16* scratch_out_v,    // [T, 4096]
                  __nv_bfloat16* fp8_scratch,      // >= 32 MiB if FP8 && T > 8
                  void*          chunk_scratch,    // >= 112 MiB if T >= 64
-                 const GdnVerifyTrace* trace_out, // non-null when update_state == false
+                 const GdnVerifyTrace* trace_out, // non-null when update_state == false or deferred S writeback
                  int T,
                  bool update_state,
-                 cudaStream_t stream);
+                 cudaStream_t stream,
+                 bool defer_write = false,
+                 const int32_t* d_gdn_pending = nullptr);
 
 void gdn_forward_batch(cublasHandle_t cublas,
                        const GdnWeights& w,
@@ -66,7 +68,14 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
                             void*          wy8_scratch,         // >= B * 392 KiB (e.g. ws_shared_big_)
                             int B, int blk,
                             bool update_state,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            bool defer_write = false);
+
+// Flush deferred GDN S_state updates (n_pending in 1..7) from trace without touching conv_state!
+void gdn_flush_deferred_state(float* S_state,
+                              const GdnVerifyTrace& trace,
+                              int n_pending,
+                              cudaStream_t stream);
 
 // Async post-verify commit for a single GDN layer (256-bit v8.u32 S_state!)
 void gdn_commit_state(float* S_state,                 // [32, 128, 128] FP32

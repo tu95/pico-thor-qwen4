@@ -43,7 +43,8 @@ void moe_forward(cublasHandle_t cublas,
                  __nv_bfloat16* fp8_scratch,  // >= 52 MiB if FP8 && T > 8
                  void*          shared_big_ws,// >= 128 MiB if T >= 64
                  int T,
-                 cudaStream_t stream);
+                 cudaStream_t stream,
+                 bool defer_combine_m1 = false);
 
 // Unit-test helper: compare Blackwell tcgen05 NVFP4 Prefill vs legacy mma_f16 NVFP4 reference!
 void moe_test_nvfp4_compare(const MoeWeights& w,

@@ -38,10 +38,12 @@ all: dirs $(TARGET)
 dirs:
 	@mkdir -p $(BUILD_DIR)/kernels
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cu | dirs
+HDRS := $(wildcard $(SRC_DIR)/*.cuh $(SRC_DIR)/*.hpp $(SRC_DIR)/kernels/*.cuh)
+
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cu $(HDRS) | dirs
 	$(NVCC) $(NVFLAGS) -I$(SRC_DIR) -c $< -o $@
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | dirs
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp $(HDRS) | dirs
 	$(CXX) $(CXXFLAGS) -fopenmp -I$(SRC_DIR) -c $< -o $@
 
 $(TARGET): $(OBJS)

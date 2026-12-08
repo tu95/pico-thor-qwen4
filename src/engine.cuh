@@ -113,6 +113,7 @@ struct SlotState {
     int  slot_id = 0;
     bool in_use = false;
     int  seq_len = 0;
+    int  gdn_pending = 0; // deferred GDN S_state steps pending in Engine::gdn_traces_[slot_id]
     int32_t pending_token = -1;
     int32_t prev_tokens[2] = {kEosTokenId, kEosTokenId}; // last 2 committed tokens for PLE n-gram
     int32_t mrope_delta = 0;                             // Qwen4-VL M-RoPE offset for decode/verify (0 for pure text)
@@ -307,12 +308,15 @@ private:
                                  bool logits_last_only,
                                  const int32_t* d_pos_start,
                                  bool run_argmax,
-                                 const int32_t* d_rope_delta = nullptr);
+                                 const int32_t* d_rope_delta = nullptr,
+                                 bool defer_gdn = false,
+                                 const int32_t* d_gdn_pending = nullptr);
 
     // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..4, any slot permutation!)
     void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const;
-    void forward_target_batch_l0_body(int B, int blk, bool update_state);
-    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy);
+    void flush_gdn_deferred(SlotState& slot, cudaStream_t stream);
+    void forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn = false);
+    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy, bool defer_gdn = false);
     void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
                                    int blk, bool update_state, bool all_greedy);
     void launch_df2_draft_batch_graph(int B, int blk);
@@ -361,14 +365,16 @@ private:
     // Static CUDA Graphs per slot (legacy solo [slot][greedy])
     cudaGraphExec_t graph_verify8_[kMaxSlots][2]   = {};
     cudaGraphExec_t graph_decode1_[kMaxSlots][2]   = {};
+    cudaGraphExec_t graph_decode1_defer_[kMaxSlots][2] = {};
     cudaGraphExec_t graph_df2_draft_[kMaxSlots][2] = {};
     GpuBuf          d_step_meta_;
     StepMeta*       h_step_meta_ = nullptr;
 
     // Unified Split Static CUDA Graphs for B = 1..kMaxSlots across ANY slot permutation!
     // blk_idx: 0->blk=1, 1->blk=4, 2->blk=6, 3->blk=8; draft_idx: 0->blk=4, 1->blk=6, 2->blk=8
-    cudaGraphExec_t graph_fwd_l0_[kMaxSlots][4][2]        = {}; // [B-1][blk_idx][update_state]
-    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][2][2]  = {}; // [B-1][blk_idx][update_state][all_greedy]
+    // ui: 0=!update_state, 1=update_state(write S), 2=update_state(defer S writeback, blk=1 only)
+    cudaGraphExec_t graph_fwd_l0_[kMaxSlots][4][3]        = {}; // [B-1][blk_idx][ui]
+    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][3][2]  = {}; // [B-1][blk_idx][ui][all_greedy]
     cudaGraphExec_t graph_df2_batch_[kMaxSlots][3]        = {}; // [B-1][draft_idx]
     cudaGraphExec_t graph_commit_batch_[kMaxSlots][3]     = {}; // [B-1][draft_idx]
     GpuBuf          d_batch_meta_;       // stream_main_ metadata (verify / decode1 / draft)

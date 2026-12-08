@@ -96,6 +96,12 @@ bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
 
 // Fast fused 3-way & 4-way FP8 small-M (M <= 32) parallel projections sharing the exact same X[M, K]!
 // Eliminates small-matrix launch & wave-tail overhead (e.g. QSA q+k+v+iqk = 1232=88*14 CTAs exact waves!).
+bool dense_linear_2way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
+                              const DenseMat& W1, __nv_bfloat16* Y1,
+                              const __nv_bfloat16* X,
+                              int M,
+                              cudaStream_t stream);
+
 bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const DenseMat& W1, __nv_bfloat16* Y1,
                               const DenseMat& W2, __nv_bfloat16* Y2,

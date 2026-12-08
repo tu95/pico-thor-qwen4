@@ -59,7 +59,10 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         __nv_bfloat16* fp8_scratch,           // >= 8 MiB if FP8
                         int T,
                         cudaStream_t stream,
-                        const AblateSubspace* ablate = nullptr);
+                        const AblateSubspace* ablate = nullptr,
+                        const float* moe_part4 = nullptr,
+                        const __nv_bfloat16* moe_sh_out = nullptr,
+                        const float* moe_sh_gate = nullptr);
 
 // DFlash2 aux hidden tap copy:
 //   Copies next-layer attn_hyper_connection.mix output (ws_mixed [T, 2048])

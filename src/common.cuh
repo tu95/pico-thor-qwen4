@@ -15,6 +15,9 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <mutex>
+#include <unordered_set>
+#include <vector>
 
 namespace pico {
 
@@ -171,7 +174,8 @@ struct StepMeta {
     int32_t pos_start;
     int32_t anchor_token;
     float   temperature;
-    int32_t rope_delta; // M-RoPE offset (0 for pure text; negative after images)
+    int32_t rope_delta;  // M-RoPE offset (0 for pure text; negative after images)
+    int32_t gdn_pending; // 0..kDfBlock-1: deferred GDN state steps pending in gdn_traces_[slot]
 };
 
 // GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
@@ -188,6 +192,7 @@ struct BatchStepMeta {
     int32_t rope_delta[kMaxSlots]; // Per-slot M-RoPE delta (0 for pure text; added to RoPE pos only, never KV idx!)
     int32_t anchor_token[kMaxSlots];
     int32_t n_commit[kMaxSlots];
+    int32_t gdn_pending[kMaxSlots]; // Per-slot deferred GDN state steps pending in gdn_trace[gl][b]
     float   temperature[kMaxSlots];
     float   top_p[kMaxSlots];
     int32_t top_k[kMaxSlots];
@@ -332,6 +337,25 @@ __device__ __forceinline__ uint32_t ue4m3_to_f16x2_u32(uint32_t u) {
     if ((u & 0x7Fu) == 0x7Fu) f = 0.0f;
     __half2 h = __float2half2_rn(f);
     return *reinterpret_cast<uint32_t*>(&h);
+#endif
+}
+
+// Convert 4 packed UE4M3 scale bytes (uint32_t) to 4 broadcast f16x2 words (100% bit-exact, 60% fewer PTX ops!)
+__device__ __forceinline__ void ue4m3x4_to_f16x2_4(uint32_t s4, uint32_t (&sc)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint32_t lo, hi;
+    asm("{ .reg .b16 h0, h1; .reg .b32 z;\n"
+        "  mov.b32 {h0, h1}, %2; mov.b32 z, 0;\n"
+        "  cvt.rn.f16x2.e4m3x2 %0, h0; and.b32 %0, %0, 0x7FFF7FFF; max.f16x2 %0, %0, z;\n"
+        "  cvt.rn.f16x2.e4m3x2 %1, h1; and.b32 %1, %1, 0x7FFF7FFF; max.f16x2 %1, %1, z; }"
+        : "=r"(lo), "=r"(hi) : "r"(s4));
+    asm("prmt.b32 %0, %1, 0, 0x1010;" : "=r"(sc[0]) : "r"(lo));
+    asm("prmt.b32 %0, %1, 0, 0x3232;" : "=r"(sc[1]) : "r"(lo));
+    asm("prmt.b32 %0, %1, 0, 0x1010;" : "=r"(sc[2]) : "r"(hi));
+    asm("prmt.b32 %0, %1, 0, 0x3232;" : "=r"(sc[3]) : "r"(hi));
+#else
+#pragma unroll
+    for (int p = 0; p < 4; ++p) sc[p] = ue4m3_to_f16x2_u32((s4 >> (p * 8)) & 0xFFu);
 #endif
 }
 
@@ -519,6 +543,44 @@ __device__ __forceinline__ void ld_v8_u32(const void* ptr, uint32_t (&out)[8]) {
 }
 
 // Coherent 256-bit global load/store for mutable state buffers (e.g. GDN S_state)!
+__device__ __forceinline__ void ld_v8_cs_u32(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.cs.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
+                   "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
+                 : "l"(ptr));
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = __ldg(p), b = __ldg(p + 1);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#endif
+}
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#ifdef PICO_PDL_RACE_TEST
+    // Deterministic PDL race stress test: spin ~25us after sync so any illegal
+    // pre-sync read/write or missing sync immediately triggers a deterministic diff!
+    const long long t0 = clock64();
+    while (clock64() - t0 < 38000ll) {}
+#endif
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+__device__ __forceinline__ void pdl_prefetch_l2(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(ptr));
+#endif
+}
+
 __device__ __forceinline__ void ld_v8_u32_coherent(const void* ptr, uint32_t (&out)[8]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
@@ -570,6 +632,99 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float x) {
 }
 
 #endif // __CUDACC__
+
+// ============================================================================
+// Safe Programmatic Dependent Launch (PDL) Graph Edge Upgrader (SM >= 9.0)
+// Only upgrades a Kernel->Kernel edge (u -> v) when v has in-degree == 1 AND
+// v is explicitly registered as PDL-safe (calls pdl_wait() before reading ANY
+// mutable buffer written by u). 100% race-free by construction!
+// ============================================================================
+inline std::unordered_set<const void*>& pdl_safe_kernel_set() {
+    static std::unordered_set<const void*> s;
+    return s;
+}
+
+inline std::mutex& pdl_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline int pdl_mask() {
+    static const int m = []() {
+        const char* e = std::getenv("PICO_PDL_MASK");
+        return e ? std::atoi(e) : 31; // bit0=HC4, bit1=GDN, bit2=QSA, bit3=MoE, bit4=Dense
+    }();
+    return m;
+}
+
+template <typename Fn>
+inline void pdl_register(Fn fn, int mod_bit = 0) {
+    if (mod_bit >= 0 && ((pdl_mask() & (1 << mod_bit)) == 0)) return;
+    std::lock_guard<std::mutex> lk(pdl_registry_mutex());
+    pdl_safe_kernel_set().insert(reinterpret_cast<const void*>(fn));
+}
+
+inline int pdl_mode() {
+    static const int m = []() {
+        const char* e = std::getenv("PICO_PDL");
+        return e ? std::atoi(e) : 1; // 0=off, 1=LaunchCompletion PDL
+    }();
+    return m;
+}
+
+inline size_t pdl_upgrade_graph(cudaGraph_t g) {
+    if (!g || pdl_mode() <= 0) return 0;
+    size_t n_edges = 0;
+    if (cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &n_edges) != cudaSuccess || n_edges == 0) return 0;
+    std::vector<cudaGraphNode_t> from(n_edges), to(n_edges);
+    std::vector<cudaGraphEdgeData> edata(n_edges);
+    if (cudaGraphGetEdges(g, from.data(), to.data(), edata.data(), &n_edges) != cudaSuccess) return 0;
+
+    // Count in-degree per destination node (only upgrade clean 1-to-1 sequential edges)
+    std::unordered_set<const void*> safe_copy;
+    {
+        std::lock_guard<std::mutex> lk(pdl_registry_mutex());
+        safe_copy = pdl_safe_kernel_set();
+    }
+    if (safe_copy.empty()) return 0;
+
+    std::vector<int> indeg(n_edges, 0);
+    // Simple O(E) map via pointer hash
+    std::unordered_set<cudaGraphNode_t> multi_in, seen_in;
+    for (size_t i = 0; i < n_edges; ++i) {
+        if (!seen_in.insert(to[i]).second) multi_in.insert(to[i]);
+    }
+
+    size_t upgraded = 0;
+    for (size_t i = 0; i < n_edges; ++i) {
+        if (multi_in.count(to[i])) continue;
+        if (edata[i].type != cudaGraphDependencyTypeDefault) continue;
+        cudaGraphNodeType tu = cudaGraphNodeTypeEmpty, tv = cudaGraphNodeTypeEmpty;
+        if (cudaGraphNodeGetType(from[i], &tu) != cudaSuccess || tu != cudaGraphNodeTypeKernel) continue;
+        if (cudaGraphNodeGetType(to[i],   &tv) != cudaSuccess || tv != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams kp{};
+        if (cudaGraphKernelNodeGetParams(to[i], &kp) != cudaSuccess) continue;
+        if (!safe_copy.count(kp.func)) continue;
+
+        cudaGraphEdgeData new_ed{};
+        new_ed.from_port = cudaGraphKernelNodePortLaunchCompletion;
+        new_ed.to_port   = 0;
+        new_ed.type      = cudaGraphDependencyTypeProgrammatic;
+        if (cudaGraphRemoveDependencies(g, &from[i], &to[i], &edata[i], 1) == cudaSuccess) {
+            if (cudaGraphAddDependencies(g, &from[i], &to[i], &new_ed, 1) == cudaSuccess) {
+                ++upgraded;
+            } else {
+                // Restore original edge if driver rejects programmatic edge
+                cudaGraphAddDependencies(g, &from[i], &to[i], &edata[i], 1);
+            }
+        }
+    }
+    static const bool log_pdl = (std::getenv("PICO_PDL_LOG") != nullptr && std::atoi(std::getenv("PICO_PDL_LOG")) != 0);
+    if (log_pdl) {
+        fprintf(stderr, "[PDL] upgraded %zu / %zu graph edges to LaunchCompletion programmatic\n", upgraded, n_edges);
+    }
+    return upgraded;
+}
 
 // ============================================================================
 // Simple GPU Buffer RAII
