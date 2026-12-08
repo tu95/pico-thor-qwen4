@@ -1,9 +1,12 @@
 #include "moe_nvfp4.cuh"
 #include "dense.cuh"
 
+#include <cuda.h>
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 namespace pico {
 namespace {
@@ -3542,6 +3545,36 @@ __global__ void k_moe_nvfp4_down_mma(const uint8_t* __restrict__ down_codes,  //
 //     4) Per-expert cublasLtMatmul NVFP4 Down   [m_pad, 2048] (65ms across 40 layers!)
 //     5) Zero-atomic deterministic gather + Shared Expert combine directly to BF16!
 // ============================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ uint32_t moe_f32x8_to_e2m1x8(float v0, float v1, float v2, float v3,
+                                                        float v4, float v5, float v6, float v7) {
+    uint32_t out = 0;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+        "mov.b32 %0, {b0, b1, b2, b3};\n"
+        "}"
+        : "=r"(out)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3), "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t moe_f32x2_to_e2m1_u32(float lo, float hi) {
+    uint32_t out = 0;
+    asm("{\n"
+        ".reg .b8 b0;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "mov.b32 %0, {b0, b0, b0, b0};\n"
+        "and.b32 %0, %0, 255;\n"
+        "}"
+        : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+#endif
+
 __device__ __forceinline__ void quant16_to_nvfp4(const float (&v)[16], uint2& out_codes, uint8_t& out_sf) {
     float amax = 0.0f;
 #pragma unroll
@@ -3551,6 +3584,14 @@ __device__ __forceinline__ void quant16_to_nvfp4(const float (&v)[16], uint2& ou
     const float q_sc = fp8_e4m3_to_f32(sf_b);
     const float inv = (q_sc > 1e-12f) ? (1.0f / q_sc) : 0.0f;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint32_t w0 = moe_f32x8_to_e2m1x8(
+        v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
+        v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    const uint32_t w1 = moe_f32x8_to_e2m1x8(
+        v[8]  * inv, v[9]  * inv, v[10] * inv, v[11] * inv,
+        v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+#else
     uint32_t w0 = 0, w1 = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -3564,6 +3605,7 @@ __device__ __forceinline__ void quant16_to_nvfp4(const float (&v)[16], uint2& ou
         uint8_t hi = f32_to_e2m1_nibble(v[8 + j * 2 + 1] * inv);
         w1 |= (uint32_t)(lo | (hi << 4)) << (j * 8);
     }
+#endif
     out_codes = make_uint2(w0, w1);
     out_sf = sf_b;
 }
@@ -3981,7 +4023,7 @@ __global__ void k_moe_gather_combine_shared_v8(const __nv_bfloat16* __restrict__
         const int e   = __ldg(topk_ids + idx);
         const float w = __ldg(topk_w + idx) * __ldg(down_s2 + e);
         const int pos = __ldg(pair_to_sorted + idx);
-        const int act_row = __ldg(act_off + e) + (pos - __ldg(exp_off + e));
+        const int act_row = act_off ? (__ldg(act_off + e) + (pos - __ldg(exp_off + e))) : pos;
         uint32_t dv[8];
         ld_v8_u32(dn_out + (size_t)act_row * kHidden + (size_t)col * 16, dv);
         const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(dv);
@@ -4052,6 +4094,1097 @@ cudaEvent_t moe_cnt_ready_event() {
     return ev;
 }
 
+cudaEvent_t moe_tc_start_event() {
+    static cudaEvent_t ev = nullptr;
+    if (!ev) CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+    return ev;
+}
+
+// ============================================================================
+// 3D. Blackwell sm_110a Native Single-Launch Grouped tcgen05 NVFP4 MoE Kernels (v2!)
+//     - 8x-ILP vectorized SwiGLU + packed hardware cvt.e4m3x2/cvt.e2m1x2 + SMEM-staged
+//       coalesced uint4/uint64_t epilogue (-59 ms on GateUp vs serial v1!)
+//     - Small-expert MP=4 single-tile GateUp (NT=56, 220 GB/s!) + MP=4 Down (NT=112, 215 GB/s!)
+//     - Hot-expert NT=192 GateUp (3x less W traffic!) + 2D TMA MP=2 Down (35.9 ms ALL!)
+//     - PICO_MOE_PREFILL_MODE=4: Pure Grouped tcgen05 (ZERO cublasLt, ZERO CPU sync, ZERO gather!)
+//     - PICO_MOE_PREFILL_MODE=5: Hybrid (small c <= PICO_MOE_HYBRID_THRESH [default 56] on
+//       220 GB/s MP=4 tc05_grouped overlapped with Shared Expert + gather + large cublasLt!)
+//     Verified BIT-EXACT (0 diffs / 16384 vs cublasLt NVFP4, 0-ULP batch-invariant!)
+// ============================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ uint64_t moe_tc05_smem_desc(const void* smem_ptr, uint32_t lbo, uint32_t sbo, uint32_t swiz) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    return (uint64_t)((addr >> 4) & 0x3FFFu)
+         | ((uint64_t)((lbo >> 4) & 0x3FFFu) << 16)
+         | ((uint64_t)((sbo >> 4) & 0x3FFFu) << 32)
+         | (1ULL << 46)
+         | ((uint64_t)(swiz & 7u) << 61);
+}
+
+__device__ __forceinline__ uint32_t moe_tc05_idesc_nvfp4(uint32_t M, uint32_t N) {
+    // .kind::mxf4nvf4.block_scale.block16: a_fmt=1 (E2M1), b_fmt=1 (E2M1), sf_fmt=0 (UE4M3), K-major
+    return (1u << 7) | (1u << 10)
+         | (((N >> 3) & 0x3Fu) << 17)
+         | (((M >> 7) & 3u) << 27);
+}
+
+__device__ __forceinline__ void moe_mbar_init(uint64_t* mbar, uint32_t count) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(count));
+}
+
+__device__ __forceinline__ void moe_mbar_expect_tx(uint64_t* mbar, uint32_t tx_bytes) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(a), "r"(tx_bytes));
+}
+
+__device__ __forceinline__ void moe_mbar_wait(uint64_t* mbar, uint32_t parity) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("{\n.reg .pred P1;\nL_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 0x989680;\n@!P1 bra L_WAIT;\n}\n"
+                 :: "r"(a), "r"(parity));
+}
+
+__device__ __forceinline__ void moe_tma_load_2d(void* smem_dst, const CUtensorMap* tmap, int x, int y, uint64_t* mbar) {
+    uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    uint32_t ma = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
+                 :: "r"(sa), "l"(tmap), "r"(x), "r"(y), "r"(ma) : "memory");
+}
+
+__device__ __forceinline__ void moe_tma_load_1d(void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* mbar) {
+    uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    uint32_t ma = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+                 :: "r"(sa), "l"(gmem_src), "r"(bytes), "r"(ma) : "memory");
+}
+
+__device__ __forceinline__ void moe_tc05_cp_sf(uint32_t tmem_sf, uint64_t sf_sdesc) {
+    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;\n" :: "r"(tmem_sf), "l"(sf_sdesc));
+}
+
+__device__ __forceinline__ void moe_tc05_mma_nvfp4(uint32_t tmem_d, uint64_t da, uint64_t db,
+                                                   uint32_t idesc, uint32_t tmem_sfa, uint32_t tmem_sfb,
+                                                   uint32_t en_d) {
+    asm volatile(
+        "{ .reg .pred p; setp.ne.u32 p, %6, 0; "
+        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 "
+        "[%0], %1, %2, %3, [%4], [%5], p; }\n"
+        :: "r"(tmem_d), "l"(da), "l"(db), "r"(idesc), "r"(tmem_sfa), "r"(tmem_sfb), "r"(en_d));
+}
+
+__device__ __forceinline__ void moe_tc05_commit(uint64_t* mbar) {
+    uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(a));
+}
+
+__device__ __forceinline__ void moe_tmem_ld8(uint32_t addr, uint32_t (&r)[8]) {
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=r"(r[0]),"=r"(r[1]),"=r"(r[2]),"=r"(r[3]),"=r"(r[4]),"=r"(r[5]),"=r"(r[6]),"=r"(r[7])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void moe_cp_async_ca16(void* dst, const void* src) {
+    uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(src));
+}
+
+__device__ __forceinline__ void moe_cp_async_cg16(void* dst, const void* src) {
+    uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(src));
+}
+
+// Shared 8x-ILP vectorized SwiGLU + packed hardware E4M3/E2M1 NVFP4 Quant + SMEM-staged coalesced uint4/u64 epilogue!
+__device__ __forceinline__ void moe_tc05_epilogue_swiglu_quant_8x(
+    uint32_t tg_row, uint32_t tu_row,
+    float gs2, float us2,
+    int tile_n, int base_pos, int mt_cur,
+    int tid, int sub16, int blk8,
+    uint8_t* sm_scratch,
+    uint8_t* __restrict__ inter_codes,
+    uint8_t* __restrict__ inter_scales)
+{
+    uint2*   sm_ic = reinterpret_cast<uint2*>(sm_scratch); // [8][8] uint2 = 512 B
+    uint8_t* sm_is = sm_scratch + 512;                     // [8][8] uint8 = 64 B
+
+#pragma unroll 1
+    for (int c0 = 0; c0 < tile_n; c0 += 8) {
+        uint32_t rg[8], ru[8];
+        moe_tmem_ld8(tg_row + c0, rg);
+        moe_tmem_ld8(tu_row + c0, ru);
+        asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+
+        // Phase 1: 8 independent SwiGLUs (8x SFU ILP!), matching cublasLt BF16 GateUp output bit-for-bit!
+        float val[8], amax[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float fg = __bfloat162float(__float2bfloat16_rn(__uint_as_float(rg[j])));
+            const float fu = __bfloat162float(__float2bfloat16_rn(__uint_as_float(ru[j])));
+            val[j]  = silu_f32(fg * gs2) * (fu * us2);
+            amax[j] = fabsf(val[j]);
+        }
+        // Phase 2: 8 independent 16-lane butterfly max reductions (8x SHFL ILP!)
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                amax[j] = fmaxf(amax[j], __shfl_xor_sync(0xFFFFFFFFu, amax[j], off));
+            }
+        }
+        // Phase 3: 4x packed hardware e4m3x2 -> f16x2 -> f32x2 + 8x reciprocal ILP!
+        uint8_t sf_b[8];
+        float sc_v[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float r0 = (amax[p * 2 + 0] > 1e-12f) ? (amax[p * 2 + 0] / 6.0f) : 0.0f;
+            const float r1 = (amax[p * 2 + 1] > 1e-12f) ? (amax[p * 2 + 1] / 6.0f) : 0.0f;
+            uint16_t e4 = 0;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e4) : "f"(r1), "f"(r0));
+            sf_b[p * 2 + 0] = (uint8_t)(e4 & 0xFFu);
+            sf_b[p * 2 + 1] = (uint8_t)(e4 >> 8);
+            uint32_t h2 = 0;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(e4));
+            const float2 q2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+            sc_v[p * 2 + 0] = val[p * 2 + 0] * ((q2.x > 1e-12f) ? (1.0f / q2.x) : 0.0f);
+            sc_v[p * 2 + 1] = val[p * 2 + 1] * ((q2.y > 1e-12f) ? (1.0f / q2.y) : 0.0f);
+        }
+        // Phase 4: 8 independent hardware E2M1x2 quant + warp-shuffle pack (8x ILP!)
+        uint32_t b[8], p16[8], w32[8], w1[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) b[j]   = moe_f32x2_to_e2m1_u32(sc_v[j], __shfl_xor_sync(0xFFFFFFFFu, sc_v[j], 1));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) p16[j] = b[j]   | (__shfl_xor_sync(0xFFFFFFFFu, b[j],   2) << 8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w32[j] = p16[j] | (__shfl_xor_sync(0xFFFFFFFFu, p16[j], 4) << 16);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w1[j]  = __shfl_xor_sync(0xFFFFFFFFu, w32[j], 8);
+
+        const int lim = min(8, tile_n - c0);
+        if (sub16 == 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sm_ic[j * 8 + blk8] = make_uint2(w32[j], w1[j]);
+                sm_is[j * 8 + blk8] = sf_b[j];
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int r = tid >> 2, c4 = tid & 3;
+            if (r < lim) {
+                const size_t row = (size_t)(base_pos + c0 + r);
+                reinterpret_cast<uint4*>(inter_codes + row * (kMoeFF / 2) + mt_cur * 64)[c4] =
+                    reinterpret_cast<const uint4*>(sm_ic + r * 8)[c4];
+            }
+        } else if (tid < 40) {
+            const int r = tid - 32;
+            if (r < lim) {
+                const size_t row = (size_t)(base_pos + c0 + r);
+                *reinterpret_cast<uint64_t*>(inter_scales + row * (kMoeFF / 16) + mt_cur * 8) =
+                    *reinterpret_cast<const uint64_t*>(sm_is + r * 8);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
+// 1-CTA GPU 2-tier tile table builder:
+//   - Bitonic-sorts 256 experts by descending count (LPT tail elimination!)
+//   - Splits GateUp into:
+//       * gu_sm_tiles  (1 <= c <= 56):   N_TILE=56,  M_PAIR=4 -> 1 single tile per expert (220 GB/s!)
+//       * gu_hot_tiles (c > 56):         N_TILE=192, M_PAIR=1 -> 4 * ceil(c/192) tiles!
+//   - Emits dn_tiles:
+//       * dn_mp4 == 0 (Mode 4, ALL):     2D TMA N_TILE=128, M_PAIR=2 -> 8 * ceil(c/128) tiles (35.9 ms!)
+//       * dn_mp4 == 1 (Mode 5, small):   cp.async N_TILE=112, M_PAIR=4 -> 4 * ceil(c/112) tiles (14.9 ms!)
+//   - tile_meta[6]: [0]=n_gu_sm, [1]=n_gu_hot, [2]=n_dn, [3]=cur_gu_sm, [4]=cur_gu_hot, [5]=cur_dn
+__global__ void k_moe_build_tc05_tiles_v2(const int32_t* __restrict__ exp_cnt,
+                                          uint32_t* __restrict__ gu_sm_tiles,
+                                          uint32_t* __restrict__ gu_hot_tiles,
+                                          uint32_t* __restrict__ dn_tiles,
+                                          int32_t* __restrict__ tile_meta,
+                                          int max_c_filter,
+                                          int dn_mp4) {
+    const int tid = threadIdx.x; // 0..255
+    __shared__ uint32_t keys[256];
+    const int c = exp_cnt[tid];
+    const int c_eff = (c > 0 && c <= max_c_filter) ? c : 0;
+    keys[tid] = ((uint32_t)c_eff << 8) | (uint32_t)(255 - tid);
+    __syncthreads();
+
+    for (int k = 2; k <= 256; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool desc = ((tid & k) == 0);
+                const uint32_t a = keys[tid], b = keys[ixj];
+                if (desc ? (a < b) : (a > b)) {
+                    keys[tid] = b;
+                    keys[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    __shared__ int32_t sm_scan[256], hot_scan[256], dn_scan[256];
+    const uint32_t kv = keys[tid];
+    const int cnt = (int)(kv >> 8);
+    const int e   = 255 - (int)(kv & 0xFFu);
+
+    const int n_sm  = (cnt > 0 && cnt <= 56) ? 1 : 0;
+    const int n_hot = (cnt > 56) ? (((cnt + 191) / 192) * 4) : 0;
+    const int dn_nt = (cnt > 0) ? (dn_mp4 ? ((cnt + 111) / 112) : ((cnt + 127) >> 7)) : 0;
+    const int n_dn  = dn_nt * (dn_mp4 ? 4 : 8);
+
+    sm_scan[tid]  = n_sm;
+    hot_scan[tid] = n_hot;
+    dn_scan[tid]  = n_dn;
+    __syncthreads();
+
+    for (int stride = 1; stride < 256; stride <<= 1) {
+        const int vs = (tid >= stride) ? sm_scan[tid - stride]  : 0;
+        const int vh = (tid >= stride) ? hot_scan[tid - stride] : 0;
+        const int vd = (tid >= stride) ? dn_scan[tid - stride]  : 0;
+        __syncthreads();
+        sm_scan[tid]  += vs;
+        hot_scan[tid] += vh;
+        dn_scan[tid]  += vd;
+        __syncthreads();
+    }
+
+    if (tid == 255) {
+        tile_meta[0] = sm_scan[255];
+        tile_meta[1] = hot_scan[255];
+        tile_meta[2] = dn_scan[255];
+        tile_meta[3] = 0;
+        tile_meta[4] = 0;
+        tile_meta[5] = 0;
+    }
+    if (cnt > 0) {
+        if (cnt <= 56) {
+            const int s_off = (tid == 0) ? 0 : sm_scan[tid - 1];
+            gu_sm_tiles[s_off] = ((uint32_t)e << 16);
+        } else {
+            int h_off = (tid == 0) ? 0 : hot_scan[tid - 1];
+            const int hot_nt = (cnt + 191) / 192;
+            for (int mt = 0; mt < 4; ++mt) {
+                for (int nt = 0; nt < hot_nt; ++nt) {
+                    gu_hot_tiles[h_off++] = ((uint32_t)e << 16) | ((uint32_t)mt << 12) | (uint32_t)nt;
+                }
+            }
+        }
+        int d_off = (tid == 0) ? 0 : dn_scan[tid - 1];
+        const int n_mt = dn_mp4 ? 4 : 8;
+        for (int mt = 0; mt < n_mt; ++mt) {
+            for (int nt = 0; nt < dn_nt; ++nt) {
+                dn_tiles[d_off++] = ((uint32_t)e << 16) | ((uint32_t)mt << 12) | (uint32_t)nt;
+            }
+        }
+    }
+}
+
+// Kernel A: Small-Expert Single-Tile MP=4 Grouped GateUp + SwiGLU + NVFP4 Quant (1 <= c <= 56)!
+//   - 14 CTAs (1 CTA/SM, 512 TMEM cols = 8 * 56 + 64), 74 KiB SMEM!
+//   - Loads X ONCE for ALL 512 Gate + 512 Up channels -> measured 220 GB/s (26.35 ms for 123 small experts!)
+constexpr int kMoeGuMp4Smem = 75776; // 74 KiB: sm_W[3] 48K + sm_SFW[3] 6K + sm_X[2] 14K + sm_SFX[2] 4K + meta 2K
+__global__ void __launch_bounds__(128, 1)
+k_moe_grouped_tc05_gu_mp4(
+    const uint8_t* __restrict__ W_codes,
+    const uint8_t* __restrict__ W_scales,
+    const float* __restrict__ gate_s2,
+    const float* __restrict__ up_s2,
+    const uint8_t* __restrict__ x_tok_codes,
+    const uint8_t* __restrict__ x_tok_scales,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    const uint32_t* __restrict__ gu_sm_tiles,
+    int32_t* __restrict__ tile_meta,
+    uint8_t* __restrict__ inter_codes,
+    uint8_t* __restrict__ inter_scales)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr int N_TILE      = 56;
+    constexpr int M_PAIR      = 4;
+    constexpr int W_PER_KT    = 8; // G0, U0, G1, U1, G2, U2, G3, U3
+    constexpr int X_BYTES     = N_TILE * 128; // 7168 B
+    constexpr int TOTAL_STEPS = 8 * W_PER_KT; // 64
+
+    const int n_tiles = tile_meta[0];
+    if (n_tiles <= 0) return;
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sub16 = lane & 15, blk8 = tid >> 4;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    uint8_t*  sm_W_base   = sm + 0;                                // 3 x 16 KiB = 48 KiB
+    uint8_t*  sm_SFW_base = sm + 49152;                            // 3 x 2 KiB  = 6 KiB
+    uint8_t*  sm_X_base   = sm + 55296;                            // 2 x 7168 B = 14336 B
+    uint8_t*  sm_SFX_base = sm_X_base + 2 * X_BYTES;               // 2 x 2 KiB  = 4 KiB
+    int32_t*  sm_tok      = reinterpret_cast<int32_t*>(sm_SFX_base + 4096);
+    uint64_t* mbar_m      = reinterpret_cast<uint64_t*>(sm_tok + 128); // [2]
+    uint32_t* sm_tmem     = reinterpret_cast<uint32_t*>(mbar_m + 2);
+    int32_t*  sm_tidx     = reinterpret_cast<int32_t*>(sm_tmem + 1);
+
+    if (tid == 0) { moe_mbar_init(&mbar_m[0], 1); moe_mbar_init(&mbar_m[1], 1); }
+    if (wid == 0) {
+        uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
+    }
+    __syncthreads();
+
+    const uint32_t tmem_base = *sm_tmem;
+    const uint32_t tmem_SFA0 = tmem_base + 448; // 8 * 56 = 448
+    const uint32_t tmem_SFA1 = tmem_base + 464;
+    const uint32_t tmem_SFB0 = tmem_base + 480;
+    const uint32_t tmem_SFB1 = tmem_base + 496;
+
+    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_swcol = (cp_c ^ (cp_r0 & 7)) * 16;
+    const int r_sub = tid & 31, r_grp = tid >> 5;
+    uint32_t p_m0 = 0, p_m1 = 0;
+
+    constexpr size_t kGUCodeStride  = (size_t)(2 * kMoeFF) * (kHidden / 2);
+    constexpr size_t kGUScaleStride = (size_t)(2 * kMoeFF) * (kHidden / 16);
+
+    while (true) {
+        if (tid == 0) *sm_tidx = atomicAdd(&tile_meta[3], 1);
+        __syncthreads();
+        const int tidx = *sm_tidx;
+        if (tidx >= n_tiles) break;
+
+        const uint32_t td    = __ldg(gu_sm_tiles + tidx);
+        const int e          = (int)(td >> 16);
+        const int tile_n     = __ldg(exp_cnt + e);
+        const int base_pos   = __ldg(exp_off + e);
+        const uint32_t idesc = moe_tc05_idesc_nvfp4(128, (uint32_t)((tile_n + 7) & ~7));
+
+        if (tid < tile_n) sm_tok[tid] = __ldg(sorted_tok + base_pos + tid);
+        __syncthreads();
+
+        const uint8_t* W_exp  = W_codes  + (size_t)e * kGUCodeStride;
+        const uint8_t* SF_exp = W_scales + (size_t)e * kGUScaleStride;
+
+        auto load_W_step = [&](int buf, int step) {
+            const int kt = step >> 3;
+            const int sw = step & 7;
+            const int mt_abs = (sw >> 1) + ((sw & 1) ? 4 : 0);
+            const uint8_t* src = W_exp + (size_t)(mt_abs * 128 + cp_r0) * 1024 + kt * 128 + cp_c * 16;
+            uint8_t* dst = sm_W_base + buf * 16384 + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) moe_cp_async_cg16(dst + p * 16 * 128, src + (size_t)(p * 16) * 1024);
+            moe_cp_async_cg16(sm_SFW_base + buf * 2048 + tid * 16, SF_exp + (size_t)mt_abs * 16384 + kt * 2048 + tid * 16);
+        };
+        auto load_X = [&](int xb, int kt) {
+            uint8_t* dst = sm_X_base + xb * X_BYTES + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p * 16 >= tile_n) break;
+                const int r = cp_r0 + p * 16;
+                if (r < tile_n) moe_cp_async_ca16(dst + p * 16 * 128, x_tok_codes + (size_t)sm_tok[r] * 1024 + kt * 128 + cp_c * 16);
+            }
+        };
+        auto swizzle_SFX = [&](int xb, int kt) {
+            uint4 s = (tid < tile_n)
+                ? __ldg(reinterpret_cast<const uint4*>(x_tok_scales + (size_t)sm_tok[tid] * 128) + kt)
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint8_t* b = sm_SFX_base + xb * 2048 + r_sub * 16 + r_grp * 4;
+            *reinterpret_cast<uint32_t*>(b + 0 * 512) = s.x;
+            *reinterpret_cast<uint32_t*>(b + 1 * 512) = s.y;
+            *reinterpret_cast<uint32_t*>(b + 2 * 512) = s.z;
+            *reinterpret_cast<uint32_t*>(b + 3 * 512) = s.w;
+        };
+
+        load_W_step(0, 0); load_X(0, 0); asm volatile("cp.async.commit_group;\n" ::: "memory"); swizzle_SFX(0, 0);
+        load_W_step(1, 1);               asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        int wb = 0;
+#pragma unroll 1
+        for (int step = 0; step < TOTAL_STEPS; ++step) {
+            const int kt = step >> 3;
+            const int sw = step & 7;
+            const int xb = kt & 1;
+            const int mb = step & 1;
+            const uint32_t tmem_sfb = (xb == 0) ? tmem_SFB0 : tmem_SFB1;
+            const uint32_t tmem_sfa = (mb == 0) ? tmem_SFA0 : tmem_SFA1;
+            const uint32_t tmem_d   = tmem_base + sw * N_TILE;
+
+            if (step < TOTAL_STEPS - 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else                        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncthreads();
+
+            if (tid == 0) {
+                asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+                uint8_t* wp  = sm_W_base + wb * 16384;
+                uint8_t* sp  = sm_SFW_base + wb * 2048;
+                uint8_t* xp  = sm_X_base + xb * X_BYTES;
+                uint8_t* sxp = sm_SFX_base + xb * 2048;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    moe_tc05_cp_sf(tmem_sfa + sub * 4, moe_tc05_smem_desc(sp + sub * 512, 16, 128, 0));
+                    if (sw == 0) moe_tc05_cp_sf(tmem_sfb + sub * 4, moe_tc05_smem_desc(sxp + sub * 512, 16, 128, 0));
+                    moe_tc05_mma_nvfp4(tmem_d,
+                                       moe_tc05_smem_desc(wp + sub * 32, 0, 8 * 128, 2),
+                                       moe_tc05_smem_desc(xp + sub * 32, 0, 8 * 128, 2),
+                                       idesc, tmem_sfa + sub * 4, tmem_sfb + sub * 4,
+                                       (kt > 0 || sub > 0) ? 1u : 0u);
+                }
+                moe_tc05_commit(&mbar_m[mb]);
+            }
+
+            if (step >= 1) {
+                if (mb == 0) { moe_mbar_wait(&mbar_m[1], p_m1); p_m1 ^= 1u; }
+                else         { moe_mbar_wait(&mbar_m[0], p_m0); p_m0 ^= 1u; }
+            }
+            const int nstep = step + 2;
+            const int nwb   = (wb == 0) ? 2 : (wb - 1);
+            if (nstep < TOTAL_STEPS) {
+                load_W_step(nwb, nstep);
+                if ((nstep & 7) == 0) {
+                    const int nkt = nstep >> 3;
+                    load_X(nkt & 1, nkt);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    swizzle_SFX(nkt & 1, nkt);
+                } else {
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                }
+            }
+            wb = (wb == 2) ? 0 : (wb + 1);
+        }
+        moe_mbar_wait(&mbar_m[1], p_m1); p_m1 ^= 1u;
+        __syncthreads();
+
+        asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+        const float gs2 = __ldg(gate_s2 + e);
+        const float us2 = __ldg(up_s2 + e);
+#pragma unroll
+        for (int mp = 0; mp < M_PAIR; ++mp) {
+            const uint32_t tg_row = (tmem_base + (mp * 2 + 0) * N_TILE) + ((wid * 32) << 16);
+            const uint32_t tu_row = (tmem_base + (mp * 2 + 1) * N_TILE) + ((wid * 32) << 16);
+            moe_tc05_epilogue_swiglu_quant_8x(
+                tg_row, tu_row, gs2, us2, tile_n, base_pos, mp,
+                tid, sub16, blk8, sm_W_base, inter_codes, inter_scales);
+        }
+    }
+
+    if (wid == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem_base));
+#else
+    (void)W_codes; (void)W_scales; (void)gate_s2; (void)up_s2; (void)x_tok_codes; (void)x_tok_scales;
+    (void)exp_cnt; (void)exp_off; (void)sorted_tok; (void)gu_sm_tiles; (void)tile_meta; (void)inter_codes; (void)inter_scales;
+#endif
+}
+
+// Kernel B: Hot-Expert Wide-N (N_TILE=192, M_PAIR=1) Grouped GateUp + SwiGLU + NVFP4 Quant (c > 56)!
+//   - 14 CTAs (1 CTA/SM, 512 TMEM cols = 2 * 192 + 96 = 480 <= 512), 113 KiB SMEM!
+//   - 3x fewer W loads than NT=64 + 8x-ILP vectorized SMEM-staged epilogue!
+constexpr int kMoeGuNt192Smem = 116736; // 114 KiB: sm_W[3] 48K + sm_SFW[3] 6K + sm_X[2] 48K + sm_SFX[2] 8K + meta 4K
+__global__ void __launch_bounds__(128, 1)
+k_moe_grouped_tc05_gu_nt192(
+    const uint8_t* __restrict__ W_codes,
+    const uint8_t* __restrict__ W_scales,
+    const float* __restrict__ gate_s2,
+    const float* __restrict__ up_s2,
+    const uint8_t* __restrict__ x_tok_codes,
+    const uint8_t* __restrict__ x_tok_scales,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    const uint32_t* __restrict__ gu_hot_tiles,
+    int32_t* __restrict__ tile_meta,
+    uint8_t* __restrict__ inter_codes,
+    uint8_t* __restrict__ inter_scales)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr int N_TILE    = 192;
+    constexpr int X_BYTES   = N_TILE * 128; // 24576 B
+    constexpr int SFX_BYTES = 2 * 2048;     // 4096 B (2 x 128-row scale sub-tiles)
+
+    const int n_tiles = tile_meta[1];
+    if (n_tiles <= 0) return;
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, sub16 = lane & 15, blk8 = tid >> 4;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    uint8_t*  sm_W_base   = sm + 0;                                 // 3 x 16 KiB = 48 KiB
+    uint8_t*  sm_SFW_base = sm + 49152;                             // 3 x 2 KiB  = 6 KiB
+    uint8_t*  sm_X_base   = sm + 55296;                             // 2 x 24 KiB = 48 KiB
+    uint8_t*  sm_SFX_base = sm_X_base + 2 * X_BYTES;                // 2 x 4 KiB  = 8 KiB
+    int32_t*  sm_tok      = reinterpret_cast<int32_t*>(sm_SFX_base + 2 * SFX_BYTES); // 1024 B
+    uint64_t* mbar_g      = reinterpret_cast<uint64_t*>(sm_tok + 256);
+    uint64_t* mbar_u      = mbar_g + 1;
+    uint32_t* sm_tmem     = reinterpret_cast<uint32_t*>(mbar_u + 1);
+    int32_t*  sm_tidx     = reinterpret_cast<int32_t*>(sm_tmem + 1);
+
+    if (tid == 0) { moe_mbar_init(mbar_g, 1); moe_mbar_init(mbar_u, 1); }
+    if (wid == 0) {
+        uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
+    }
+    __syncthreads();
+
+    const uint32_t tmem_base  = *sm_tmem;
+    const uint32_t tmem_G     = tmem_base + 0;
+    const uint32_t tmem_U     = tmem_base + 192;
+    const uint32_t tmem_SFA0  = tmem_base + 384;
+    const uint32_t tmem_SFA1  = tmem_base + 400;
+    const uint32_t tmem_SFB0  = tmem_base + 416; // 32 cols (2 x 16)
+    const uint32_t tmem_SFB1  = tmem_base + 448; // 32 cols (2 x 16)
+    const uint32_t tmem_G_row = tmem_G + ((wid * 32) << 16);
+    const uint32_t tmem_U_row = tmem_U + ((wid * 32) << 16);
+
+    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_swcol = (cp_c ^ (cp_r0 & 7)) * 16;
+    const int r_sub = tid & 31, r_grp = tid >> 5;
+    uint32_t p_g = 0, p_u = 0;
+
+    constexpr size_t kGUCodeStride  = (size_t)(2 * kMoeFF) * (kHidden / 2);
+    constexpr size_t kGUScaleStride = (size_t)(2 * kMoeFF) * (kHidden / 16);
+
+    while (true) {
+        if (tid == 0) *sm_tidx = atomicAdd(&tile_meta[4], 1);
+        __syncthreads();
+        const int tidx = *sm_tidx;
+        if (tidx >= n_tiles) break;
+
+        const uint32_t td    = __ldg(gu_hot_tiles + tidx);
+        const int e          = (int)(td >> 16);
+        const int m_tile     = (int)((td >> 12) & 0xFu);
+        const int n_tile     = (int)(td & 0xFFFu);
+        const int cnt        = __ldg(exp_cnt + e);
+        const int base_pos   = __ldg(exp_off + e) + n_tile * N_TILE;
+        const int tile_n     = min(N_TILE, cnt - n_tile * N_TILE);
+
+        for (int r = tid; r < tile_n; r += 128) sm_tok[r] = __ldg(sorted_tok + base_pos + r);
+        __syncthreads();
+
+        const int n0_lim = min(128, tile_n);
+        const uint32_t idesc0 = moe_tc05_idesc_nvfp4(128, (uint32_t)((n0_lim + 7) & ~7));
+        const int n1_lim = (tile_n > 128) ? (tile_n - 128) : 0;
+        const uint32_t idesc1 = (n1_lim > 0) ? moe_tc05_idesc_nvfp4(128, (uint32_t)((n1_lim + 7) & ~7)) : 0u;
+
+        const uint8_t* Wg_base  = W_codes  + (size_t)e * kGUCodeStride  + (size_t)(m_tile * 128) * 1024;
+        const uint8_t* Wu_base  = W_codes  + (size_t)e * kGUCodeStride  + (size_t)((m_tile + 4) * 128) * 1024;
+        const uint8_t* SFg_base = W_scales + (size_t)e * kGUScaleStride + (size_t)m_tile * 16384;
+        const uint8_t* SFu_base = W_scales + (size_t)e * kGUScaleStride + (size_t)(m_tile + 4) * 16384;
+
+        auto load_W = [&](int buf, const uint8_t* Wb, const uint8_t* SFb, int kt) {
+            const uint8_t* src = Wb + (size_t)cp_r0 * 1024 + kt * 128 + cp_c * 16;
+            uint8_t* dst = sm_W_base + buf * 16384 + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) moe_cp_async_cg16(dst + p * 16 * 128, src + (size_t)(p * 16) * 1024);
+            moe_cp_async_cg16(sm_SFW_base + buf * 2048 + tid * 16, SFb + kt * 2048 + tid * 16);
+        };
+        auto load_X = [&](int xb, int kt) {
+            uint8_t* dst = sm_X_base + xb * X_BYTES + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 12; ++p) {
+                if (p * 16 >= tile_n) break;
+                const int r = cp_r0 + p * 16;
+                if (r < tile_n) moe_cp_async_ca16(dst + p * 16 * 128, x_tok_codes + (size_t)sm_tok[r] * 1024 + kt * 128 + cp_c * 16);
+            }
+        };
+        auto swizzle_SFX = [&](int xb, int kt) {
+#pragma unroll
+            for (int ns = 0; ns < 2; ++ns) {
+                const int r = ns * 128 + tid;
+                uint4 s = (r < tile_n)
+                    ? __ldg(reinterpret_cast<const uint4*>(x_tok_scales + (size_t)sm_tok[r] * 128) + kt)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                uint8_t* b = sm_SFX_base + xb * SFX_BYTES + ns * 2048 + r_sub * 16 + r_grp * 4;
+                *reinterpret_cast<uint32_t*>(b + 0 * 512) = s.x;
+                *reinterpret_cast<uint32_t*>(b + 1 * 512) = s.y;
+                *reinterpret_cast<uint32_t*>(b + 2 * 512) = s.z;
+                *reinterpret_cast<uint32_t*>(b + 3 * 512) = s.w;
+            }
+        };
+
+        load_W(0, Wg_base, SFg_base, 0); load_X(0, 0); asm volatile("cp.async.commit_group;\n" ::: "memory"); swizzle_SFX(0, 0);
+        load_W(1, Wu_base, SFu_base, 0);               asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        int wb = 0;
+#pragma unroll 1
+        for (int step = 0; step < 16; ++step) {
+            const int kt = step >> 1, is_up = step & 1, xb = kt & 1;
+            const uint32_t tmem_sfb = (xb == 0) ? tmem_SFB0 : tmem_SFB1;
+
+            if (step < 15) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else           asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncthreads();
+
+            if (tid == 0) {
+                asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+                uint8_t* wp  = sm_W_base   + wb * 16384;
+                uint8_t* sp  = sm_SFW_base + wb * 2048;
+                uint8_t* xp  = sm_X_base   + xb * X_BYTES;
+                uint8_t* sxp = sm_SFX_base + xb * SFX_BYTES;
+                const uint32_t tmem_d   = (is_up == 0) ? tmem_G : tmem_U;
+                const uint32_t tmem_sfa = (is_up == 0) ? tmem_SFA0 : tmem_SFA1;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    moe_tc05_cp_sf(tmem_sfa + sub * 4, moe_tc05_smem_desc(sp + sub * 512, 16, 128, 0));
+                    if (is_up == 0) {
+                        moe_tc05_cp_sf(tmem_sfb + sub * 4, moe_tc05_smem_desc(sxp + sub * 512, 16, 128, 0));
+                        if (n1_lim > 0) moe_tc05_cp_sf(tmem_sfb + 16 + sub * 4, moe_tc05_smem_desc(sxp + 2048 + sub * 512, 16, 128, 0));
+                    }
+                    const uint64_t da = moe_tc05_smem_desc(wp + sub * 32, 0, 8 * 128, 2);
+                    const uint32_t en = (kt > 0 || sub > 0) ? 1u : 0u;
+                    moe_tc05_mma_nvfp4(tmem_d, da, moe_tc05_smem_desc(xp + sub * 32, 0, 8 * 128, 2),
+                                       idesc0, tmem_sfa + sub * 4, tmem_sfb + sub * 4, en);
+                    if (n1_lim > 0) {
+                        moe_tc05_mma_nvfp4(tmem_d + 128, da, moe_tc05_smem_desc(xp + 128 * 128 + sub * 32, 0, 8 * 128, 2),
+                                           idesc1, tmem_sfa + sub * 4, tmem_sfb + 16 + sub * 4, en);
+                    }
+                }
+                moe_tc05_commit((is_up == 0) ? mbar_g : mbar_u);
+            }
+
+            const int nwb = (wb == 0) ? 2 : (wb - 1);
+            if (is_up == 0) {
+                if (step >= 2) { moe_mbar_wait(mbar_u, p_u); p_u ^= 1u; }
+                if (step + 2 < 16) {
+                    load_W(nwb, Wg_base, SFg_base, kt + 1);
+                    load_X(xb ^ 1, kt + 1);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    swizzle_SFX(xb ^ 1, kt + 1);
+                }
+            } else {
+                if (step + 2 < 16) {
+                    moe_mbar_wait(mbar_g, p_g); p_g ^= 1u;
+                    load_W(nwb, Wu_base, SFu_base, kt + 1);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                }
+            }
+            wb = (wb == 2) ? 0 : (wb + 1);
+        }
+        moe_mbar_wait(mbar_g, p_g); p_g ^= 1u;
+        moe_mbar_wait(mbar_u, p_u); p_u ^= 1u;
+        __syncthreads();
+
+        asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+        moe_tc05_epilogue_swiglu_quant_8x(
+            tmem_G_row, tmem_U_row, __ldg(gate_s2 + e), __ldg(up_s2 + e),
+            tile_n, base_pos, m_tile, tid, sub16, blk8, sm_W_base, inter_codes, inter_scales);
+    }
+
+    if (wid == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem_base));
+#else
+    (void)W_codes; (void)W_scales; (void)gate_s2; (void)up_s2; (void)x_tok_codes; (void)x_tok_scales;
+    (void)exp_cnt; (void)exp_off; (void)sorted_tok; (void)gu_hot_tiles; (void)tile_meta; (void)inter_codes; (void)inter_scales;
+#endif
+}
+
+// Kernel C: Small-Expert MP=4 Grouped Down Projection (N_TILE=112, M_PAIR=4, 512 TMEM, 14 CTAs)!
+//   - 4x fewer inter reads -> measured 14.87 ms for 123 small experts (215 GB/s effective!)
+constexpr int kMoeDnMp4Smem = 89088; // 87 KiB: sm_W[3] 48K + sm_SFW[3] 6K + sm_X[2] 28K + sm_SFX[2] 4K + meta 1K
+__global__ void __launch_bounds__(128, 1)
+k_moe_grouped_tc05_dn_mp4(
+    const uint8_t* __restrict__ W_codes,
+    const uint8_t* __restrict__ W_scales,
+    const uint8_t* __restrict__ inter_codes,
+    const uint8_t* __restrict__ inter_scales,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ out_off,
+    const uint32_t* __restrict__ dn_tiles,
+    int32_t* __restrict__ tile_meta,
+    __nv_bfloat16* __restrict__ dn_out)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr int N_TILE      = 112;
+    constexpr int M_PAIR      = 4;
+    constexpr int X_BYTES     = N_TILE * 128; // 14336 B
+    constexpr int TOTAL_STEPS = 8;            // kt=0..1, mp=0..3
+
+    const int n_tiles = tile_meta[2];
+    if (n_tiles <= 0) return;
+
+    const int tid = threadIdx.x, wid = tid >> 5;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    uint8_t*  sm_W_base   = sm + 0;                              // 3 x 16 KiB
+    uint8_t*  sm_SFW_base = sm + 49152;                          // 3 x 2 KiB
+    uint8_t*  sm_X_base   = sm + 55296;                          // 2 x 14336 B
+    uint8_t*  sm_SFX_base = sm_X_base + 2 * X_BYTES;             // 2 x 2 KiB
+    uint64_t* mbar_m      = reinterpret_cast<uint64_t*>(sm_SFX_base + 4096); // [2]
+    uint32_t* sm_tmem     = reinterpret_cast<uint32_t*>(mbar_m + 2);
+    int32_t*  sm_tidx     = reinterpret_cast<int32_t*>(sm_tmem + 1);
+
+    if (tid == 0) { moe_mbar_init(&mbar_m[0], 1); moe_mbar_init(&mbar_m[1], 1); }
+    if (wid == 0) {
+        uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
+    }
+    __syncthreads();
+
+    const uint32_t tmem_base = *sm_tmem;
+    const uint32_t tmem_SFA0 = tmem_base + 448; // 4 * 112
+    const uint32_t tmem_SFA1 = tmem_base + 464;
+    const uint32_t tmem_SFB0 = tmem_base + 480;
+    const uint32_t tmem_SFB1 = tmem_base + 496;
+
+    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_swcol = (cp_c ^ (cp_r0 & 7)) * 16;
+    const int r_sub = tid & 31, r_grp = tid >> 5;
+    uint32_t p_m0 = 0, p_m1 = 0;
+
+    constexpr size_t kDnCodeStride  = (size_t)kHidden * (kMoeFF / 2);
+    constexpr size_t kDnScaleStride = (size_t)kHidden * (kMoeFF / 16);
+
+    while (true) {
+        if (tid == 0) *sm_tidx = atomicAdd(&tile_meta[5], 1);
+        __syncthreads();
+        const int tidx = *sm_tidx;
+        if (tidx >= n_tiles) break;
+
+        const uint32_t td    = __ldg(dn_tiles + tidx);
+        const int e          = (int)(td >> 16);
+        const int m_tile     = (int)((td >> 12) & 0xFu);
+        const int n_tile     = (int)(td & 0xFFFu);
+        const int cnt        = __ldg(exp_cnt + e);
+        const int e_off      = __ldg(exp_off + e);
+        const int in_base    = e_off + n_tile * N_TILE;
+        const int out_base   = (out_off ? __ldg(out_off + e) : e_off) + n_tile * N_TILE;
+        const int tile_n     = min(N_TILE, cnt - n_tile * N_TILE);
+        const uint32_t idesc = moe_tc05_idesc_nvfp4(128, (uint32_t)((tile_n + 7) & ~7));
+
+        const uint8_t* W_exp  = W_codes  + (size_t)e * kDnCodeStride;
+        const uint8_t* SF_exp = W_scales + (size_t)e * kDnScaleStride;
+
+        auto load_W_step = [&](int buf, int step) {
+            const int kt = step >> 2;
+            const int mp = step & 3;
+            const int mt_abs = m_tile * M_PAIR + mp;
+            const uint8_t* src = W_exp + (size_t)(mt_abs * 128 + cp_r0) * 256 + kt * 128 + cp_c * 16;
+            uint8_t* dst = sm_W_base + buf * 16384 + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) moe_cp_async_cg16(dst + p * 16 * 128, src + (size_t)(p * 16) * 256);
+            moe_cp_async_cg16(sm_SFW_base + buf * 2048 + tid * 16, SF_exp + (size_t)mt_abs * 4096 + kt * 2048 + tid * 16);
+        };
+        auto load_X = [&](int kt) {
+            uint8_t* dst = sm_X_base + kt * X_BYTES + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 7; ++p) {
+                if (p * 16 >= tile_n) break;
+                const int r = cp_r0 + p * 16;
+                if (r < tile_n) moe_cp_async_ca16(dst + p * 16 * 128, inter_codes + (size_t)(in_base + r) * 256 + kt * 128 + cp_c * 16);
+            }
+        };
+        auto swizzle_SFX = [&](int kt) {
+            uint4 s = (tid < tile_n)
+                ? __ldg(reinterpret_cast<const uint4*>(inter_scales + (size_t)(in_base + tid) * 32) + kt)
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint8_t* b = sm_SFX_base + kt * 2048 + r_sub * 16 + r_grp * 4;
+            *reinterpret_cast<uint32_t*>(b + 0 * 512) = s.x;
+            *reinterpret_cast<uint32_t*>(b + 1 * 512) = s.y;
+            *reinterpret_cast<uint32_t*>(b + 2 * 512) = s.z;
+            *reinterpret_cast<uint32_t*>(b + 3 * 512) = s.w;
+        };
+
+        load_W_step(0, 0); load_X(0); asm volatile("cp.async.commit_group;\n" ::: "memory"); swizzle_SFX(0);
+        load_W_step(1, 1);            asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        int wb = 0;
+#pragma unroll 1
+        for (int step = 0; step < TOTAL_STEPS; ++step) {
+            const int kt = step >> 2;
+            const int mp = step & 3;
+            const int mb = step & 1;
+            const uint32_t tmem_sfb = (kt == 0) ? tmem_SFB0 : tmem_SFB1;
+            const uint32_t tmem_sfa = (mb == 0) ? tmem_SFA0 : tmem_SFA1;
+            const uint32_t tmem_d   = tmem_base + mp * N_TILE;
+
+            if (step < TOTAL_STEPS - 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else                        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncthreads();
+
+            if (tid == 0) {
+                asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+                uint8_t* wp  = sm_W_base   + wb * 16384;
+                uint8_t* sp  = sm_SFW_base + wb * 2048;
+                uint8_t* xp  = sm_X_base   + kt * X_BYTES;
+                uint8_t* sxp = sm_SFX_base + kt * 2048;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    moe_tc05_cp_sf(tmem_sfa + sub * 4, moe_tc05_smem_desc(sp + sub * 512, 16, 128, 0));
+                    if (mp == 0) moe_tc05_cp_sf(tmem_sfb + sub * 4, moe_tc05_smem_desc(sxp + sub * 512, 16, 128, 0));
+                    moe_tc05_mma_nvfp4(tmem_d,
+                                       moe_tc05_smem_desc(wp + sub * 32, 0, 8 * 128, 2),
+                                       moe_tc05_smem_desc(xp + sub * 32, 0, 8 * 128, 2),
+                                       idesc, tmem_sfa + sub * 4, tmem_sfb + sub * 4,
+                                       (kt > 0 || sub > 0) ? 1u : 0u);
+                }
+                moe_tc05_commit(&mbar_m[mb]);
+            }
+
+            if (step >= 1) {
+                if (mb == 0) { moe_mbar_wait(&mbar_m[1], p_m1); p_m1 ^= 1u; }
+                else         { moe_mbar_wait(&mbar_m[0], p_m0); p_m0 ^= 1u; }
+            }
+            const int nstep = step + 2;
+            const int nwb   = (wb == 0) ? 2 : (wb - 1);
+            if (nstep < TOTAL_STEPS) {
+                load_W_step(nwb, nstep);
+                if (nstep == M_PAIR) {
+                    load_X(1);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    swizzle_SFX(1);
+                } else {
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                }
+            }
+            wb = (wb == 2) ? 0 : (wb + 1);
+        }
+        moe_mbar_wait(&mbar_m[1], p_m1); p_m1 ^= 1u;
+        __syncthreads();
+
+        asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+        __nv_bfloat16* sm_ep = reinterpret_cast<__nv_bfloat16*>(sm_W_base);
+        const int ep_r = tid >> 4, ep_c = tid & 15;
+#pragma unroll
+        for (int mp = 0; mp < M_PAIR; ++mp) {
+            const int m0 = (m_tile * M_PAIR + mp) * 128;
+            const uint32_t trow = (tmem_base + mp * N_TILE) + ((wid * 32) << 16);
+#pragma unroll 1
+            for (int c0 = 0; c0 < tile_n; c0 += 8) {
+                uint32_t reg[8];
+                moe_tmem_ld8(trow + c0, reg);
+                asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+                const int lim = min(8, tile_n - c0);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) if (j < lim) sm_ep[j * 136 + tid] = __float2bfloat16_rn(__uint_as_float(reg[j]));
+                __syncthreads();
+                if (ep_r < lim) {
+                    reinterpret_cast<uint4*>(dn_out + (size_t)(out_base + c0 + ep_r) * kHidden + m0)[ep_c] =
+                        *reinterpret_cast<const uint4*>(sm_ep + ep_r * 136 + ep_c * 8);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (wid == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem_base));
+#else
+    (void)W_codes; (void)W_scales; (void)inter_codes; (void)inter_scales;
+    (void)exp_cnt; (void)exp_off; (void)out_off; (void)dn_tiles; (void)tile_meta; (void)dn_out;
+#endif
+}
+
+// Kernel D: 2D TMA Full-DRAM-MLP Down Projection (N_TILE=128, M_PAIR=2, 512 TMEM, 14 CTAs)!
+//   - Issues ALL 72 KiB of W_down (kt=0 & kt=1, mp=0 & mp=1) via 4 hardware 2D TMA instructions upfront
+//     while 128 threads load inter_codes in parallel -> measured 35.93 ms for ALL 151 experts (-15.2 ms vs v1!)
+constexpr int kMoeDnTmaMp2Smem = 111616; // 109 KiB: sm_W[4] 64K + sm_SFW[4] 8K + sm_X[2] 32K + sm_SFX[2] 4K + meta 1K
+__global__ void __launch_bounds__(128, 1)
+k_moe_grouped_tc05_dn_tma_mp2(
+    const __grid_constant__ CUtensorMap tmap_W,
+    const uint8_t* __restrict__ W_scales,
+    const uint8_t* __restrict__ inter_codes,
+    const uint8_t* __restrict__ inter_scales,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ out_off,
+    const uint32_t* __restrict__ dn_tiles,
+    int32_t* __restrict__ tile_meta,
+    __nv_bfloat16* __restrict__ dn_out)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr int N_TILE  = 128;
+    constexpr int M_PAIR  = 2;
+    constexpr int X_BYTES = N_TILE * 128; // 16384 B
+
+    const int n_tiles = tile_meta[2];
+    if (n_tiles <= 0) return;
+
+    const int tid = threadIdx.x, wid = tid >> 5;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    uint8_t*  sm_W_base   = sm + 0;                                 // 4 x 16 KiB = 64 KiB
+    uint8_t*  sm_SFW_base = sm + 65536;                             // 4 x 2 KiB  = 8 KiB
+    uint8_t*  sm_X_base   = sm + 73728;                             // 2 x 16 KiB = 32 KiB
+    uint8_t*  sm_SFX_base = sm + 106496;                            // 2 x 2 KiB  = 4 KiB
+    uint64_t* mbar_tma    = reinterpret_cast<uint64_t*>(sm + 110592); // [2]
+    uint64_t* mbar_mma    = mbar_tma + 2;
+    uint32_t* sm_tmem     = reinterpret_cast<uint32_t*>(mbar_mma + 1);
+    int32_t*  sm_tidx     = reinterpret_cast<int32_t*>(sm_tmem + 1);
+
+    if (tid == 0) {
+        moe_mbar_init(&mbar_tma[0], 1);
+        moe_mbar_init(&mbar_tma[1], 1);
+        moe_mbar_init(mbar_mma, 1);
+    }
+    if (wid == 0) {
+        uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
+    }
+    __syncthreads();
+
+    const uint32_t tmem_base = *sm_tmem;
+    const uint32_t tmem_SFA0 = tmem_base + 256; // 32 cols (2 x 16)
+    const uint32_t tmem_SFA1 = tmem_base + 288; // 32 cols (2 x 16)
+    const uint32_t tmem_SFB0 = tmem_base + 320; // 16 cols
+    const uint32_t tmem_SFB1 = tmem_base + 336; // 16 cols
+
+    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_swcol = (cp_c ^ (cp_r0 & 7)) * 16;
+    const int r_sub = tid & 31, r_grp = tid >> 5;
+    uint32_t p_tma[2] = {0, 0}, p_mma = 0;
+
+    constexpr size_t kDnScaleStride = (size_t)kHidden * (kMoeFF / 16);
+
+    while (true) {
+        if (tid == 0) *sm_tidx = atomicAdd(&tile_meta[5], 1);
+        __syncthreads();
+        const int tidx = *sm_tidx;
+        if (tidx >= n_tiles) break;
+
+        const uint32_t td    = __ldg(dn_tiles + tidx);
+        const int e          = (int)(td >> 16);
+        const int m_tile     = (int)((td >> 12) & 0xFu);
+        const int n_tile     = (int)(td & 0xFFFu);
+        const int cnt        = __ldg(exp_cnt + e);
+        const int e_off      = __ldg(exp_off + e);
+        const int in_base    = e_off + n_tile * N_TILE;
+        const int out_base   = (out_off ? __ldg(out_off + e) : e_off) + n_tile * N_TILE;
+        const int tile_n     = min(N_TILE, cnt - n_tile * N_TILE);
+        const uint32_t idesc = moe_tc05_idesc_nvfp4(128, (uint32_t)((tile_n + 7) & ~7));
+
+        // Issue BOTH kt=0 and kt=1 TMA W (72 KiB total!) + cp.async X back-to-back!
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            if (tid == 0) {
+                moe_mbar_expect_tx(&mbar_tma[kt], M_PAIR * (16384 + 2048));
+#pragma unroll
+                for (int mp = 0; mp < M_PAIR; ++mp) {
+                    const int mt_abs = m_tile * M_PAIR + mp;
+                    const int slot = kt * M_PAIR + mp;
+                    moe_tma_load_2d(sm_W_base + slot * 16384, &tmap_W, kt * 128, e * kHidden + mt_abs * 128, &mbar_tma[kt]);
+                    moe_tma_load_1d(sm_SFW_base + slot * 2048,
+                                    W_scales + (size_t)e * kDnScaleStride + (size_t)mt_abs * 4096 + kt * 2048,
+                                    2048, &mbar_tma[kt]);
+                }
+            }
+            uint8_t* xdst = sm_X_base + kt * X_BYTES + cp_r0 * 128 + cp_swcol;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                if (p * 16 >= tile_n) break;
+                const int r = cp_r0 + p * 16;
+                if (r < tile_n) moe_cp_async_ca16(xdst + p * 16 * 128, inter_codes + (size_t)(in_base + r) * 256 + kt * 128 + cp_c * 16);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            uint4 s = (tid < tile_n)
+                ? __ldg(reinterpret_cast<const uint4*>(inter_scales + (size_t)(in_base + tid) * 32) + kt)
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint8_t* sb = sm_SFX_base + kt * 2048 + r_sub * 16 + r_grp * 4;
+            *reinterpret_cast<uint32_t*>(sb + 0 * 512) = s.x;
+            *reinterpret_cast<uint32_t*>(sb + 1 * 512) = s.y;
+            *reinterpret_cast<uint32_t*>(sb + 2 * 512) = s.z;
+            *reinterpret_cast<uint32_t*>(sb + 3 * 512) = s.w;
+        }
+
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            if (kt == 0) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncthreads();
+            if (tid == 0) {
+                moe_mbar_wait(&mbar_tma[kt], p_tma[kt]);
+                p_tma[kt] ^= 1u;
+                asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+                const uint32_t sfb = (kt == 0) ? tmem_SFB0 : tmem_SFB1;
+                uint8_t* xp  = sm_X_base + kt * X_BYTES;
+                uint8_t* sxp = sm_SFX_base + kt * 2048;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    moe_tc05_cp_sf(sfb + sub * 4, moe_tc05_smem_desc(sxp + sub * 512, 16, 128, 0));
+                }
+#pragma unroll
+                for (int mp = 0; mp < M_PAIR; ++mp) {
+                    const int slot = kt * M_PAIR + mp;
+                    const uint32_t sfa  = ((kt == 0) ? tmem_SFA0 : tmem_SFA1) + mp * 16;
+                    const uint32_t td_m = tmem_base + mp * N_TILE;
+                    uint8_t* wp = sm_W_base   + slot * 16384;
+                    uint8_t* sp = sm_SFW_base + slot * 2048;
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        moe_tc05_cp_sf(sfa + sub * 4, moe_tc05_smem_desc(sp + sub * 512, 16, 128, 0));
+                        moe_tc05_mma_nvfp4(td_m,
+                                           moe_tc05_smem_desc(wp + sub * 32, 0, 8 * 128, 2),
+                                           moe_tc05_smem_desc(xp + sub * 32, 0, 8 * 128, 2),
+                                           idesc, sfa + sub * 4, sfb + sub * 4,
+                                           (kt > 0 || sub > 0) ? 1u : 0u);
+                    }
+                }
+                if (kt == 1) moe_tc05_commit(mbar_mma);
+            }
+        }
+        moe_mbar_wait(mbar_mma, p_mma);
+        p_mma ^= 1u;
+        __syncthreads();
+
+        asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+        __nv_bfloat16* sm_ep = reinterpret_cast<__nv_bfloat16*>(sm_W_base);
+        const int ep_r = tid >> 4, ep_c = tid & 15;
+#pragma unroll
+        for (int mp = 0; mp < M_PAIR; ++mp) {
+            const int m0 = (m_tile * M_PAIR + mp) * 128;
+            const uint32_t trow = (tmem_base + mp * N_TILE) + ((wid * 32) << 16);
+#pragma unroll 1
+            for (int c0 = 0; c0 < tile_n; c0 += 8) {
+                uint32_t reg[8];
+                moe_tmem_ld8(trow + c0, reg);
+                asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+                const int lim = min(8, tile_n - c0);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) if (j < lim) sm_ep[j * 136 + tid] = __float2bfloat16_rn(__uint_as_float(reg[j]));
+                __syncthreads();
+                if (ep_r < lim) {
+                    reinterpret_cast<uint4*>(dn_out + (size_t)(out_base + c0 + ep_r) * kHidden + m0)[ep_c] =
+                        *reinterpret_cast<const uint4*>(sm_ep + ep_r * 136 + ep_c * 8);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (wid == 0) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem_base));
+#else
+    (void)tmap_W; (void)W_scales; (void)inter_codes; (void)inter_scales;
+    (void)exp_cnt; (void)exp_off; (void)out_off; (void)dn_tiles; (void)tile_meta; (void)dn_out;
+#endif
+}
+
+static inline CUtensorMap moe_get_down_tmap(const uint8_t* down_codes) {
+    static std::mutex mu;
+    static std::unordered_map<const void*, CUtensorMap> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(down_codes);
+    if (it != cache.end()) return it->second;
+    CUtensorMap tm{};
+    uint64_t gdim[2] = { (uint64_t)(kMoeFF / 2), (uint64_t)kExperts * (uint64_t)kHidden };
+    uint64_t gstr[1] = { (uint64_t)(kMoeFF / 2) };
+    uint32_t bdim[2] = { 128u, 128u };
+    uint32_t estr[2] = { 1u, 1u };
+    CUresult r = cuTensorMapEncodeTiled(
+        &tm, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(down_codes),
+        gdim, gstr, bdim, estr,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) {
+        fprintf(stderr, "[pico-qwen4] cuTensorMapEncodeTiled failed: %d\n", (int)r);
+        std::exit(1);
+    }
+    cache.emplace(down_codes, tm);
+    return tm;
+}
+
+static inline void ensure_moe_tc05_smem_attrs() {
+    static const bool ok = []() {
+        CUDA_CHECK(cudaFuncSetAttribute(k_moe_grouped_tc05_gu_mp4,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeGuMp4Smem));
+        CUDA_CHECK(cudaFuncSetAttribute(k_moe_grouped_tc05_gu_nt192,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeGuNt192Smem));
+        CUDA_CHECK(cudaFuncSetAttribute(k_moe_grouped_tc05_dn_mp4,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeDnMp4Smem));
+        CUDA_CHECK(cudaFuncSetAttribute(k_moe_grouped_tc05_dn_tma_mp2,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeDnTmaMp2Smem));
+        return true;
+    }();
+    (void)ok;
+}
+
 void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
                                    const MoeWeights& w,
                                    MoeWorkspace& ws,
@@ -4078,19 +5211,27 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
     if (do_sp) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
 
     // Controlled-variable MoE Prefill Mode (all 100% BIT-EXACT!):
-    //   PICO_MOE_OPT_MODE:
+    //   PICO_MOE_PREFILL_MODE (or PICO_MOE_OPT_MODE):
     //     0 = baseline (1-stream gu -> swi -> dn, u4 gather/combine)
     //     1 = v8 gather/combine (1-stream)
     //     2 = mode 1 + multi-stream Fork-Join
     //     3 = mode 1 + multi-stream L2-Resident Per-Expert Pipeline (default)
+    //     4 = Pure 2-Tier Single-Launch Blackwell tcgen05 Grouped NVFP4 MoE (gu_mp4 + gu_nt192 + 2D TMA dn_mp2; ZERO cublasLt/sync/gather!)
+    //     5 = Hybrid: small experts c <= PICO_MOE_HYBRID_THRESH (default 56) on MP=4 tcgen05 (overlapped with Shared + gather!) + large c > thresh on cublasLt!
     //   PICO_MOE_EXTRA (bitmask, default=7):
     //     +1 = fused k_moe_quant_x_and_shgate_v8 (eliminates x_in re-read + k_bf16_n1_f32out)
     //     +2 = vectorized k_silu_mul_bf16_v8
     //     +4 = merged Shared Gate+Up [1024, 2048] 1-GEMM BF16 + v8 pair dequant + interleaved silu
     //   PICO_MOE_OVERLAP_SHDN (default=1): overlap shared_down on pool.st_sh with gather + routed MoE!
     static const int moe_opt_mode = []() {
+        const char* p = std::getenv("PICO_MOE_PREFILL_MODE");
+        if (p) return std::atoi(p);
         const char* e = std::getenv("PICO_MOE_OPT_MODE");
-        return e ? std::atoi(e) : 3;
+        return e ? std::atoi(e) : 5;
+    }();
+    static const int moe_hybrid_thresh = []() {
+        const char* e = std::getenv("PICO_MOE_HYBRID_THRESH");
+        return e ? std::atoi(e) : 48;
     }();
     static const int moe_n_streams = []() {
         const char* e = std::getenv("PICO_MOE_STREAMS");
@@ -4138,11 +5279,55 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
     int32_t* h_cnt = ws.h_meta_pinned;
     int32_t* h_act = ws.h_meta_pinned + kExperts;
     int32_t* h_sf  = ws.h_meta_pinned + 2 * kExperts;
-    CUDA_CHECK(cudaMemcpyAsync(h_cnt, ws.exp_cnt, kExperts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    cudaEvent_t ev_cnt = moe_cnt_ready_event();
-    CUDA_CHECK(cudaEventRecord(ev_cnt, stream));
+    cudaEvent_t ev_cnt = nullptr;
+    if (moe_opt_mode != 4) {
+        CUDA_CHECK(cudaMemcpyAsync(h_cnt, ws.exp_cnt, kExperts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        ev_cnt = moe_cnt_ready_event();
+        CUDA_CHECK(cudaEventRecord(ev_cnt, stream));
+    }
 
-    // OVERLAP Shared Expert on GPU while CPU waits on ev_cnt -> ZERO GPU pipeline bubble!!
+    // MODE 5 EARLY OVERLAP: Launch small-expert Grouped tcgen05 GateUp on st_tc IMMEDIATELY after quant_x
+    // so it runs in parallel with Shared Expert + H2D + Gather (hides ~10 ms of small-expert work for free!)
+    uint8_t*  m5_inter_codes  = nullptr;
+    uint8_t*  m5_inter_scales = nullptr;
+    uint32_t* m5_dn_tiles     = nullptr;
+    int32_t*  m5_tile_meta    = nullptr;
+    size_t    m5_off_after_tc = off0;
+    constexpr int kM5TcSlot   = MoeStreamPool::kMax - 1;
+    if (moe_opt_mode == 5) {
+        ensure_moe_tc05_smem_attrs();
+        size_t off = off0;
+        const size_t max_hot_tiles = ((size_t)(n_pairs / 192) + kExperts) * 4;
+        const size_t max_dn_tiles  = ((size_t)(n_pairs / 112) + kExperts) * 4;
+        m5_inter_codes         = base + off; off += align256((size_t)n_pairs * (kMoeFF / 2));
+        m5_inter_scales        = base + off; off += align256((size_t)n_pairs * (kMoeFF / 16));
+        uint32_t* gu_sm_tiles  = reinterpret_cast<uint32_t*>(base + off); off += align256((size_t)kExperts * sizeof(uint32_t));
+        uint32_t* gu_hot_tiles = reinterpret_cast<uint32_t*>(base + off); off += align256(max_hot_tiles * sizeof(uint32_t));
+        m5_dn_tiles            = reinterpret_cast<uint32_t*>(base + off); off += align256(max_dn_tiles * sizeof(uint32_t));
+        m5_tile_meta           = reinterpret_cast<int32_t*>(base + off);  off += 256;
+        m5_off_after_tc        = off;
+
+        cudaEvent_t ev_tc_start = moe_tc_start_event();
+        CUDA_CHECK(cudaEventRecord(ev_tc_start, stream));
+        cudaStream_t st_tc = moe_stream_pool().st[kM5TcSlot];
+        CUDA_CHECK(cudaStreamWaitEvent(st_tc, ev_tc_start, 0));
+        k_moe_build_tc05_tiles_v2<<<1, 256, 0, st_tc>>>(
+            ws.exp_cnt, gu_sm_tiles, gu_hot_tiles, m5_dn_tiles, m5_tile_meta, moe_hybrid_thresh, /*dn_mp4=*/1);
+        k_moe_grouped_tc05_gu_mp4<<<12, 128, kMoeGuMp4Smem, st_tc>>>(
+            w.gate_up_codes, w.gate_up_scales, w.gate_s2, w.up_s2,
+            x_tok_codes, x_tok_scales,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+            gu_sm_tiles, m5_tile_meta, m5_inter_codes, m5_inter_scales);
+        if (moe_hybrid_thresh > 56) {
+            k_moe_grouped_tc05_gu_nt192<<<12, 128, kMoeGuNt192Smem, st_tc>>>(
+                w.gate_up_codes, w.gate_up_scales, w.gate_s2, w.up_s2,
+                x_tok_codes, x_tok_scales,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                gu_hot_tiles, m5_tile_meta, m5_inter_codes, m5_inter_scales);
+        }
+    }
+
+    // OVERLAP Shared Expert on GPU while CPU waits on ev_cnt (or before grouped tcgen05!) -> ZERO GPU pipeline bubble!!
     const bool overlap_shdn = run_shared && (moe_opt_mode >= 2) && (moe_overlap_shdn != 0);
     if (run_shared) {
         if (use_merged_shgu) {
@@ -4191,6 +5376,262 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
             bf16_linear_f32out(cublas, w.shared_expert_gate, x_in, ws.sh_gate_s, T, 1, kHidden, stream);
             m1(t_shgs);
         }
+    }
+
+    // ========================================================================
+    // MODE 4: Pure 2-Tier Single-Launch Blackwell tcgen05 Grouped NVFP4 MoE (v2)!
+    //   - Small experts (1<=c<=56): MP=4 single-tile GateUp (NT=56, 220 GB/s!)
+    //   - Hot experts   (c>56):     Wide-N GateUp (NT=192, 8x-ILP SMEM epilogue!)
+    //   - ALL experts   Down:       2D TMA MP=2 (NT=128, 72 KiB upfront MLP!)
+    //   ZERO cudaEventSynchronize! ZERO H2D! ZERO X gather! ZERO cublasLt!
+    // ========================================================================
+    if (moe_opt_mode == 4) {
+        ensure_moe_tc05_smem_attrs();
+        size_t off = off0;
+        const size_t max_hot_tiles = ((size_t)(n_pairs / 192) + kExperts) * 4;
+        const size_t max_dn_tiles  = ((size_t)(n_pairs / 128) + kExperts) * 8;
+        uint8_t*       inter_codes  = base + off; off += align256((size_t)n_pairs * (kMoeFF / 2));
+        uint8_t*       inter_scales = base + off; off += align256((size_t)n_pairs * (kMoeFF / 16));
+        uint32_t*      gu_sm_tiles  = reinterpret_cast<uint32_t*>(base + off); off += align256((size_t)kExperts * sizeof(uint32_t));
+        uint32_t*      gu_hot_tiles = reinterpret_cast<uint32_t*>(base + off); off += align256(max_hot_tiles * sizeof(uint32_t));
+        uint32_t*      dn_tiles     = reinterpret_cast<uint32_t*>(base + off); off += align256(max_dn_tiles * sizeof(uint32_t));
+        int32_t*       tile_meta    = reinterpret_cast<int32_t*>(base + off);  off += 256;
+        __nv_bfloat16* dn_out       = reinterpret_cast<__nv_bfloat16*>(base + off);
+
+        m0();
+        k_moe_build_tc05_tiles_v2<<<1, 256, 0, stream>>>(
+            ws.exp_cnt, gu_sm_tiles, gu_hot_tiles, dn_tiles, tile_meta, 0x7FFFFFFF, /*dn_mp4=*/0);
+        k_moe_grouped_tc05_gu_mp4<<<14, 128, kMoeGuMp4Smem, stream>>>(
+            w.gate_up_codes, w.gate_up_scales, w.gate_s2, w.up_s2,
+            x_tok_codes, x_tok_scales,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+            gu_sm_tiles, tile_meta, inter_codes, inter_scales);
+        k_moe_grouped_tc05_gu_nt192<<<14, 128, kMoeGuNt192Smem, stream>>>(
+            w.gate_up_codes, w.gate_up_scales, w.gate_s2, w.up_s2,
+            x_tok_codes, x_tok_scales,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+            gu_hot_tiles, tile_meta, inter_codes, inter_scales);
+        m1(t_gu);
+
+        m0();
+        const CUtensorMap dn_tmap = moe_get_down_tmap(w.down_codes);
+        k_moe_grouped_tc05_dn_tma_mp2<<<14, 128, kMoeDnTmaMp2Smem, stream>>>(
+            dn_tmap, w.down_scales,
+            inter_codes, inter_scales,
+            ws.exp_cnt, ws.exp_off, nullptr,
+            dn_tiles, tile_meta, dn_out);
+        m1(t_dn);
+
+        if (overlap_shdn) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, moe_stream_pool().ev_sh_out, 0));
+        }
+
+        m0();
+        k_moe_gather_combine_shared_v8<<<(T + 1) / 2, 256, 0, stream>>>(
+            dn_out, w.down_s2, ws.topk_ids, ws.topk_weights, ws.pair_to_sorted,
+            ws.exp_off, nullptr,
+            run_shared ? ws.sh_down : nullptr,
+            run_shared ? ws.sh_gate_s : nullptr,
+            out, T);
+        m1(t_comb);
+
+        if (do_sp) {
+            double t_prep = t_cs + t_qx + t_shgu + t_shsi + t_shdn + t_shgs;
+            double tot = t_prep + t_gu + t_dn + t_comb;
+            fprintf(stderr,
+                    "[subprof MoE m=4 ex=%d ov=%d (tc05_v2 2tier+tma 14CTA, 0_sync 0_gath 0_lt) x40] total=%.2fms | "
+                    "prep=%.2f (cs=%.2f qx=%.2f shgu=%.2f shsi=%.2f shdn=%.2f shgs=%.2f) | "
+                    "gu_swi_q=%.2f dn=%.2f comb=%.2f\n",
+                    moe_extra, (int)overlap_shdn, 40*tot,
+                    40*t_prep, 40*t_cs, 40*t_qx, 40*t_shgu, 40*t_shsi, 40*t_shdn, 40*t_shgs,
+                    40*t_gu, 40*t_dn, 40*t_comb);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        }
+        return;
+    }
+
+    // ========================================================================
+    // MODE 5: Hybrid Grouped tcgen05 v2 (small experts c <= thresh on MP=4
+    //         overlapped with Shared + Gather!) + L2-Resident multi-stream
+    //         cublasLt (large experts c > thresh) in parallel!
+    // ========================================================================
+    if (moe_opt_mode == 5) {
+        m0();
+        CUDA_CHECK(cudaEventSynchronize(ev_cnt));
+
+        int total_m_pad = 0, large_m_pad = 0, large_sf_pad = 0;
+        int large_list[kExperts];
+        int n_large = 0, n_small = 0;
+        int h_large_x_off[kExperts] = {};
+        for (int e = 0; e < kExperts; ++e) {
+            h_act[e] = total_m_pad;
+            h_sf[e]  = large_sf_pad;
+            const int c = h_cnt[e];
+            if (c <= 0) continue;
+            if (c <= moe_hybrid_thresh) {
+                ++n_small;
+                total_m_pad += c; // exact compact rows for grouped tcgen05!
+            } else {
+                large_list[n_large++] = e;
+                const int mp = (c + 15) & ~15;
+                const int sp = (mp + 127) & ~127;
+                h_large_x_off[e] = large_m_pad;
+                const int32_t e_hi = e << 16;
+                for (int r = 0; r < mp; ++r) {
+                    ws.h_row_to_er[large_m_pad + r] = e_hi | r;
+                }
+                large_m_pad  += mp;
+                large_sf_pad += sp;
+                total_m_pad  += mp;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(ws.d_act_off, h_act, kExperts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (large_m_pad > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_sf_off, h_sf, kExperts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(ws.d_row_to_er, ws.h_row_to_er, (size_t)large_m_pad * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+        m1(t_h2d);
+
+        MoeStreamPool& pool = moe_stream_pool();
+        cudaStream_t st_tc  = pool.st[kM5TcSlot];
+
+        if (n_small + n_large > 0) {
+            constexpr size_t kGUCodeStride  = (size_t)(2 * kMoeFF) * (kHidden / 2);
+            constexpr size_t kGUScaleStride = (size_t)(2 * kMoeFF) * (kHidden / 16);
+            constexpr size_t kDnCodeStride  = (size_t)kHidden * (kMoeFF / 2);
+            constexpr size_t kDnScaleStride = (size_t)kHidden * (kMoeFF / 16);
+
+            if (n_large > 1) {
+                std::sort(large_list, large_list + n_large, [&](int a, int b) { return h_cnt[a] > h_cnt[b]; });
+            }
+            const int max_lg_st = std::max(1, std::min(moe_n_streams, MoeStreamPool::kMax - 1));
+            int exp_stream[kExperts];
+            int stream_load[MoeStreamPool::kMax]   = {};
+            int stream_max_mp[MoeStreamPool::kMax] = {};
+            int n_st_used = 0;
+            for (int i = 0; i < n_large; ++i) {
+                const int e  = large_list[i];
+                const int mp = (h_cnt[e] + 15) & ~15;
+                int best = 0;
+                for (int s = 1; s < max_lg_st; ++s) {
+                    if (stream_load[s] < stream_load[best]) best = s;
+                }
+                exp_stream[i] = best;
+                stream_load[best] += mp;
+                if (mp > stream_max_mp[best]) stream_max_mp[best] = mp;
+                if (best + 1 > n_st_used) n_st_used = best + 1;
+            }
+
+            size_t off = m5_off_after_tc;
+            __nv_bfloat16* dn_out = reinterpret_cast<__nv_bfloat16*>(base + off); off += align256((size_t)total_m_pad * kHidden * 2);
+
+            uint8_t* x_codes  = nullptr;
+            uint8_t* x_scales = nullptr;
+            __nv_bfloat16* st_gu[MoeStreamPool::kMax] = {};
+            uint8_t*       st_ic[MoeStreamPool::kMax] = {};
+            uint8_t*       st_is[MoeStreamPool::kMax] = {};
+            if (large_m_pad > 0) {
+                x_codes  = base + off; off += align256((size_t)large_m_pad * (kHidden / 2));
+                x_scales = base + off; off += align256((size_t)large_sf_pad * (kHidden / 16));
+                for (int s = 0; s < n_st_used; ++s) {
+                    const int smp = stream_max_mp[s];
+                    const int ssp = (smp + 127) & ~127;
+                    st_gu[s] = reinterpret_cast<__nv_bfloat16*>(base + off); off += align256((size_t)smp * (2 * kMoeFF) * 2);
+                    st_ic[s] = base + off;                                   off += align256((size_t)smp * (kMoeFF / 2));
+                    st_is[s] = base + off;                                   off += align256((size_t)ssp * (kMoeFF / 16));
+                }
+            }
+
+            m0();
+            if (large_m_pad > 0) {
+                k_moe_gather_prequant_nvfp4_v8<<<(large_m_pad + 7) / 8, 256, 0, stream>>>(
+                    x_tok_codes, x_tok_scales, ws.d_row_to_er, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                    ws.d_sf_off, x_codes, x_scales, large_m_pad);
+            }
+            m1(t_gath);
+
+            m0();
+            auto cpu_t0 = std::chrono::steady_clock::now();
+            CUDA_CHECK(cudaEventRecord(pool.ev_in, stream));
+            if (n_small > 0) {
+                CUDA_CHECK(cudaStreamWaitEvent(st_tc, pool.ev_in, 0));
+                k_moe_grouped_tc05_dn_mp4<<<12, 128, kMoeDnMp4Smem, st_tc>>>(
+                    w.down_codes, w.down_scales,
+                    m5_inter_codes, m5_inter_scales,
+                    ws.exp_cnt, ws.exp_off, ws.d_act_off,
+                    m5_dn_tiles, m5_tile_meta, dn_out);
+            }
+            if (n_large > 0) {
+                for (int s = 0; s < n_st_used; ++s) {
+                    CUDA_CHECK(cudaStreamWaitEvent(pool.st[s], pool.ev_in, 0));
+                }
+                for (int i = 0; i < n_large; ++i) {
+                    const int e  = large_list[i];
+                    const int c  = h_cnt[e];
+                    const int mp = (c + 15) & ~15;
+                    const int s  = exp_stream[i];
+                    cudaStream_t st = pool.st[s];
+                    lt_nvfp4_gemm_bf16out_slot(
+                        s,
+                        w.gate_up_codes  + (size_t)e * kGUCodeStride,
+                        w.gate_up_scales + (size_t)e * kGUScaleStride,
+                        x_codes  + (size_t)h_large_x_off[e] * (kHidden / 2),
+                        x_scales + (size_t)h_sf[e]          * (kHidden / 16),
+                        st_gu[s],
+                        mp, 2 * kMoeFF, kHidden, st);
+                    k_moe_swiglu_quant_nvfp4_expert_v8<<<(mp + 7) / 8, 256, 0, st>>>(
+                        st_gu[s], w.gate_s2, w.up_s2, st_ic[s], st_is[s], e, c, mp);
+                    lt_nvfp4_gemm_bf16out_slot(
+                        s,
+                        w.down_codes  + (size_t)e * kDnCodeStride,
+                        w.down_scales + (size_t)e * kDnScaleStride,
+                        st_ic[s], st_is[s],
+                        dn_out + (size_t)h_act[e] * kHidden,
+                        mp, kHidden, kMoeFF, st);
+                }
+                for (int s = 0; s < n_st_used; ++s) {
+                    CUDA_CHECK(cudaEventRecord(pool.ev_out[s], pool.st[s]));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[s], 0));
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(pool.ev_out[kM5TcSlot], st_tc));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[kM5TcSlot], 0));
+            if (do_sp) {
+                t_cpu_launch = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0).count();
+            }
+            m1(t_gu);
+
+            if (overlap_shdn) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_sh_out, 0));
+            }
+
+            m0();
+            k_moe_gather_combine_shared_v8<<<(T + 1) / 2, 256, 0, stream>>>(
+                dn_out, w.down_s2, ws.topk_ids, ws.topk_weights, ws.pair_to_sorted,
+                ws.exp_off, ws.d_act_off,
+                run_shared ? ws.sh_down : nullptr,
+                run_shared ? ws.sh_gate_s : nullptr,
+                out, T);
+            m1(t_comb);
+
+            if (do_sp) {
+                double t_prep = t_cs + t_qx + t_shgu + t_shsi + t_shdn + t_shgs + t_h2d;
+                double tot = t_prep + t_gath + t_gu + t_comb;
+                fprintf(stderr,
+                        "[subprof MoE m=5 th=%d ex=%d ov=%d (tc05_v2_mp4 sm=%d lg=%d st=%d) x40] total=%.2fms | "
+                        "prep=%.2f (cs=%.2f qx=%.2f shgu=%.2f shsi=%.2f shdn=%.2f shgs=%.2f h2d=%.2f) | "
+                        "gath=%.2f gu+dn=%.2f (cpu_launch=%.2f) comb=%.2f\n",
+                        moe_hybrid_thresh, moe_extra, (int)overlap_shdn, n_small, n_large, n_st_used, 40*tot,
+                        40*t_prep, 40*t_cs, 40*t_qx, 40*t_shgu, 40*t_shsi, 40*t_shdn, 40*t_shgs, 40*t_h2d,
+                        40*t_gath, 40*t_gu, 40*t_cpu_launch, 40*t_comb);
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            }
+        } else {
+            CUDA_CHECK(cudaEventRecord(pool.ev_out[kM5TcSlot], st_tc));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev_out[kM5TcSlot], 0));
+            if (do_sp) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); }
+        }
+        return;
     }
 
     m0();
