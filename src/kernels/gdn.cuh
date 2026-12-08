@@ -31,7 +31,8 @@ void gdn_forward(cublasHandle_t cublas,
                  bool update_state,
                  cudaStream_t stream,
                  bool defer_write = false,
-                 const int32_t* d_gdn_pending = nullptr);
+                 const int32_t* d_gdn_pending = nullptr,
+                 const float** out_deferred_scale = nullptr);
 
 void gdn_forward_batch(cublasHandle_t cublas,
                        const GdnWeights& w,

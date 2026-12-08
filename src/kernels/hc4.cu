@@ -2689,7 +2689,8 @@ __global__ void k_hc4_inject_add_norm_and_injw(__nv_bfloat16* __restrict__ hyper
                                                const float* __restrict__ abl_u0,        // [2048] or nullptr
                                                const float* __restrict__ abl_u1,        // [2048] or nullptr
                                                float abl_a0,
-                                               float abl_a1) {
+                                               float abl_a1,
+                                               const float* __restrict__ block_out_scale = nullptr) {
     const int t    = blockIdx.x;
     const int tx   = threadIdx.x; // 0..255
     const int lane = tx & 31, wid = tx >> 5;
@@ -2708,6 +2709,14 @@ __global__ void k_hc4_inject_add_norm_and_injw(__nv_bfloat16* __restrict__ hyper
     const __nv_bfloat162* bp2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
     float2 b0 = __bfloat1622float2(bp2[0]), b1 = __bfloat1622float2(bp2[1]);
     float2 b2 = __bfloat1622float2(bp2[2]), b3 = __bfloat1622float2(bp2[3]);
+    if (block_out_scale != nullptr) {
+        const float4* sp = reinterpret_cast<const float4*>(block_out_scale) + tx * 2;
+        const float4 s0 = __ldg(sp + 0), s1 = __ldg(sp + 1);
+        b0 = __bfloat1622float2(__floats2bfloat162_rn(b0.x * s0.x, b0.y * s0.y));
+        b1 = __bfloat1622float2(__floats2bfloat162_rn(b1.x * s0.z, b1.y * s0.w));
+        b2 = __bfloat1622float2(__floats2bfloat162_rn(b2.x * s1.x, b2.y * s1.y));
+        b3 = __bfloat1622float2(__floats2bfloat162_rn(b3.x * s1.z, b3.y * s1.w));
+    }
 
     __shared__ float smem[8];
     __shared__ float sm_inj[4][8];
@@ -2845,7 +2854,8 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
                                                        const float* __restrict__ abl_u0,        // [2048] or nullptr
                                                        const float* __restrict__ abl_u1,        // [2048] or nullptr
                                                        float abl_a0,
-                                                       float abl_a1) {
+                                                       float abl_a1,
+                                                       const float* __restrict__ block_out_scale = nullptr) {
     const int t    = blockIdx.x;
     const int tx   = threadIdx.x; // 0..255
     const int lane = tx & 31, wid = tx >> 5;
@@ -2863,6 +2873,14 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
     const __nv_bfloat162* bp2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
     float2 b0 = __bfloat1622float2(bp2[0]), b1 = __bfloat1622float2(bp2[1]);
     float2 b2 = __bfloat1622float2(bp2[2]), b3 = __bfloat1622float2(bp2[3]);
+    if (block_out_scale != nullptr) {
+        const float4* sp = reinterpret_cast<const float4*>(block_out_scale) + tx * 2;
+        const float4 s0 = __ldg(sp + 0), s1 = __ldg(sp + 1);
+        b0 = __bfloat1622float2(__floats2bfloat162_rn(b0.x * s0.x, b0.y * s0.y));
+        b1 = __bfloat1622float2(__floats2bfloat162_rn(b1.x * s0.z, b1.y * s0.w));
+        b2 = __bfloat1622float2(__floats2bfloat162_rn(b2.x * s1.x, b2.y * s1.y));
+        b3 = __bfloat1622float2(__floats2bfloat162_rn(b3.x * s1.z, b3.y * s1.w));
+    }
 
     __shared__ float sm_inv[4];
     __shared__ float sm_red[4][8];
@@ -3081,7 +3099,8 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
                                                   const float* __restrict__ abl_u0,
                                                   const float* __restrict__ abl_u1,
                                                   float abl_a0,
-                                                  float abl_a1) {
+                                                  float abl_a1,
+                                                  const float* __restrict__ block_out_scale = nullptr) {
     const int t    = blockIdx.x;
     const int tx   = threadIdx.x; // 0..127 -> 16 BF16 (32 bytes)
     const int lane = tx & 31, wid = tx >> 5;
@@ -3097,11 +3116,25 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
     ld_v8_u32(block_out + (size_t)t * kHidden + tx * 16, bv);
     const __nv_bfloat162* bp2 = reinterpret_cast<const __nv_bfloat162*>(bv);
     float bf[16];
+    if (block_out_scale != nullptr) {
+        const float4* sp = reinterpret_cast<const float4*>(block_out_scale) + tx * 4;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float2 p = __bfloat1622float2(bp2[j]);
-        bf[j * 2 + 0] = p.x;
-        bf[j * 2 + 1] = p.y;
+        for (int q = 0; q < 4; ++q) {
+            const float4 sc = __ldg(sp + q);
+            float2 p0 = __bfloat1622float2(bp2[q * 2 + 0]);
+            float2 p1 = __bfloat1622float2(bp2[q * 2 + 1]);
+            p0 = __bfloat1622float2(__floats2bfloat162_rn(p0.x * sc.x, p0.y * sc.y));
+            p1 = __bfloat1622float2(__floats2bfloat162_rn(p1.x * sc.z, p1.y * sc.w));
+            bf[q * 4 + 0] = p0.x; bf[q * 4 + 1] = p0.y;
+            bf[q * 4 + 2] = p1.x; bf[q * 4 + 3] = p1.y;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 p = __bfloat1622float2(bp2[j]);
+            bf[j * 2 + 0] = p.x;
+            bf[j * 2 + 1] = p.y;
+        }
     }
 
     __shared__ float smem[4];
@@ -3561,7 +3594,8 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         const AblateSubspace* ablate,
                         const float* moe_part4,
                         const __nv_bfloat16* moe_sh_out,
-                        const float* moe_sh_gate) {
+                        const float* moe_sh_gate,
+                        const float* block_out_scale) {
     const float* abl_u0 = ablate ? ablate->u0 : nullptr;
     const float* abl_u1 = ablate ? ablate->u1 : nullptr;
     const float  abl_a0 = ablate ? ablate->alpha0 : 0.0f;
@@ -3588,7 +3622,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             k_hc4_inject_add_norm_and_injw<<<T, 256, 0, stream>>>(
                 hyper, block_out, inject_w_inout, next_hc.hc_norm,
                 inject_w_inout ? next_hc.block_inject : nullptr, scratch_xn,
-                abl_u0, abl_u1, abl_a0, abl_a1);
+                abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
             m1(t_inj);
             m0();
             dense_linear(cublas, next_hc.down, scratch_xn, scratch_down, T, fp8_scratch, stream, false);
@@ -3611,7 +3645,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             k_hc4_inject_add_norm_and_injw_v8<false><<<T, 128, 0, stream>>>(
                 hyper, block_out, inject_w_inout, next_hc.hc_norm,
                 inject_w_inout ? next_hc.block_inject : nullptr, scratch_xn,
-                abl_u0, abl_u1, abl_a0, abl_a1);
+                abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
             m1(t_inj);
             m0();
             dense_linear(cublas, next_hc.down, scratch_xn, scratch_down, T, fp8_scratch, stream, false);
@@ -3643,7 +3677,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             const bool use_v8_mix   = (hc4_mode >= 5);
             const int kTile = (hc4_mode == 15) ? 512
                             : ((hc4_mode == 16) ? 640
-                            : ((hc4_mode == 17) ? 768
+                            : ((hc4_mode == 17) ? ((T == 2048) ? 1024 : ((T >= 3072) ? 896 : 768))
                             : ((hc4_mode == 18) ? 896
                             : ((hc4_mode == 19) ? 1024
                             : ((hc4_mode == 9) ? 1024
@@ -3679,7 +3713,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         next_hc.hc_norm,
                         inject_w_inout ? next_hc.block_inject : nullptr,
                         scratch_xn,
-                        abl_u0, abl_u1, abl_a0, abl_a1);
+                        abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                 } else if (use_v8_inj) {
                     if (use_cs_hy) {
                         k_hc4_inject_add_norm_and_injw_v8<true><<<ts, 128, 0, stream>>>(
@@ -3689,7 +3723,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                             next_hc.hc_norm,
                             inject_w_inout ? next_hc.block_inject : nullptr,
                             scratch_xn,
-                            abl_u0, abl_u1, abl_a0, abl_a1);
+                            abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                     } else {
                         k_hc4_inject_add_norm_and_injw_v8<false><<<ts, 128, 0, stream>>>(
                             hyper + (size_t)t0 * kHCDim,
@@ -3698,7 +3732,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                             next_hc.hc_norm,
                             inject_w_inout ? next_hc.block_inject : nullptr,
                             scratch_xn,
-                            abl_u0, abl_u1, abl_a0, abl_a1);
+                            abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                     }
                 } else if (use_cs_all) {
                     k_hc4_inject_add_norm_and_injw<true, true><<<ts, 256, 0, stream>>>(
@@ -3708,7 +3742,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         next_hc.hc_norm,
                         inject_w_inout ? next_hc.block_inject : nullptr,
                         scratch_xn,
-                        abl_u0, abl_u1, abl_a0, abl_a1);
+                        abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                 } else if (use_cs_hy) {
                     k_hc4_inject_add_norm_and_injw<true, false><<<ts, 256, 0, stream>>>(
                         hyper + (size_t)t0 * kHCDim,
@@ -3717,7 +3751,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         next_hc.hc_norm,
                         inject_w_inout ? next_hc.block_inject : nullptr,
                         scratch_xn,
-                        abl_u0, abl_u1, abl_a0, abl_a1);
+                        abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                 } else {
                     k_hc4_inject_add_norm_and_injw<false, false><<<ts, 256, 0, stream>>>(
                         hyper + (size_t)t0 * kHCDim,
@@ -3726,7 +3760,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         next_hc.hc_norm,
                         inject_w_inout ? next_hc.block_inject : nullptr,
                         scratch_xn,
-                        abl_u0, abl_u1, abl_a0, abl_a1);
+                        abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
                 }
                 m1(t_inj);
 
@@ -3898,7 +3932,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
     k_hc4_inject_add_norm_and_injw<<<T, 256, 0, stream>>>(
         hyper, block_out, inject_w_inout, next_hc.hc_norm,
         inject_w_inout ? next_hc.block_inject : nullptr, scratch_xn,
-        abl_u0, abl_u1, abl_a0, abl_a1);
+        abl_u0, abl_u1, abl_a0, abl_a1, block_out_scale);
     hc4_mix(cublas, next_hc, hyper, mixed_out, nullptr, scratch_xn, scratch_down, scratch_up,
             fp8_scratch, T, stream, true);
 }

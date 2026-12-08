@@ -44,6 +44,7 @@ struct LtManager {
     cublasLtMatmulDesc_t nvfp4_slot_desc[kNvfp4Slots] = {};
     LtPlan* nvfp4_gu_fast[kFastMpMax + 1]             = {};
     LtPlan* nvfp4_dn_fast[kFastMpMax + 1]             = {};
+    std::unordered_map<uint64_t, LtPlan> bf16_plans;
     std::unordered_map<uint64_t, LtPlan> fp8_plans;
     std::unordered_map<uint64_t, LtPlan> fp8_fp8out_plans;
     std::unordered_map<uint64_t, LtPlan> nvfp4_plans;
@@ -89,6 +90,12 @@ struct LtManager {
             if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
             if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
         }
+        for (auto& kv : bf16_plans) {
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+            if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
+            if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
+            if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
+        }
         for (auto& kv : fp8_plans) {
             if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
             if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
@@ -111,6 +118,98 @@ struct LtManager {
 
     static inline uint64_t plan_key(int M_pad, int N, int K) {
         return ((uint64_t)(uint32_t)N << 40) | ((uint64_t)(uint32_t)M_pad << 20) | (uint64_t)(uint32_t)K;
+    }
+
+    LtPlan& get_bf16_plan(int M, int N, int K,
+                          bool allow_autotune = true,
+                          void* ext_tune_buf = nullptr,
+                          size_t ext_tune_bytes = 0) {
+        ensure_init();
+        uint64_t key = plan_key(M, N, K);
+        auto it = bf16_plans.find(key);
+        if (it != bf16_plans.end()) return it->second;
+
+        LtPlan p{};
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.A, CUDA_R_16BF, K, N, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.B, CUDA_R_16BF, K, M, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.C, CUDA_R_16BF, N, M, N));
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.workspace_bytes, sizeof(ctx.workspace_bytes)));
+        cublasLtMatmulHeuristicResult_t res[16] = {};
+        int ret = 0;
+        const int req = (allow_autotune && M >= 256) ? 16 : 1;
+        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+            ctx.handle, p.desc, p.A, p.B, p.C, p.C, pref, req, res, &ret));
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (ret == 0) {
+            fprintf(stderr, "[pico-qwen4] cuBLASLt BF16 heuristic failed for M=%d N=%d K=%d\n", M, N, K);
+            std::exit(1);
+        }
+        p.algo = res[0].algo;
+
+        static const bool bf16_autotune_en = []() {
+            const char* e = std::getenv("PICO_FP8_AUTOTUNE");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        if (bf16_autotune_en && allow_autotune && M >= 256 && ret > 1) {
+            auto al256 = [](size_t b) { return (b + 255ull) & ~255ull; };
+            const size_t szA = al256((size_t)N * K * 2);
+            const size_t szB = al256((size_t)M * K * 2);
+            const size_t szD = al256((size_t)M * N * 2);
+            const size_t need = szA + szB + szD;
+            void* own_buf = nullptr;
+            uint8_t* tbuf = nullptr;
+            if (ext_tune_buf && ext_tune_bytes >= need) {
+                tbuf = static_cast<uint8_t*>(ext_tune_buf);
+            } else if (need <= (96ull << 20) && cudaMalloc(&own_buf, need) == cudaSuccess) {
+                CUDA_CHECK(cudaMemset(own_buf, 0x3c, need));
+                tbuf = static_cast<uint8_t*>(own_buf);
+            }
+            if (tbuf) {
+                const __nv_bfloat16* dA = reinterpret_cast<const __nv_bfloat16*>(tbuf);
+                const __nv_bfloat16* dB = reinterpret_cast<const __nv_bfloat16*>(tbuf + szA);
+                __nv_bfloat16*       dD = reinterpret_cast<__nv_bfloat16*>(tbuf + szA + szB);
+                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                CUDA_CHECK(cudaEventCreate(&e0));
+                CUDA_CHECK(cudaEventCreate(&e1));
+                const float alpha = 1.0f, beta = 0.0f;
+                float best_ms = FLT_MAX;
+                for (int i = 0; i < ret; ++i) {
+                    if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+                    if (cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
+                                       dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0) != CUBLAS_STATUS_SUCCESS) {
+                        continue;
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    float ms[5];
+                    for (int it = 0; it < 5; ++it) {
+                        CUDA_CHECK(cudaEventRecord(e0, 0));
+                        CUBLAS_CHECK(cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
+                                                    dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0));
+                        CUDA_CHECK(cudaEventRecord(e1, 0));
+                        CUDA_CHECK(cudaEventSynchronize(e1));
+                        CUDA_CHECK(cudaEventElapsedTime(&ms[it], e0, e1));
+                    }
+                    std::sort(ms, ms + 5);
+                    if (ms[2] < best_ms) {
+                        best_ms = ms[2];
+                        p.algo = res[i].algo;
+                    }
+                }
+                CUDA_CHECK(cudaEventDestroy(e0));
+                CUDA_CHECK(cudaEventDestroy(e1));
+                if (own_buf) cudaFree(own_buf);
+            }
+        }
+        return bf16_plans.emplace(key, p).first->second;
     }
 
     LtPlan& get_fp8_plan(int M_pad, int N, int K,
@@ -361,10 +460,10 @@ struct LtManager {
         CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)));
 
-        cublasLtMatmulHeuristicResult_t res[4] = {};
+        cublasLtMatmulHeuristicResult_t res[16] = {};
         int ret = 0;
         CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-            ctx.handle, gp.desc, gp.A, gp.B, gp.D, gp.D, pref, 4, res, &ret));
+            ctx.handle, gp.desc, gp.A, gp.B, gp.D, gp.D, pref, 16, res, &ret));
         cublasLtMatmulPreferenceDestroy(pref);
         if (ret == 0) {
             fprintf(stderr, "[pico-qwen4] cuBLASLt Grouped NVFP4 heuristic failed for G=%d avgM=%d N=%d K=%d\n",
@@ -375,7 +474,20 @@ struct LtManager {
             const char* e = std::getenv("PICO_MOE_GRP_HEUR");
             return e ? std::atoi(e) : 0;
         }();
-        const int pick = std::max(0, std::min(ret - 1, grp_heur_idx));
+        static const int grp_heur_gu = []() {
+            const char* e = std::getenv("PICO_MOE_GRP_HEUR_GU");
+            return e ? std::atoi(e) : -1;
+        }();
+        static const int grp_heur_dn = []() {
+            const char* e = std::getenv("PICO_MOE_GRP_HEUR_DN");
+            return e ? std::atoi(e) : -1;
+        }();
+        const int want = (K == kHidden && grp_heur_gu >= 0) ? grp_heur_gu
+                       : ((K == kMoeFF && grp_heur_dn >= 0) ? grp_heur_dn : grp_heur_idx);
+        const int pick = std::max(0, std::min(ret - 1, want));
+        if (std::getenv("PICO_SUBPROF") && slot == 0) {
+            fprintf(stderr, "[subprof LT_GRP] G=%d avg=%d N=%d K=%d ret=%d pick=%d\n", G, avg_b, N, K, ret, pick);
+        }
         gp.algo = res[pick].algo;
         return nvfp4_grouped_plans.emplace(key, gp).first->second;
     }
@@ -3901,6 +4013,11 @@ void bf16_linear(cublasHandle_t cublas,
         else            dispatch_bf16_smallm<false, false>(W, X, Y, M, N, K, stream);
         return;
     }
+    if (!accumulate && M >= 256 && (M & 15) == 0 &&
+        ((N == 256 && K == 8192) || (N == 2 * kSharedFF && K == kHidden))) {
+        lt_bf16_gemm_bf16out(W, X, Y, M, N, K, stream);
+        return;
+    }
     const float alpha = 1.0f;
     const float beta  = accumulate ? 1.0f : 0.0f;
     CUBLAS_CHECK(cublasSetStream(cublas, stream));
@@ -3994,6 +4111,8 @@ void lt_warmup_prefill_plans() {
         {64,   2048, 10240}, // dflash2.fc (B=8, blk=8)
         {2048, 2048, 10240}, // dflash2.fc
         {4096, 2048, 10240},
+        {2048, 2048, 512},   // moe.shared_down (2048)
+        {4096, 2048, 512},   // moe.shared_down (4096)
     };
     // Reuse one single 96 MiB scratch allocation across all large prefill FP8 shapes during warmup autotune!
     void* tune_buf = nullptr;
@@ -4003,6 +4122,19 @@ void lt_warmup_prefill_plans() {
     }
     for (const auto& s : dense_shapes) {
         m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+    }
+    const int bf16_shapes[][3] = {
+        {256,  256, 8192},
+        {512,  256, 8192},
+        {768,  256, 8192},
+        {896,  256, 8192},
+        {1024, 256, 8192},
+        {2048, 256, 8192},
+        {2048, 2 * kSharedFF, kHidden},
+        {4096, 2 * kSharedFF, kHidden},
+    };
+    for (const auto& s : bf16_shapes) {
+        m.get_bf16_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
     }
     if (tune_buf) cudaFree(tune_buf);
     // QSA sparse union (M_pad=512/256/128) QK^T & PV plans (N_kv_pad buckets 2048..24576 step 256)
@@ -4017,6 +4149,27 @@ void lt_warmup_prefill_plans() {
         m.get_nvfp4_plan(mp, 2 * kMoeFF, kHidden);
         m.get_nvfp4_plan(mp, kHidden, kMoeFF);
     }
+}
+
+void lt_bf16_gemm_bf16out(const __nv_bfloat16* W_bf16,
+                          const __nv_bfloat16* X_bf16,
+                          __nv_bfloat16* Y_bf16,
+                          int M, int N, int K,
+                          cudaStream_t stream) {
+    LtManager& m = lt_mgr();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone);
+    LtPlan& p = m.get_bf16_plan(M, N, K, /*allow_autotune=*/!capturing);
+    const float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(
+        m.ctx.handle, p.desc,
+        &alpha,
+        W_bf16, p.A,
+        X_bf16, p.B,
+        &beta,
+        Y_bf16, p.C,
+        Y_bf16, p.C,
+        &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream));
 }
 
 void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
@@ -4156,7 +4309,7 @@ void lt_nvfp4_grouped_gemm_bf16out(int slot,
 bool dense_linear(cublasHandle_t cublas,
                   const DenseMat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
                   int M, __nv_bfloat16* fp8_dequant_scratch, cudaStream_t stream,
-                  bool accumulate, bool skip_row_scale) {
+                  bool accumulate, bool skip_row_scale, bool precomputed_amax) {
     if (M <= 0) return false;
     if (W.dtype == DenseDType::BF16) {
         bf16_linear(cublas, W.bf16, X, Y, M, W.N, W.K, stream, accumulate);
@@ -4202,7 +4355,9 @@ bool dense_linear(cublasHandle_t cublas,
 
             const size_t valid_u4 = (size_t)M * (W.K >> 3);
             const size_t total_u4 = (size_t)M_pad * (W.K >> 3);
-            k_amax_bf16_u4<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_u4);
+            if (!precomputed_amax) {
+                k_amax_bf16_u4<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_u4);
+            }
             int g2 = (int)std::min<size_t>(4096, (total_u4 + 255) / 256);
             k_bf16_to_fp8_u4<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, W.K);
 

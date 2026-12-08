@@ -19,6 +19,14 @@ struct LtContext {
 LtContext& lt_context();
 void lt_warmup_prefill_plans();
 
+// Blackwell tcgen05 BF16 GEMM -> BF16 out (cuBLASLt autotuned for 14-SM Thor!):
+// Row-major: Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T
+void lt_bf16_gemm_bf16out(const __nv_bfloat16* W_bf16,
+                          const __nv_bfloat16* X_bf16,
+                          __nv_bfloat16* Y_bf16,
+                          int M, int N, int K,
+                          cudaStream_t stream);
+
 // Blackwell tcgen05 FP8-E4M3 GEMM -> BF16 out (249 TFLOPS on Thor!):
 // Row-major: Y_bf16[M_pad, N] = (X_fp8[M_pad, K] @ W_fp8[N, K]^T) * (*d_a_scale) * (*d_b_scale)
 // Requires M_pad % 16 == 0, N % 16 == 0, K % 16 == 0.
@@ -96,7 +104,8 @@ bool dense_linear(cublasHandle_t cublas,
                   __nv_bfloat16* fp8_dequant_scratch, // required if W.dtype==FP8 && M > 8
                   cudaStream_t stream,
                   bool accumulate = false,
-                  bool skip_row_scale = false);
+                  bool skip_row_scale = false,
+                  bool precomputed_amax = false);
 
 // Fast FP8 small-M (M <= 32) linear with fused epilogue Y = silu((X @ W^T) * 0.25) for hc.down [256, 8192].
 // Returns true if executed with fused silu(x/4); false if caller should fall back to dense_linear + silu.

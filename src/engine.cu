@@ -661,6 +661,8 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                     fp8_scr, T, stream_main_, false);
         }
 
+        const float* blk_out_scale = nullptr;
+        const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
         if (!lw.is_qsa) {
             int gi = gdn_idx_of(l);
             float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -679,7 +681,8 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                         ws_shared_big_.ptr,
                         (!update_state || d_gdn_pending != nullptr) ? &gdn_traces_[slot.slot_id][gi] : nullptr,
                         T, update_state, stream_main_,
-                        defer_gdn, d_gdn_pending);
+                        defer_gdn, d_gdn_pending,
+                        defer_blk_sc ? &blk_out_scale : nullptr);
         } else {
             int qi = qsa_idx_of(l);
             qsa_forward(cublas_main_, lw.qsa,
@@ -697,7 +700,8 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                         ws_qsa_split_o_.as<float>(),
                         ws_qsa_split_ml_.as<float>(),
                         fp8_scr, pos_start, T, !update_state, stream_main_, d_pos_start,
-                        nullptr, 0, slot.mrope_delta, d_rope_delta);
+                        nullptr, 0, slot.mrope_delta, d_rope_delta,
+                        defer_blk_sc ? &blk_out_scale : nullptr);
         }
 
         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
@@ -709,7 +713,8 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                            ws_hc_down_.as<__nv_bfloat16>(),
                            ws_hc_up_.as<__nv_bfloat16>(),
                            fp8_scr, T, stream_main_,
-                           lw.has_ablate ? &lw.ablate : nullptr);
+                           lw.has_ablate ? &lw.ablate : nullptr,
+                           nullptr, nullptr, nullptr, blk_out_scale);
 
         static const bool moe_fuse_hc4 = []() {
             const char* e = std::getenv("PICO_MOE_FUSE_HC4");
@@ -1552,6 +1557,8 @@ void Engine::forward_target(SlotState& slot,
         }
 
         // Sequence Mixer: GDN (30 layers) or QSA (10 layers)
+        const float* blk_out_scale = nullptr;
+        const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
         if (!lw.is_qsa) {
             int gi = gdn_idx_of(l);
             float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -1569,7 +1576,8 @@ void Engine::forward_target(SlotState& slot,
                         fp8_scr,
                         ws_shared_big_.ptr,
                         update_state ? nullptr : &gdn_traces_[slot.slot_id][gi],
-                        T, update_state, stream_main_);
+                        T, update_state, stream_main_, false, nullptr,
+                        defer_blk_sc ? &blk_out_scale : nullptr);
         } else {
             int qi = qsa_idx_of(l);
             qsa_forward(cublas_main_, lw.qsa,
@@ -1587,7 +1595,8 @@ void Engine::forward_target(SlotState& slot,
                         ws_qsa_split_o_.as<float>(),
                         ws_qsa_split_ml_.as<float>(),
                         fp8_scr, pos_start, T, !update_state, stream_main_,
-                        nullptr, d_mrope_pos3, mrope_stride, slot.mrope_delta, nullptr);
+                        nullptr, d_mrope_pos3, mrope_stride, slot.mrope_delta, nullptr,
+                        defer_blk_sc ? &blk_out_scale : nullptr);
         }
 
         // L2-Resident Fused [Ablate] + Attention HC4 Residual Injection + MLP HC4 Mix!
@@ -1600,7 +1609,8 @@ void Engine::forward_target(SlotState& slot,
                            ws_hc_down_.as<__nv_bfloat16>(),
                            ws_hc_up_.as<__nv_bfloat16>(),
                            fp8_scr, T, stream_main_,
-                           lw.has_ablate ? &lw.ablate : nullptr);
+                           lw.has_ablate ? &lw.ablate : nullptr,
+                           nullptr, nullptr, nullptr, blk_out_scale);
 
         // Sparse MoE (256 NVFP4 top-8 + Shared Expert)
         moe_forward(cublas_main_, lw.moe, moe_ws_,
@@ -5001,6 +5011,8 @@ void Engine::run_profile(int prefill_len) {
                 mark1(ms_hc4);
             }
 
+            const float* blk_out_scale = nullptr;
+            const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
             if (!lw.is_qsa) {
                 int gi = gdn_idx_of(l);
                 float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -5010,7 +5022,8 @@ void Engine::run_profile(int prefill_len) {
                             S_ptr, C_ptr, ws_gdn_qkv_raw_.as<__nv_bfloat16>(), ws_gdn_qkv_act_.as<__nv_bfloat16>(),
                             ws_gdn_z_.as<__nv_bfloat16>(), ws_gdn_a_.as<float>(), ws_gdn_b_.as<float>(),
                             ws_gdn_outv_.as<__nv_bfloat16>(), fp8_scr, ws_shared_big_.ptr,
-                            update_state ? nullptr : &gdn_traces_[slot.slot_id][gi], T, update_state, stream_main_);
+                            update_state ? nullptr : &gdn_traces_[slot.slot_id][gi], T, update_state, stream_main_,
+                            false, nullptr, defer_blk_sc ? &blk_out_scale : nullptr);
                 mark1(ms_gdn);
             } else {
                 int qi = qsa_idx_of(l);
@@ -5020,7 +5033,8 @@ void Engine::run_profile(int prefill_len) {
                             ws_qsa_iqk_.as<__nv_bfloat16>(), ws_qsa_attn_.as<__nv_bfloat16>(),
                             ws_shared_big_.ptr, ws_shared_big_.bytes,
                             ws_qsa_topk_.as<int32_t>(), ws_qsa_split_o_.as<float>(), ws_qsa_split_ml_.as<float>(),
-                            fp8_scr, pos_start, T, !update_state, stream_main_);
+                            fp8_scr, pos_start, T, !update_state, stream_main_,
+                            nullptr, nullptr, 0, 0, nullptr, defer_blk_sc ? &blk_out_scale : nullptr);
                 mark1(ms_qsa);
             }
 
@@ -5028,7 +5042,8 @@ void Engine::run_profile(int prefill_len) {
             hc4_inject_and_mix(cublas_main_, lw.mlp_hc, ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
                                ws_mixed_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(),
                                ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(), ws_hc_up_.as<__nv_bfloat16>(),
-                               fp8_scr, T, stream_main_, lw.has_ablate ? &lw.ablate : nullptr);
+                               fp8_scr, T, stream_main_, lw.has_ablate ? &lw.ablate : nullptr,
+                               nullptr, nullptr, nullptr, blk_out_scale);
             mark1(ms_hc4);
 
             mark0();

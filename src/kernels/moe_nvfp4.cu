@@ -4059,6 +4059,12 @@ __global__ void k_moe_gather_combine_shared(const __nv_bfloat16* __restrict__ dn
     reinterpret_cast<uint4*>(out + (size_t)t * kHidden)[tx] = ov;
 }
 
+__device__ __forceinline__ void moe_st_v8_cs_u32(void* ptr, const uint32_t (&v)[8]) {
+    asm volatile("st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                 :: "l"(ptr), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]),
+                    "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7]) : "memory");
+}
+
 // Blackwell sm_110a 256-bit v8.u32 Zero-Atomic Gather + Shared Expert Combine (hits 263.2 GB/s LPDDR5X ceiling!)
 // Grid = ((T + 1) / 2), Block = 256 (2 tokens/CTA, 128 threads/token x 16 BF16 = 2048 exact!)
 __global__ void k_moe_gather_combine_shared_v8(const __nv_bfloat16* __restrict__ dn_out,  // [total_m_pad, 2048]
@@ -4088,7 +4094,7 @@ __global__ void k_moe_gather_combine_shared_v8(const __nv_bfloat16* __restrict__
         const int pos = __ldg(pair_to_sorted + idx);
         const int act_row = act_off ? (__ldg(act_off + e) + (pos - __ldg(exp_off + e))) : pos;
         uint32_t dv[8];
-        ld_v8_u32(dn_out + (size_t)act_row * kHidden + (size_t)col * 16, dv);
+        ld_v8_cs_u32(dn_out + (size_t)act_row * kHidden + (size_t)col * 16, dv);
         const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(dv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -5677,7 +5683,7 @@ __global__ void k_moe_gather_grouped_nvfp4_v8(
 
     uint32_t cv[8];
     ld_v8_u32(x_tok_codes + (size_t)tok * (kHidden / 2) + (size_t)lane * 32, cv);
-    st_v8_u32(x_codes     + (size_t)pos * (kHidden / 2) + (size_t)lane * 32, cv);
+    moe_st_v8_cs_u32(x_codes + (size_t)pos * (kHidden / 2) + (size_t)lane * 32, cv);
 
     const size_t sf_off_dst = (size_t)__ldg(x_sf_off + e) * kKB + nvfp4_sf_idx(r, lane * 4, kKB);
     *reinterpret_cast<uint32_t*>(x_scales + sf_off_dst) =
@@ -5722,7 +5728,7 @@ __global__ void k_moe_gather_large_grouped_v8(
 
         uint32_t cv[8];
         ld_v8_u32(x_tok_codes + (size_t)tok * (kHidden / 2) + (size_t)lane * 32, cv);
-        st_v8_u32(x_codes     + (size_t)pos * (kHidden / 2) + (size_t)lane * 32, cv);
+        moe_st_v8_cs_u32(x_codes + (size_t)pos * (kHidden / 2) + (size_t)lane * 32, cv);
 
         const size_t sf_off_dst = (size_t)__ldg(x_sf_off + e) * kKB + nvfp4_sf_idx(r, lane * 4, kKB);
         *reinterpret_cast<uint32_t*>(x_scales + sf_off_dst) =

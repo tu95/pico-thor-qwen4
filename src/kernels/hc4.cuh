@@ -62,7 +62,8 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         const AblateSubspace* ablate = nullptr,
                         const float* moe_part4 = nullptr,
                         const __nv_bfloat16* moe_sh_out = nullptr,
-                        const float* moe_sh_gate = nullptr);
+                        const float* moe_sh_gate = nullptr,
+                        const float* block_out_scale = nullptr);
 
 // DFlash2 aux hidden tap copy:
 //   Copies next-layer attn_hyper_connection.mix output (ws_mixed [T, 2048])
