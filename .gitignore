@@ -18,3 +18,4 @@ venv/
 .DS_Store
 models/
 qwen4-weights/
+cuda13/

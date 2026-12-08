@@ -63,6 +63,28 @@ void lt_nvfp4_gemm_bf16out_slot(int slot,
                                 int M_pad, int N, int K,
                                 cudaStream_t stream);
 
+// Runtime check: returns true iff loaded libcublasLt >= 13.4.0 (native Blackwell Grouped NVFP4 VEC16_UE4M3 support!)
+bool lt_nvfp4_grouped_supported();
+
+// Zero-sync Blackwell sm_110a Grouped NVFP4 GEMM (cuBLASLt >= 13.4.0, CUBLASLT_BATCH_MODE_GROUPED):
+// All pointer arrays and dimension arrays live on GPU! Zero host sync, zero H2D, 100% CUDA Graph safe!
+// Col-major per group g in 0..G-1: D[g][N, M_g] = A[g][K, N]^T @ B[g][K, M_g], beta=0, C=nullptr.
+// slot in 0..15 caches MatmulDesc + GroupedMatrixLayouts + Heuristic (zero per-call descriptor churn!).
+void lt_nvfp4_grouped_gemm_bf16out(int slot,
+                                   int G, int N, int K, int avg_m,
+                                   const void* const* d_A_ptrs,
+                                   const void* const* d_As_ptrs,
+                                   const void* const* d_B_ptrs,
+                                   const void* const* d_Bs_ptrs,
+                                   void* const* d_D_ptrs,
+                                   const int32_t* d_m_arr,
+                                   const int32_t* d_n_arr,
+                                   const int32_t* d_k_arr,
+                                   const int32_t* d_lda_arr,
+                                   const int32_t* d_ldb_arr,
+                                   const int32_t* d_ldd_arr,
+                                   cudaStream_t stream);
+
 // Scratch buffer for FP8 prefill (M > 8): allocate >= 52 MiB once in engine workspace.
 // Returns true ONLY if skip_row_scale==true AND the Blackwell cuBLASLt FP8 path ran without applying W.row_scale
 // (in which case the caller MUST multiply output column n by W.row_scale[n] in its fused consumer kernel!).

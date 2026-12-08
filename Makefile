@@ -1,11 +1,29 @@
-NVCC     := nvcc
-CXX      := g++
+CUDA13_DIR := $(CURDIR)/cuda13
+ifneq ($(wildcard $(CUDA13_DIR)/rt/bin/nvcc),)
+NVCC     ?= $(CUDA13_DIR)/rt/bin/nvcc
+else
+NVCC     ?= nvcc
+endif
+CXX      ?= g++
 GENCODE  := -gencode arch=compute_110a,code=sm_110a
 CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread
 NVFLAGS  := -O3 -std=c++20 $(GENCODE) --use_fast_math -lineinfo \
             -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare" \
             -Xptxas -v
-LDFLAGS  := -lcublas -lcublasLt -lcuda -lcudart -lpthread -lgomp
+
+EXTRA_LIB :=
+ifneq ($(wildcard $(CUDA13_DIR)/cublas/lib/libcublasLt.so),)
+EXTRA_LIB += -L$(CUDA13_DIR)/cublas/lib
+endif
+ifneq ($(wildcard $(CUDA13_DIR)/compat/libcuda.so),)
+EXTRA_LIB += -L$(CUDA13_DIR)/compat
+endif
+ifneq ($(wildcard $(CUDA13_DIR)/rt/lib/libcudart.so),)
+EXTRA_LIB += -L$(CUDA13_DIR)/rt/lib
+endif
+
+RPATH_FLAGS := -Xlinker --disable-new-dtags -Xlinker '-rpath,$$ORIGIN/../cuda13/cublas/lib:$$ORIGIN/../cuda13/compat:$$ORIGIN/../cuda13/rt/lib'
+LDFLAGS  := $(EXTRA_LIB) $(RPATH_FLAGS) -lcublas -lcublasLt -lcuda -lcudart -lpthread -lgomp
 
 BUILD_DIR := build
 SRC_DIR   := src

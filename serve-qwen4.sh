@@ -3,7 +3,21 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Optional custom CUDA / toolchain paths (leave unset to use system PATH)
+# Auto-detect self-contained CUDA 13 + cuBLAS 13.11 runtime (installed via scripts/setup_cuda13_thor.sh)
+if [[ -d "$ROOT_DIR/cuda13/rt/bin" ]]; then
+    export PATH="$ROOT_DIR/cuda13/rt/bin:$PATH"
+fi
+CUDA13_LD=""
+for _d in "$ROOT_DIR/cuda13/cublas/lib" "$ROOT_DIR/cuda13/compat" "$ROOT_DIR/cuda13/rt/lib"; do
+    if [[ -d "$_d" ]]; then
+        CUDA13_LD="${CUDA13_LD:+$CUDA13_LD:}$_d"
+    fi
+done
+if [[ -n "$CUDA13_LD" ]]; then
+    export LD_LIBRARY_PATH="${CUDA13_LD}:${LD_LIBRARY_PATH:-}"
+fi
+
+# Optional custom CUDA / toolchain paths (override above if explicitly set)
 if [[ -n "${PICO_EXTRA_PATH:-}" ]]; then
     export PATH="${PICO_EXTRA_PATH}:$PATH"
 fi

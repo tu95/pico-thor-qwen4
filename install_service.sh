@@ -23,6 +23,12 @@ HUGEPAGES="${PICO_HUGEPAGES:-21760}"
 
 chmod +x "$ROOT_DIR/serve-qwen4.sh" "$ROOT_DIR/ensure_hugepages.sh"
 
+if [[ ! -x "$ROOT_DIR/build/pico-qwen4" ]]; then
+    echo "[install_service] ERROR: ${ROOT_DIR}/build/pico-qwen4 not found." >&2
+    echo "[install_service] Run './scripts/setup_cuda13_thor.sh' (prebuilt + CUDA 13 runtime) or 'make -j\$(nproc)' first." >&2
+    exit 1
+fi
+
 sudo mkdir -p /etc/systemd/journald.conf.d
 sudo tee /etc/systemd/journald.conf.d/99-ram-cap.conf >/dev/null <<'EOF'
 [Journal]
