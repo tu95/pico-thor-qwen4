@@ -199,7 +199,9 @@ PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 \
 ### 4. API Usage (OpenAI & Claude Code Native)
 
 ```bash
+# Health check & Prometheus metrics (native pico_qwen4_* + vllm:* compatible by default; set PICO_METRICS_VLLM_COMPAT=0 to disable vllm:* aliases)
 curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/metrics
 
 # OpenAI /v1/chat/completions (/v1/responses and /v1/responses/input_tokens also supported)
 curl http://127.0.0.1:8000/v1/chat/completions \

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pico-thor-qwen4 HTTP Server (OpenAI /v1/chat/completions + Anthropic /v1/messages + /v1/models + /health)
+pico-thor-qwen4 HTTP Server (OpenAI /v1/chat/completions + /v1/responses + Anthropic /v1/messages + /v1/models + /health + /metrics)
 Ultra-lightweight (<60 MiB RAM), zero PyTorch/transformers: uses tiktoken + Qwen4's official encoding_qwen4.py!
 """
 
@@ -24,6 +24,11 @@ from typing import Any
 
 import tiktoken
 
+from metrics import (
+    PROMETHEUS_CONTENT_TYPE,
+    MetricsCollector,
+    RequestMetricsTracker,
+)
 from vision_preprocess import (
     MAX_IMAGES_PER_REQ,
     ProcessedImage,
@@ -244,7 +249,7 @@ class PicoEngineClient:
         self._last_alive_ts: float = 0.0
         self._active_reqs: int = 0
 
-    async def ping(self) -> bool:
+    async def ping(self, timeout: float = 5.0) -> bool:
         now = time.monotonic()
         if os.path.exists(self.sock_path) and (
             (now - self._last_alive_ts) < 5.0
@@ -252,10 +257,10 @@ class PicoEngineClient:
         ):
             return True
         try:
-            reader, writer = await asyncio.open_unix_connection(self.sock_path)
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(self.sock_path), timeout=timeout)
             writer.write(b"PING\n")
-            await writer.drain()
-            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
             writer.close()
             await writer.wait_closed()
             ok = line.strip() == b"PONG"
@@ -769,12 +774,30 @@ def responses_input_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict]
 # Minimal Async HTTP/1.1 Server (Zero external web-framework deps!)
 # ============================================================================
 class PicoHttpServer:
-    def __init__(self, model_dir: str, alias: str, sock_path: str, max_context: int = 262144):
+    def __init__(
+        self,
+        model_dir: str,
+        alias: str,
+        sock_path: str,
+        max_context: int = 262144,
+        max_slots: int | None = None,
+    ):
         self.alias = alias
         self.max_context = max_context
+        if max_slots is None:
+            try:
+                max_slots = int(os.environ.get("PICO_MAX_SLOTS", "0") or 0)
+            except ValueError:
+                max_slots = 0
+        self.max_slots = max(0, int(max_slots))
         self.tok = LightweightQwen4Tokenizer(model_dir)
         self.enc_mod = load_encoding_qwen4(model_dir)
         self.engine = PicoEngineClient(sock_path)
+        self.metrics = MetricsCollector(
+            model=alias,
+            max_context=max_context,
+            max_slots=self.max_slots,
+        )
         self._tool_supports_images = self._probe_tool_image_support()
 
     def _probe_tool_image_support(self) -> bool:
@@ -816,6 +839,8 @@ class PicoHttpServer:
         cancel_event = asyncio.Event()
         disc_task: asyncio.Task | None = None
         sse_started = False
+        path = ""
+        tracker: RequestMetricsTracker | None = None
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
             if not req_line:
@@ -854,6 +879,16 @@ class PicoHttpServer:
             if method == "GET" and path == "/health":
                 ok = await self.engine.ping()
                 await self.send_json(writer, 200 if ok else 503, {"status": "ok" if ok else "unavailable", "model": self.alias})
+            elif method in ("GET", "HEAD") and path == "/metrics":
+                ok = await self.engine.ping(timeout=0.5)
+                payload = self.metrics.render_prometheus(engine_up=ok)
+                await self.send_text(
+                    writer,
+                    200,
+                    payload,
+                    content_type=PROMETHEUS_CONTENT_TYPE,
+                    head_only=(method == "HEAD"),
+                )
             elif method == "GET" and path == "/v1/models":
                 await self.send_json(
                     writer,
@@ -871,32 +906,49 @@ class PicoHttpServer:
                     },
                 )
             elif method == "POST" and path == "/v1/chat/completions":
+                tracker = self.metrics.begin_request(path, stream=False)
                 disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
-                sse_started = await self.handle_openai_chat(writer, body, cancel_event)
+                if isinstance(body, dict):
+                    tracker.set_stream(bool(body.get("stream", False)))
+                sse_started = await self.handle_openai_chat(writer, body, cancel_event, tracker=tracker)
             elif method == "POST" and path == "/v1/messages":
+                tracker = self.metrics.begin_request(path, stream=False)
                 disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
-                sse_started = await self.handle_anthropic_messages(writer, body, cancel_event)
+                if isinstance(body, dict):
+                    tracker.set_stream(bool(body.get("stream", False)))
+                sse_started = await self.handle_anthropic_messages(writer, body, cancel_event, tracker=tracker)
             elif method == "POST" and path == "/v1/messages/count_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = anthropic_to_openai_messages(body)
                 n_toks = await asyncio.to_thread(self.count_prompt_tokens, messages, tools, body)
+                self.metrics.record_token_count_request(path)
                 await self.send_json(writer, 200, {"input_tokens": n_toks})
             elif method == "POST" and path == "/v1/responses":
+                tracker = self.metrics.begin_request(path, stream=False)
                 disc_task = asyncio.create_task(self._watch_client_eof(reader, cancel_event))
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
-                sse_started = await self.handle_openai_responses(writer, body, cancel_event)
+                if isinstance(body, dict):
+                    tracker.set_stream(bool(body.get("stream", False)))
+                sse_started = await self.handle_openai_responses(writer, body, cancel_event, tracker=tracker)
             elif method == "POST" and path == "/v1/responses/input_tokens":
                 body = await asyncio.to_thread(lambda: json.loads(body_bytes.decode("utf-8")))
                 messages, tools = responses_input_to_openai_messages(body)
                 n_toks = await asyncio.to_thread(self.count_prompt_tokens, messages, tools, body)
+                self.metrics.record_token_count_request(path)
                 await self.send_json(writer, 200, {"object": "response.input_tokens", "input_tokens": n_toks})
             else:
                 await self.send_json(writer, 404, {"error": f"not found: {method} {path}"})
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             cancel_event.set()
+            if tracker is not None:
+                tracker.record_cancelled()
         except ContextLengthError as e:
+            if tracker is not None:
+                tracker.record_error("context_length_exceeded")
+            elif path:
+                self.metrics.record_non_inference_error(path, "context_length_exceeded")
             if not sse_started:
                 try:
                     await self.send_json(
@@ -907,6 +959,10 @@ class PicoHttpServer:
                 except Exception:
                     pass
         except VisionInputError as e:
+            if tracker is not None:
+                tracker.record_error("invalid_image")
+            elif path:
+                self.metrics.record_non_inference_error(path, "invalid_image")
             if not sse_started:
                 try:
                     await self.send_json(
@@ -917,6 +973,16 @@ class PicoHttpServer:
                 except Exception:
                     pass
         except Exception as e:
+            if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)):
+                etype = "invalid_json"
+            elif isinstance(e, RuntimeError) and str(e).startswith("ERR "):
+                etype = "engine_error"
+            else:
+                etype = "server_error"
+            if tracker is not None:
+                tracker.record_error(etype)
+            elif path in ("/v1/messages/count_tokens", "/v1/responses/input_tokens"):
+                self.metrics.record_non_inference_error(path, etype)
             print(f"[pico-qwen4-http] ERROR: {type(e).__name__}: {e}", flush=True)
             if not sse_started:
                 try:
@@ -925,6 +991,8 @@ class PicoHttpServer:
                     pass
         finally:
             cancel_event.set()
+            if tracker is not None:
+                tracker.close()
             if disc_task is not None and not disc_task.done():
                 disc_task.cancel()
                 try:
@@ -947,6 +1015,26 @@ class PicoHttpServer:
             f"Connection: close\r\n\r\n"
         )
         writer.write(hdr.encode("latin1") + data)
+        await writer.drain()
+
+    async def send_text(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        text: str,
+        content_type: str = "text/plain; charset=utf-8",
+        head_only: bool = False,
+    ):
+        data = text.encode("utf-8")
+        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "OK")
+        hdr = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Cache-Control: no-cache\r\n"
+            f"Content-Length: {len(data)}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        writer.write(hdr.encode("latin1") + (b"" if head_only else data))
         await writer.drain()
 
     async def start_sse(self, writer: asyncio.StreamWriter):
@@ -1061,17 +1149,25 @@ class PicoHttpServer:
             reasoning_effort=reasoning_effort,
         )
 
-    def render_prompt_multimodal(
+    def render_prompt_multimodal_timed(
         self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]
-    ) -> tuple[list[int], list[ProcessedImage]]:
+    ) -> tuple[list[int], list[ProcessedImage], float]:
         norm_msgs, image_specs = normalize_multimodal_messages(messages, self._tool_supports_images)
         base_ids = self.render_prompt(norm_msgs, tools, body)
         if not image_specs:
-            return base_ids, []
+            return base_ids, [], 0.0
+        t_vp = time.perf_counter()
         processed = [preprocess_image_spec(spec) for spec in image_specs]
+        vision_prep_sec = max(0.0, time.perf_counter() - t_vp)
         expanded_ids, offsets = expand_image_pad_tokens(base_ids, [p.num_merged_tokens for p in processed])
         for p, off in zip(processed, offsets):
             p.token_offset = off
+        return expanded_ids, processed, vision_prep_sec
+
+    def render_prompt_multimodal(
+        self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]
+    ) -> tuple[list[int], list[ProcessedImage]]:
+        expanded_ids, processed, _ = self.render_prompt_multimodal_timed(messages, tools, body)
         return expanded_ids, processed
 
     def count_prompt_tokens(self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]) -> int:
@@ -1097,12 +1193,22 @@ class PicoHttpServer:
         await writer.drain()
 
     async def handle_openai_chat(
-        self, writer: asyncio.StreamWriter, body: dict[str, Any], cancel_event: asyncio.Event
+        self,
+        writer: asyncio.StreamWriter,
+        body: dict[str, Any],
+        cancel_event: asyncio.Event,
+        tracker: RequestMetricsTracker | None = None,
     ) -> bool:
         t0 = time.perf_counter()
         messages = self._apply_response_format(body.get("messages") or [], body.get("response_format"))
         tools = body.get("tools")
-        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
+        prompt_ids, images, vision_prep_sec = await asyncio.to_thread(
+            self.render_prompt_multimodal_timed, messages, tools, body
+        )
+        if images and tracker is not None:
+            tracker.record_vision_preprocess(
+                len(images), sum(p.num_merged_tokens for p in images), vision_prep_sec
+            )
         self._validate_prompt_len(prompt_ids)
         img_tag = f" imgs={len(images)}" if images else ""
 
@@ -1134,59 +1240,69 @@ class PicoHttpServer:
             dec = IncrementalUTF8Decoder(self.tok)
             end_stats: dict[str, Any] = {}
 
-            async for ev, payload in self.engine.stream_generate(
-                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-                cancel_event=cancel_event, keepalive_sec=4.0,
-                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty, images=images or None,
-            ):
-                if ev == "keepalive":
-                    await self._send_sse_keepalive(writer)
-                    continue
-                if ev == "tok":
-                    tid = payload
-                    if tid == TOK_THINK_O:
-                        in_think = True
+            if tracker is not None:
+                tracker.on_engine_start()
+            try:
+                async for ev, payload in self.engine.stream_generate(
+                    prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                    cancel_event=cancel_event, keepalive_sec=4.0,
+                    presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                    repetition_penalty=repetition_penalty, images=images or None,
+                ):
+                    if ev == "keepalive":
+                        await self._send_sse_keepalive(writer)
                         continue
-                    if tid == TOK_THINK_C:
-                        s = dec.flush()
-                        if s:
-                            await self._sse_openai_delta(writer, cid, created, model_name, {"reasoning_content": s})
-                        in_think = False
-                        continue
-                    if tid == TOK_TOOL_O:
-                        s = dec.flush()
-                        if s:
+                    if ev == "tok":
+                        if tracker is not None:
+                            tracker.on_token()
+                        tid = payload
+                        if tid == TOK_THINK_O:
+                            in_think = True
+                            continue
+                        if tid == TOK_THINK_C:
+                            s = dec.flush()
+                            if s:
+                                await self._sse_openai_delta(writer, cid, created, model_name, {"reasoning_content": s})
+                            in_think = False
+                            continue
+                        if tid == TOK_TOOL_O:
+                            s = dec.flush()
+                            if s:
+                                key = "reasoning_content" if in_think else "content"
+                                await self._sse_openai_delta(writer, cid, created, model_name, {key: s})
+                            in_think = False
+                            in_tool = True
+                            tool_ids = [TOK_TOOL_O]
+                            continue
+                        if in_tool:
+                            tool_ids.append(tid)
+                            if tid == TOK_TOOL_C:
+                                in_tool = False
+                                emitted = await self._emit_openai_tool_calls_sse(
+                                    writer, cid, created, model_name, tool_ids, tool_call_index
+                                )
+                                if emitted > 0:
+                                    tool_call_index += emitted
+                                    had_tool_calls = True
+                                else:
+                                    raw_txt = self.tok.decode(tool_ids)
+                                    if raw_txt:
+                                        await self._sse_openai_delta(writer, cid, created, model_name, {"content": raw_txt})
+                                tool_ids = []
+                            continue
+                        piece = dec.push(tid)
+                        if piece:
                             key = "reasoning_content" if in_think else "content"
-                            await self._sse_openai_delta(writer, cid, created, model_name, {key: s})
-                        in_think = False
-                        in_tool = True
-                        tool_ids = [TOK_TOOL_O]
-                        continue
-                    if in_tool:
-                        tool_ids.append(tid)
-                        if tid == TOK_TOOL_C:
-                            in_tool = False
-                            emitted = await self._emit_openai_tool_calls_sse(
-                                writer, cid, created, model_name, tool_ids, tool_call_index
-                            )
-                            if emitted > 0:
-                                tool_call_index += emitted
-                                had_tool_calls = True
-                            else:
-                                raw_txt = self.tok.decode(tool_ids)
-                                if raw_txt:
-                                    await self._sse_openai_delta(writer, cid, created, model_name, {"content": raw_txt})
-                            tool_ids = []
-                        continue
-                    piece = dec.push(tid)
-                    if piece:
-                        key = "reasoning_content" if in_think else "content"
-                        await self._sse_openai_delta(writer, cid, created, model_name, {key: piece})
-                elif ev == "end":
-                    end_stats = payload
+                            await self._sse_openai_delta(writer, cid, created, model_name, {key: piece})
+                    elif ev == "end":
+                        end_stats = payload
+            finally:
+                if tracker is not None:
+                    tracker.on_engine_finish()
 
             if cancel_event.is_set() and not end_stats:
+                if tracker is not None:
+                    tracker.record_cancelled()
                 print(
                     f"[req] path=/v1/chat/completions stream=1 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                     flush=True,
@@ -1224,6 +1340,11 @@ class PicoHttpServer:
             }
             writer.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8"))
             await writer.drain()
+            if tracker is not None:
+                if end_stats:
+                    tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=fin)
+                else:
+                    tracker.record_error("engine_error")
             print(
                 f"[req] path=/v1/chat/completions stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={fin} wall={time.perf_counter()-t0:.2f}s",
@@ -1234,18 +1355,28 @@ class PicoHttpServer:
         # Non-streaming OpenAI response
         gen_ids: list[int] = []
         end_stats = {}
-        async for ev, payload in self.engine.stream_generate(
-            prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-            cancel_event=cancel_event, keepalive_sec=0.0,
-            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty, images=images or None,
-        ):
-            if ev == "tok":
-                gen_ids.append(payload)
-            elif ev == "end":
-                end_stats = payload
+        if tracker is not None:
+            tracker.on_engine_start()
+        try:
+            async for ev, payload in self.engine.stream_generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                cancel_event=cancel_event, keepalive_sec=0.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
+            ):
+                if ev == "tok":
+                    if tracker is not None:
+                        tracker.on_token()
+                    gen_ids.append(payload)
+                elif ev == "end":
+                    end_stats = payload
+        finally:
+            if tracker is not None:
+                tracker.on_engine_finish()
 
         if cancel_event.is_set() and not end_stats:
+            if tracker is not None:
+                tracker.record_cancelled()
             print(
                 f"[req] path=/v1/chat/completions stream=0 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                 flush=True,
@@ -1289,6 +1420,11 @@ class PicoHttpServer:
             },
         }
         await self.send_json(writer, 200, resp)
+        if tracker is not None:
+            if end_stats:
+                tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=finish_reason)
+            else:
+                tracker.record_error("engine_error")
         print(
             f"[req] path=/v1/chat/completions stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={finish_reason} wall={time.perf_counter()-t0:.2f}s",
@@ -1363,11 +1499,21 @@ class PicoHttpServer:
             return {"reasoning_content": None, "content": text, "tool_calls": []}
 
     async def handle_anthropic_messages(
-        self, writer: asyncio.StreamWriter, body: dict[str, Any], cancel_event: asyncio.Event
+        self,
+        writer: asyncio.StreamWriter,
+        body: dict[str, Any],
+        cancel_event: asyncio.Event,
+        tracker: RequestMetricsTracker | None = None,
     ) -> bool:
         t0 = time.perf_counter()
         messages, tools = anthropic_to_openai_messages(body)
-        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
+        prompt_ids, images, vision_prep_sec = await asyncio.to_thread(
+            self.render_prompt_multimodal_timed, messages, tools, body
+        )
+        if images and tracker is not None:
+            tracker.record_vision_preprocess(
+                len(images), sum(p.num_merged_tokens for p in images), vision_prep_sec
+            )
         self._validate_prompt_len(prompt_ids)
         img_tag = f" imgs={len(images)}" if images else ""
 
@@ -1388,18 +1534,28 @@ class PicoHttpServer:
         if not stream:
             gen_ids: list[int] = []
             end_stats: dict[str, Any] = {}
-            async for ev, payload in self.engine.stream_generate(
-                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-                cancel_event=cancel_event, keepalive_sec=0.0,
-                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty, images=images or None,
-            ):
-                if ev == "tok":
-                    gen_ids.append(payload)
-                elif ev == "end":
-                    end_stats = payload
+            if tracker is not None:
+                tracker.on_engine_start()
+            try:
+                async for ev, payload in self.engine.stream_generate(
+                    prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                    cancel_event=cancel_event, keepalive_sec=0.0,
+                    presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                    repetition_penalty=repetition_penalty, images=images or None,
+                ):
+                    if ev == "tok":
+                        if tracker is not None:
+                            tracker.on_token()
+                        gen_ids.append(payload)
+                    elif ev == "end":
+                        end_stats = payload
+            finally:
+                if tracker is not None:
+                    tracker.on_engine_finish()
 
             if cancel_event.is_set() and not end_stats:
+                if tracker is not None:
+                    tracker.record_cancelled()
                 print(
                     f"[req] path=/v1/messages stream=0 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                     flush=True,
@@ -1445,6 +1601,11 @@ class PicoHttpServer:
                 },
             }
             await self.send_json(writer, 200, resp)
+            if tracker is not None:
+                if end_stats:
+                    tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=stop_reason)
+                else:
+                    tracker.record_error("engine_error")
             print(
                 f"[req] path=/v1/messages stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={stop_reason} wall={time.perf_counter()-t0:.2f}s",
@@ -1496,94 +1657,104 @@ class PicoHttpServer:
             blk = {"type": "thinking", "thinking": ""} if btype == "thinking" else {"type": "text", "text": ""}
             await send_ev("content_block_start", {"type": "content_block_start", "index": blk_idx, "content_block": blk})
 
-        async for ev, payload in self.engine.stream_generate(
-            prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-            cancel_event=cancel_event, keepalive_sec=4.0,
-            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty, images=images or None,
-        ):
-            if ev == "keepalive":
-                await send_ev("ping", {"type": "ping"})
-                continue
-            if ev == "tok":
-                tid = payload
-                if tid == TOK_THINK_O:
-                    in_think = True
+        if tracker is not None:
+            tracker.on_engine_start()
+        try:
+            async for ev, payload in self.engine.stream_generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                cancel_event=cancel_event, keepalive_sec=4.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
+            ):
+                if ev == "keepalive":
+                    await send_ev("ping", {"type": "ping"})
                     continue
-                if tid == TOK_THINK_C:
-                    s = dec.flush()
-                    if s:
-                        if cur_type is None:
-                            await open_block("thinking")
-                        await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": s}})
-                    if cur_type is not None:
-                        await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                        cur_type = None
-                    in_think = False
-                    continue
-                if tid == TOK_TOOL_O:
-                    s = dec.flush()
-                    if s and cur_type == "text":
-                        await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": s}})
-                    if cur_type is not None:
-                        await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                        cur_type = None
-                    in_think = False
-                    in_tool = True
-                    tool_ids = [TOK_TOOL_O]
-                    continue
-                if in_tool:
-                    tool_ids.append(tid)
-                    if tid == TOK_TOOL_C:
-                        in_tool = False
-                        parsed = self._safe_parse_assistant(tool_ids)
-                        tcs = parsed.get("tool_calls") or []
-                        if tcs:
-                            for tc in tcs:
-                                had_tool = True
-                                blk_idx += 1
-                                await send_ev(
-                                    "content_block_start",
-                                    {
-                                        "type": "content_block_start",
-                                        "index": blk_idx,
-                                        "content_block": {
-                                            "type": "tool_use",
-                                            "id": f"toolu_{uuid.uuid4().hex[:12]}",
-                                            "name": tc["name"],
-                                            "input": {},
+                if ev == "tok":
+                    if tracker is not None:
+                        tracker.on_token()
+                    tid = payload
+                    if tid == TOK_THINK_O:
+                        in_think = True
+                        continue
+                    if tid == TOK_THINK_C:
+                        s = dec.flush()
+                        if s:
+                            if cur_type is None:
+                                await open_block("thinking")
+                            await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": s}})
+                        if cur_type is not None:
+                            await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                            cur_type = None
+                        in_think = False
+                        continue
+                    if tid == TOK_TOOL_O:
+                        s = dec.flush()
+                        if s and cur_type == "text":
+                            await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": s}})
+                        if cur_type is not None:
+                            await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                            cur_type = None
+                        in_think = False
+                        in_tool = True
+                        tool_ids = [TOK_TOOL_O]
+                        continue
+                    if in_tool:
+                        tool_ids.append(tid)
+                        if tid == TOK_TOOL_C:
+                            in_tool = False
+                            parsed = self._safe_parse_assistant(tool_ids)
+                            tcs = parsed.get("tool_calls") or []
+                            if tcs:
+                                for tc in tcs:
+                                    had_tool = True
+                                    blk_idx += 1
+                                    await send_ev(
+                                        "content_block_start",
+                                        {
+                                            "type": "content_block_start",
+                                            "index": blk_idx,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": f"toolu_{uuid.uuid4().hex[:12]}",
+                                                "name": tc["name"],
+                                                "input": {},
+                                            },
                                         },
-                                    },
-                                )
-                                await send_ev(
-                                    "content_block_delta",
-                                    {
-                                        "type": "content_block_delta",
-                                        "index": blk_idx,
-                                        "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc["arguments"], ensure_ascii=False)},
-                                    },
-                                )
-                                await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                        else:
-                            raw_txt = self.tok.decode(tool_ids)
-                            if raw_txt:
-                                await open_block("text")
-                                await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": raw_txt}})
-                        tool_ids = []
-                    continue
+                                    )
+                                    await send_ev(
+                                        "content_block_delta",
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": blk_idx,
+                                            "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc["arguments"], ensure_ascii=False)},
+                                        },
+                                    )
+                                    await send_ev("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                            else:
+                                raw_txt = self.tok.decode(tool_ids)
+                                if raw_txt:
+                                    await open_block("text")
+                                    await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": raw_txt}})
+                            tool_ids = []
+                        continue
 
-                if cur_type is None:
-                    await open_block("thinking" if in_think else "text")
-                piece = dec.push(tid)
-                if piece:
-                    if cur_type == "thinking":
-                        await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": piece}})
-                    else:
-                        await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
-            elif ev == "end":
-                end_stats = payload
+                    if cur_type is None:
+                        await open_block("thinking" if in_think else "text")
+                    piece = dec.push(tid)
+                    if piece:
+                        if cur_type == "thinking":
+                            await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": piece}})
+                        else:
+                            await send_ev("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
+                elif ev == "end":
+                    end_stats = payload
+        finally:
+            if tracker is not None:
+                tracker.on_engine_finish()
 
         if cancel_event.is_set() and not end_stats:
+            if tracker is not None:
+                tracker.record_cancelled()
             print(
                 f"[req] path=/v1/messages stream=1 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                 flush=True,
@@ -1621,6 +1792,11 @@ class PicoHttpServer:
             },
         )
         await send_ev("message_stop", {"type": "message_stop"})
+        if tracker is not None:
+            if end_stats:
+                tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=stop_reason)
+            else:
+                tracker.record_error("engine_error")
         print(
             f"[req] path=/v1/messages stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={stop_reason} wall={time.perf_counter()-t0:.2f}s",
@@ -1629,14 +1805,24 @@ class PicoHttpServer:
         return True
 
     async def handle_openai_responses(
-        self, writer: asyncio.StreamWriter, body: dict[str, Any], cancel_event: asyncio.Event
+        self,
+        writer: asyncio.StreamWriter,
+        body: dict[str, Any],
+        cancel_event: asyncio.Event,
+        tracker: RequestMetricsTracker | None = None,
     ) -> bool:
         t0 = time.perf_counter()
         messages, tools = responses_input_to_openai_messages(body)
         text_cfg = body.get("text") if isinstance(body.get("text"), dict) else {}
         fmt = text_cfg.get("format") or body.get("response_format")
         messages = self._apply_response_format(messages, fmt)
-        prompt_ids, images = await asyncio.to_thread(self.render_prompt_multimodal, messages, tools, body)
+        prompt_ids, images, vision_prep_sec = await asyncio.to_thread(
+            self.render_prompt_multimodal_timed, messages, tools, body
+        )
+        if images and tracker is not None:
+            tracker.record_vision_preprocess(
+                len(images), sum(p.num_merged_tokens for p in images), vision_prep_sec
+            )
         self._validate_prompt_len(prompt_ids)
         img_tag = f" imgs={len(images)}" if images else ""
 
@@ -1660,18 +1846,28 @@ class PicoHttpServer:
         if not stream:
             gen_ids: list[int] = []
             end_stats: dict[str, Any] = {}
-            async for ev, payload in self.engine.stream_generate(
-                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-                cancel_event=cancel_event, keepalive_sec=0.0,
-                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-                repetition_penalty=repetition_penalty, images=images or None,
-            ):
-                if ev == "tok":
-                    gen_ids.append(payload)
-                elif ev == "end":
-                    end_stats = payload
+            if tracker is not None:
+                tracker.on_engine_start()
+            try:
+                async for ev, payload in self.engine.stream_generate(
+                    prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                    cancel_event=cancel_event, keepalive_sec=0.0,
+                    presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                    repetition_penalty=repetition_penalty, images=images or None,
+                ):
+                    if ev == "tok":
+                        if tracker is not None:
+                            tracker.on_token()
+                        gen_ids.append(payload)
+                    elif ev == "end":
+                        end_stats = payload
+            finally:
+                if tracker is not None:
+                    tracker.on_engine_finish()
 
             if cancel_event.is_set() and not end_stats:
+                if tracker is not None:
+                    tracker.record_cancelled()
                 print(
                     f"[req] path=/v1/responses stream=0 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                     flush=True,
@@ -1728,6 +1924,12 @@ class PicoHttpServer:
             if status == "incomplete":
                 resp["incomplete_details"] = {"reason": "max_output_tokens"}
             await self.send_json(writer, 200, resp)
+            if tracker is not None:
+                if end_stats:
+                    eff_fin = "tool_calls" if (parsed.get("tool_calls") and fin == "stop") else fin
+                    tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=eff_fin)
+                else:
+                    tracker.record_error("engine_error")
             print(
                 f"[req] path=/v1/responses stream=0 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
                 f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
@@ -1845,72 +2047,82 @@ class PicoHttpServer:
                     "item_id": cur_item_id, "output_index": out_idx, "content_index": 0, "delta": piece,
                 })
 
-        async for ev, payload in self.engine.stream_generate(
-            prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
-            cancel_event=cancel_event, keepalive_sec=4.0,
-            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
-            repetition_penalty=repetition_penalty, images=images or None,
-        ):
-            if ev == "keepalive":
-                await self._send_sse_keepalive(writer)
-                continue
-            if ev == "tok":
-                tid = payload
-                if tid == TOK_THINK_O:
-                    in_think = True
+        if tracker is not None:
+            tracker.on_engine_start()
+        try:
+            async for ev, payload in self.engine.stream_generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                cancel_event=cancel_event, keepalive_sec=4.0,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                repetition_penalty=repetition_penalty, images=images or None,
+            ):
+                if ev == "keepalive":
+                    await self._send_sse_keepalive(writer)
                     continue
-                if tid == TOK_THINK_C:
-                    await emit_text_piece(dec.flush(), True)
-                    await close_cur_item()
-                    in_think = False
-                    continue
-                if tid == TOK_TOOL_O:
-                    await emit_text_piece(dec.flush(), in_think)
-                    await close_cur_item()
-                    in_think = False
-                    in_tool = True
-                    tool_ids = [TOK_TOOL_O]
-                    continue
-                if in_tool:
-                    tool_ids.append(tid)
-                    if tid == TOK_TOOL_C:
-                        in_tool = False
-                        parsed = self._safe_parse_assistant(tool_ids)
-                        tcs = parsed.get("tool_calls") or []
-                        if tcs:
-                            for tc in tcs:
-                                out_idx += 1
-                                fc_id = f"fc_{uuid.uuid4().hex[:12]}"
-                                call_id = f"call_{uuid.uuid4().hex[:8]}"
-                                args_s = json.dumps(tc["arguments"], ensure_ascii=False)
-                                await send_resp_ev("response.output_item.added", {
-                                    "output_index": out_idx,
-                                    "item": {
-                                        "id": fc_id, "type": "function_call", "status": "in_progress",
-                                        "call_id": call_id, "name": tc["name"], "arguments": "",
-                                    },
-                                })
-                                await send_resp_ev("response.function_call_arguments.delta", {
-                                    "item_id": fc_id, "output_index": out_idx, "delta": args_s,
-                                })
-                                await send_resp_ev("response.function_call_arguments.done", {
-                                    "item_id": fc_id, "output_index": out_idx, "arguments": args_s,
-                                })
-                                done_fc = {
-                                    "id": fc_id, "type": "function_call", "status": "completed",
-                                    "call_id": call_id, "name": tc["name"], "arguments": args_s,
-                                }
-                                output_items.append(done_fc)
-                                await send_resp_ev("response.output_item.done", {"output_index": out_idx, "item": done_fc})
-                        else:
-                            await emit_text_piece(self.tok.decode(tool_ids), False)
-                        tool_ids = []
-                    continue
-                await emit_text_piece(dec.push(tid), in_think)
-            elif ev == "end":
-                end_stats = payload
+                if ev == "tok":
+                    if tracker is not None:
+                        tracker.on_token()
+                    tid = payload
+                    if tid == TOK_THINK_O:
+                        in_think = True
+                        continue
+                    if tid == TOK_THINK_C:
+                        await emit_text_piece(dec.flush(), True)
+                        await close_cur_item()
+                        in_think = False
+                        continue
+                    if tid == TOK_TOOL_O:
+                        await emit_text_piece(dec.flush(), in_think)
+                        await close_cur_item()
+                        in_think = False
+                        in_tool = True
+                        tool_ids = [TOK_TOOL_O]
+                        continue
+                    if in_tool:
+                        tool_ids.append(tid)
+                        if tid == TOK_TOOL_C:
+                            in_tool = False
+                            parsed = self._safe_parse_assistant(tool_ids)
+                            tcs = parsed.get("tool_calls") or []
+                            if tcs:
+                                for tc in tcs:
+                                    out_idx += 1
+                                    fc_id = f"fc_{uuid.uuid4().hex[:12]}"
+                                    call_id = f"call_{uuid.uuid4().hex[:8]}"
+                                    args_s = json.dumps(tc["arguments"], ensure_ascii=False)
+                                    await send_resp_ev("response.output_item.added", {
+                                        "output_index": out_idx,
+                                        "item": {
+                                            "id": fc_id, "type": "function_call", "status": "in_progress",
+                                            "call_id": call_id, "name": tc["name"], "arguments": "",
+                                        },
+                                    })
+                                    await send_resp_ev("response.function_call_arguments.delta", {
+                                        "item_id": fc_id, "output_index": out_idx, "delta": args_s,
+                                    })
+                                    await send_resp_ev("response.function_call_arguments.done", {
+                                        "item_id": fc_id, "output_index": out_idx, "arguments": args_s,
+                                    })
+                                    done_fc = {
+                                        "id": fc_id, "type": "function_call", "status": "completed",
+                                        "call_id": call_id, "name": tc["name"], "arguments": args_s,
+                                    }
+                                    output_items.append(done_fc)
+                                    await send_resp_ev("response.output_item.done", {"output_index": out_idx, "item": done_fc})
+                            else:
+                                await emit_text_piece(self.tok.decode(tool_ids), False)
+                            tool_ids = []
+                        continue
+                    await emit_text_piece(dec.push(tid), in_think)
+                elif ev == "end":
+                    end_stats = payload
+        finally:
+            if tracker is not None:
+                tracker.on_engine_finish()
 
         if cancel_event.is_set() and not end_stats:
+            if tracker is not None:
+                tracker.record_cancelled()
             print(
                 f"[req] path=/v1/responses stream=1 prompt={len(prompt_ids)} CANCELLED after {time.perf_counter()-t0:.2f}s",
                 flush=True,
@@ -1945,6 +2157,13 @@ class PicoHttpServer:
         if status == "incomplete":
             final_resp["incomplete_details"] = {"reason": "max_output_tokens"}
         await send_resp_ev("response.incomplete" if status == "incomplete" else "response.completed", {"response": final_resp})
+        if tracker is not None:
+            if end_stats:
+                had_fc = any(it.get("type") == "function_call" for it in output_items)
+                eff_fin = "tool_calls" if (had_fc and fin == "stop") else fin
+                tracker.record_complete(end_stats, prompt_len=len(prompt_ids), finish_reason=eff_fin)
+            else:
+                tracker.record_error("engine_error")
         print(
             f"[req] path=/v1/responses stream=1 prompt={p_toks} cached={cached_toks}{img_tag} comp={c_toks} "
             f"pf={end_stats.get('prefill_ms', 0):.0f}ms dec={end_stats.get('decode_ms', 0):.0f}ms fin={status} wall={time.perf_counter()-t0:.2f}s",
@@ -1954,10 +2173,17 @@ class PicoHttpServer:
 
 
 async def main_async(args):
-    srv = PicoHttpServer(args.model, args.alias, args.sock, max_context=args.max_context)
+    srv = PicoHttpServer(
+        args.model,
+        args.alias,
+        args.sock,
+        max_context=args.max_context,
+        max_slots=args.max_slots,
+    )
     server = await asyncio.start_server(srv.handle_client, args.host, args.port, limit=64 * 1024 * 1024)
     print(
-        f"[pico-qwen4-http] Serving '{args.alias}' on http://{args.host}:{args.port} -> {args.sock} (max_context={args.max_context})",
+        f"[pico-qwen4-http] Serving '{args.alias}' on http://{args.host}:{args.port} -> {args.sock} "
+        f"(max_context={args.max_context}, max_slots={srv.max_slots})",
         flush=True,
     )
     async with server:
@@ -1972,4 +2198,5 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-context", type=int, default=262144)
+    ap.add_argument("--max-slots", type=int, default=None, help="Configured engine max slots (defaults to PICO_MAX_SLOTS env)")
     asyncio.run(main_async(ap.parse_args()))

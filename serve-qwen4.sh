@@ -98,7 +98,8 @@ PYTHONPATH="$ROOT_DIR/py-deps${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" "$ROOT_D
     --sock "$SOCK" \
     --host "$HOST" \
     --port "$PORT" \
-    --max-context "$MAX_CONTEXT" &
+    --max-context "$MAX_CONTEXT" \
+    --max-slots "$MAX_SLOTS" &
 HTTP_PID=$!
 
 # Supervise BOTH engine & HTTP server: if either exits unexpectedly, terminate both & exit non-zero for systemd restart!

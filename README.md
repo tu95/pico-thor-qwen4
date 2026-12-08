@@ -201,8 +201,9 @@ PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 \
 ### 4. API 调用（OpenAI & Claude Code 原生兼容）
 
 ```bash
-# 健康检查
+# 健康检查与 Prometheus 指标统计（默认同时输出原生 pico_qwen4_* 与 vllm:* 兼容指标）
 curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/metrics
 
 # OpenAI /v1/chat/completions（亦支持 /v1/responses 与 /v1/responses/input_tokens）
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -258,13 +259,17 @@ pico-thor-qwen4/
 │       ├── moe_nvfp4.{cuh,cu}     # 256E top-8 NVFP4 MoE（Mode 9 混合 Grouped NVFP4 + S1 MMA + 336-CTA 动态队列）
 │       ├── dflash2.{cuh,cu}       # 5 层 FP8 DFlash2 草稿器 + Split-14 注意力 + CandidateSelector
 │       └── vision.{cuh,cu}        # 27 层 BF16 Qwen4-VL ViT + 2×2 Merger + Q-tiled cuBLAS Tensor Core 注意力 + 3D M-RoPE
-├── server.py                      # OpenAI（Chat/Responses）& Anthropic 异步 HTTP 服务
+├── server.py                      # OpenAI（Chat/Responses）& Anthropic 异步 HTTP 服务（含 /health、/metrics）
+├── metrics.py                     # 零依赖 Prometheus /metrics 指标采集器（pico_qwen4_* + vllm:* 兼容）
+├── vision_preprocess.py           # 零 PyTorch 图像预处理（smart_resize + BF16 patchify）
 ├── serve-qwen4.sh                 # 双进程看护脚本（自动探测 ./cuda13/，wait -n）
 ├── ensure_hugepages.sh            # Thor HugePages 内存页与 journald 上限启动守卫
 ├── install_service.sh             # 幂等 systemd 生产服务安装脚本
 ├── scripts/
 │   ├── setup_cuda13_thor.sh       # Release v0.3.0 离线 CUDA 13 + cuBLAS 13.11 运行时一键安装脚本
 │   └── thor_bench.py              # 标准化端到端 HTTP 流式测速脚本
+├── tests/
+│   └── test_metrics.py            # /metrics 本地纯单测与 mock IPC 集成测试
 └── requirements.txt               # tiktoken>=0.7.0
 ```
 
