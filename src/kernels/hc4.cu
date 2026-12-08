@@ -3341,8 +3341,6 @@ __device__ __forceinline__ void hc4_mbar_wait_u(uint64_t* mbar, uint32_t parity)
 }
 #endif
 
-constexpr int kHc4UpMixTc05Smem = 80896; // 79 KiB: sm_D(32K)+sm_W[2](32K) reused by sm_ep[2](68K)+sm_out(8.5K)
-
 // Tiny 1-pass per-token silu(x*0.25) + FP8 E4M3 quantization of scratch_down [ts, 256] (eliminates 16x redundant work!)
 // Grid = (ts + 7) / 8, Block = 256 (8 warps = 8 tokens/CTA, 32 lanes x 8 BF16 = 256 exact!)
 __global__ void k_hc4_silu_quant_down_fp8(const __nv_bfloat16* __restrict__ scratch_down, // [ts, 256]
@@ -3385,21 +3383,32 @@ __global__ void k_hc4_silu_quant_down_fp8(const __nv_bfloat16* __restrict__ scra
 #endif
 }
 
-// Blackwell sm_110a Fused FP8 tcgen05 HC4 Up + Mix Kernel (Zero scratch_up, Per-Token FP8 -> Higher Precision than lt_fp8!):
-//   Grid = (16, (ts+127)/128), Block = 256 (8 warps: 2 warp-groups x 4 warps reading TMEM in parallel!)
+// Wave-4C: Single-Wave Persistent 14-SM Double-Buffered-TMEM + 256-bit v8 Row-Major Epilogue!
+//   - Pins ALL 128 KiB of w_up_fp8[4, 128, 256] in sm_W across consecutive 64-token chunks (~9x SMEM reuse!)
+//   - Splits 512 TMEM cols into TWO 256-col ping-pong buffers (4 streams x 64 tokens each):
+//       Tensor Core FP8 MMAs for chunk i+1 overlap 100% with 256-bit v8 row-major epilogue of chunk i!
+//   - Transposes TMEM u[4][32][128] FP32 (64 KiB, 0-bank-conflict float4 XOR swizzle!) via pipelined pair ld16!
+//   - Eliminates ALL sm_ep & sm_out staging: 4x concurrent 256-bit ld_v8_u32 + direct 256-bit st_v8_u32!
+//   - FULL64=true specializes ts%64==0 with zero bounds predicates (0 stack frame, 0 spills)!
+//   - Exact same MMA + (u * (ws * xsc)) + FMA order -> 100% BIT-EXACT (0-ULP diff!)
+constexpr int kHc4UpMixTc05V3Smem = 231680; // 226.25 KiB <= 227 KiB: sm_W(128K)+sm_D[2](32K)+sm_u(64K)+sm_wsc(2K)+meta
+template <bool FULL64>
 __global__ void __launch_bounds__(256, 1)
-k_hc4_up_mix_tcgen05(const uint8_t* __restrict__ w_up_fp8,         // [4, 2048, 256] FP8 E4M3
-                     const float* __restrict__ w_up_row_scale,     // [4, 2048] FP32
-                     const uint8_t* __restrict__ d_fp8,            // [ts, 256] per-token FP8 E4M3
-                     const float* __restrict__ d_xsc,              // [ts] per-token FP8 scale
-                     const __nv_bfloat16* __restrict__ scratch_xn, // [ts, 4, 2048] BF16 (L2-hot!)
-                     __nv_bfloat16* __restrict__ mixed_out,        // [ts, 2048] BF16
-                     int ts) {
+k_hc4_up_mix_tcgen05_v3(const uint8_t* __restrict__ w_up_fp8,         // [4, 2048, 256] FP8 E4M3
+                        const float* __restrict__ w_up_row_scale,     // [4, 2048] FP32
+                        const uint8_t* __restrict__ d_fp8,            // [ts, 256] per-token FP8 E4M3
+                        const float* __restrict__ d_xsc,              // [ts] per-token FP8 scale
+                        const __nv_bfloat16* __restrict__ scratch_xn, // [ts, 4, 2048] BF16 (L2-hot!)
+                        __nv_bfloat16* __restrict__ mixed_out,        // [ts, 2048] BF16
+                        int ts) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    const int d0     = blockIdx.x * 128;
-    const int t_base = blockIdx.y * 128;
-    if (t_base >= ts) return;
-    const int tn     = min(128, ts - t_base);
+    const int n_tc        = FULL64 ? (ts >> 6) : ((ts + 63) >> 6);
+    const int total_units = (kHidden / 128) * n_tc;
+    const int bid         = (int)blockIdx.x;
+    const int n_ctas      = (int)gridDim.x;
+    const int u_start     = (bid * total_units) / n_ctas;
+    const int u_end       = ((bid + 1) * total_units) / n_ctas;
+    if (u_start >= u_end) return;
 
     const int tid  = threadIdx.x; // 0..255 (8 warps)
     const int wid  = tid >> 5;    // 0..7
@@ -3408,11 +3417,12 @@ k_hc4_up_mix_tcgen05(const uint8_t* __restrict__ w_up_fp8,         // [4, 2048, 
     const int lwid = wid & 3;     // 0..3
 
     extern __shared__ __align__(1024) uint8_t sm[];
-    uint8_t*  sm_D    = sm + 0;                                   // 32 KiB: [2 strips of K=128B][128 rows][128B]
-    uint8_t*  sm_W0   = sm + 32768;                               // 16 KiB: [128 rows][128B]
-    uint8_t*  sm_W1   = sm + 49152;                               // 16 KiB: [128 rows][128B]
-    uint64_t* mbar    = reinterpret_cast<uint64_t*>(sm + 80384);  // [2]
-    uint32_t* sm_tmem = reinterpret_cast<uint32_t*>(sm + 80400);  // [1]
+    uint8_t*  sm_W    = sm + 0;                                   // 128 KiB: 8 x 16 KiB (all 4 streams x 2 K-strips)
+    uint8_t*  sm_D    = sm + 131072;                              //  32 KiB: 2 x 16 KiB (ping-pong 64-tok x 256B)
+    float*    sm_u    = reinterpret_cast<float*>(sm + 163840);    //  64 KiB: [4][32][128] FP32 (0-conflict float4 swizzle)
+    float*    sm_wsc  = reinterpret_cast<float*>(sm + 229376);    //   2 KiB: [4][128] FP32 (same swizzle!)
+    uint64_t* mbar    = reinterpret_cast<uint64_t*>(sm + 231424); // [2]
+    uint32_t* sm_tmem = reinterpret_cast<uint32_t*>(sm + 231440); // [1]
 
     if (tid == 0) {
         hc4_mbar_init(&mbar[0], 1);
@@ -3422,153 +3432,206 @@ k_hc4_up_mix_tcgen05(const uint8_t* __restrict__ w_up_fp8,         // [4, 2048, 
         uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tmem));
         asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n" :: "r"(sa));
     }
+    __syncthreads();
 
-    // 1) Pure cp.async load of pre-quantized D_fp8 [128, 256] = 32 KiB (only 8 cp.async/thread!)
-    {
-        const int d_r0    = tid >> 4;    // 0..15
-        const int d_c     = tid & 15;    // 0..15 (x 16B = 256B/row)
-        const int d_strip = d_c >> 3;    // 0 or 1
-        const int d_sub   = d_c & 7;     // 0..7
+    const uint32_t tbase = *sm_tmem;
+    const uint32_t trow0 = tbase + ((lwid * 32) << 16);
+    const uint32_t id    = hc4_tc05_idesc_fp8(128, 64);
+
+    const int cp_r0   = tid >> 3, cp_c = tid & 7, cp_sw = (cp_c ^ (cp_r0 & 7)) * 16;
+    const int d_r0    = tid >> 4, d_c  = tid & 15, d_strip = d_c >> 3, d_sub = d_c & 7;
+    const int d_sw    = (d_sub ^ (d_r0 & 7)) * 16;
+
+    // 0-bank-conflict float4 swizzle mapping logical ltid in 0..127 -> swizzled float col in 0..127:
+    const int wr_c16  = ltid >> 4;
+    const int wr_q    = (ltid >> 2) & 3;
+    const int wr_sub  = ltid & 3;
+    const int wr_col  = (((wr_q << 3) | (wr_c16 ^ (wr_q << 1))) << 2) | wr_sub;
+
+    // Row-major 256-bit v8 reader coordinates: 32 tokens x 8 threads/token (16 dims = 32B per thread!)
+    const int ep_r    = tid >> 3; // 0..31
+    const int ep_c16  = tid & 7;  // 0..7 -> dims ep_c16*16 .. ep_c16*16+15
+    const int wg_off  = wg * 16;
+
+    uint32_t p_m0 = 0u, p_m1 = 0u;
+
+    auto ldW = [&](int d0) {
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
+        for (int s = 0; s < kHC; ++s) {
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const uint8_t* src = w_up_fp8 + (size_t)(s * kHidden + d0 + cp_r0) * kHCRank + ks * 128 + cp_c * 16;
+                uint8_t* dst = sm_W + (s * 2 + ks) * 16384 + cp_r0 * 128 + cp_sw;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    hc4_cp_async_ca16(dst + p * 32 * 128, src + (size_t)(p * 32) * kHCRank);
+                }
+            }
+        }
+    };
+
+    auto ldD64 = [&](int buf, int t_base, int tn) {
+        uint8_t* db = sm_D + buf * 16384 + d_strip * 8192 + d_r0 * 128 + d_sw;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
             const int r = p * 16 + d_r0;
-            uint8_t* dst = sm_D + d_strip * 16384 + r * 128 + (d_sub ^ (r & 7)) * 16;
-            if (r < tn) {
+            uint8_t* dst = db + p * 16 * 128;
+            if (FULL64 || r < tn) {
                 hc4_cp_async_ca16(dst, d_fp8 + (size_t)(t_base + r) * kHCRank + d_c * 16);
             } else {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        asm volatile("cp.async.commit_group; cp.async.wait_group 0; fence.proxy.async.shared::cta;\n" ::: "memory");
-    }
-    __syncthreads();
-
-    const uint32_t tbase = *sm_tmem;
-    const uint32_t id    = hc4_tc05_idesc_fp8(128, 128);
-    const int cp_r0 = tid >> 3, cp_c = tid & 7, cp_sw = (cp_c ^ (cp_r0 & 7)) * 16;
-
-    auto ldW = [&](int buf, int step) {
-        const int s = step >> 1, ks = step & 1;
-        const uint8_t* src = w_up_fp8 + (size_t)(s * kHidden + d0 + cp_r0) * kHCRank + ks * 128 + cp_c * 16;
-        uint8_t* dst = (buf ? sm_W1 : sm_W0) + cp_r0 * 128 + cp_sw;
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            hc4_cp_async_ca16(dst + p * 32 * 128, src + (size_t)(p * 32) * kHCRank);
-        }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
-    // 2) Double-buffered FP8 tcgen05 MMA across all 4 streams into TMEM [0..511]!
-    ldW(0, 0);
-    for (int step = 0; step < 8; ++step) {
-        const int cur = step & 1, nxt = cur ^ 1;
-        if (step + 1 < 8) {
-            ldW(nxt, step + 1);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    auto issue_mma = [&](int buf) {
+        const uint32_t tbuf = tbase + (uint32_t)buf * 256u;
+#pragma unroll
+        for (int s = 0; s < kHC; ++s) {
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const uint8_t* sw = sm_W + (s * 2 + ks) * 16384;
+                const uint8_t* sd = sm_D + buf * 16384 + ks * 8192;
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    hc4_tc05_mma_fp8(tbuf + (uint32_t)s * 64u,
+                                     hc4_tc05_smem_desc(sw + sub * 32, 0, 8 * 128, 2),
+                                     hc4_tc05_smem_desc(sd + sub * 32, 0, 8 * 128, 2),
+                                     id, (ks > 0 || sub > 0) ? 1u : 0u);
+                }
+            }
         }
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        hc4_tc05_commit(&mbar[buf]);
+    };
+
+    int u = u_start;
+    while (u < u_end) {
+        const int d_tile  = u / n_tc;
+        const int seg_end = min(u_end, (d_tile + 1) * n_tc);
+        const int seg_len = seg_end - u;
+        const int d0      = d_tile * 128;
+
+        if (wg == 0) {
+#pragma unroll
+            for (int s = 0; s < kHC; ++s) {
+                sm_wsc[s * 128 + wr_col] = __ldg(w_up_row_scale + s * kHidden + d0 + ltid);
+            }
+        }
+
+        const int tc0     = u - d_tile * n_tc;
+        const int t_base0 = tc0 * 64;
+        const int tn0     = FULL64 ? 64 : min(64, ts - t_base0);
+        ldW(d0);
+        ldD64(0, t_base0, tn0);
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0; fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
         if (tid == 0) {
             asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
-            const int s = step >> 1, ks = step & 1;
-            const uint8_t* sw = cur ? sm_W1 : sm_W0;
-            const uint8_t* sd = sm_D + ks * 16384;
-#pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                hc4_tc05_mma_fp8(tbase + s * 128,
-                                 hc4_tc05_smem_desc(sw + sub * 32, 0, 8 * 128, 2),
-                                 hc4_tc05_smem_desc(sd + sub * 32, 0, 8 * 128, 2),
-                                 id, (ks > 0 || sub > 0) ? 1u : 0u);
+            issue_mma(0);
+        }
+
+#pragma unroll 1
+        for (int i = 0; i < seg_len; ++i) {
+            const int cur    = i & 1;
+            const int nxt    = cur ^ 1;
+            const int tc     = tc0 + i;
+            const int t_base = tc * 64;
+            const int tn     = FULL64 ? 64 : min(64, ts - t_base);
+
+            if (i + 1 < seg_len) {
+                const int t_base_n = (tc + 1) * 64;
+                ldD64(nxt, t_base_n, FULL64 ? 64 : min(64, ts - t_base_n));
+                asm volatile("cp.async.commit_group; cp.async.wait_group 0; fence.proxy.async.shared::cta;\n" ::: "memory");
             }
-            hc4_tc05_commit(&mbar[cur]);
-        }
-        if (step >= 1) hc4_mbar_wait_u(&mbar[nxt], (uint32_t)(((step - 1) >> 1) & 1));
-        if (step == 7) hc4_mbar_wait_u(&mbar[cur], (uint32_t)((step >> 1) & 1));
-    }
-    __syncthreads();
-    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
-
-    // 3) 8-warp double-buffered cp.async L2-hot epilogue
-    float wsc[4];
-#pragma unroll
-    for (int s = 0; s < kHC; ++s) wsc[s] = __ldg(w_up_row_scale + s * kHidden + d0 + ltid);
-
-    __nv_bfloat16* sm_ep0 = reinterpret_cast<__nv_bfloat16*>(sm + 0);      // [4][32][136] = 34816 B
-    __nv_bfloat16* sm_ep1 = reinterpret_cast<__nv_bfloat16*>(sm + 34816);  // [4][32][136] = 34816 B
-    __nv_bfloat16* sm_out = reinterpret_cast<__nv_bfloat16*>(sm + 70656);  // [32][136]    =  8704 B
-    const int ep_r0 = tid >> 4, ep_c = tid & 15;
-    const uint32_t trow0 = tbase + ((lwid * 32) << 16);
-
-    auto ldXN32 = [&](__nv_bfloat16* dst, int c0) {
-        const int lim = min(32, tn - c0);
-#pragma unroll
-        for (int s = 0; s < kHC; ++s) {
-            __nv_bfloat16* ds = dst + s * 32 * 136;
-            if (ep_r0 < lim) {
-                hc4_cp_async_ca16(ds + ep_r0 * 136 + ep_c * 8,
-                                  scratch_xn + (size_t)(t_base + c0 + ep_r0) * kHCDim + s * kHidden + d0 + ep_c * 8);
+            if (tid == 0) {
+                if (cur == 0) { hc4_mbar_wait_u(&mbar[0], p_m0); p_m0 ^= 1u; }
+                else          { hc4_mbar_wait_u(&mbar[1], p_m1); p_m1 ^= 1u; }
             }
-            if (ep_r0 + 16 < lim) {
-                hc4_cp_async_ca16(ds + (ep_r0 + 16) * 136 + ep_c * 8,
-                                  scratch_xn + (size_t)(t_base + c0 + ep_r0 + 16) * kHCDim + s * kHidden + d0 + ep_c * 8);
+            __syncthreads();
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+            if (i + 1 < seg_len && tid == 0) {
+                issue_mma(nxt);
+            }
+
+#pragma unroll
+            for (int strip = 0; strip < 2; ++strip) {
+                const int s_tok = strip * 32;
+                if (!FULL64 && s_tok >= tn) break;
+
+                // Pipelined pair TMEM drain: 2x fewer tcgen05.wait::ld stalls (s=0,1 then s=2,3)!
+                const uint32_t t_strip = trow0 + (uint32_t)cur * 256u + (uint32_t)(s_tok + wg_off);
+                {
+                    uint32_t r0[16], r1[16];
+                    hc4_tmem_ld16(t_strip + 0u,  r0);
+                    hc4_tmem_ld16(t_strip + 64u, r1);
+                    asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+                    float* p0 = sm_u + (0 * 32 + wg_off) * 128 + wr_col;
+                    float* p1 = sm_u + (1 * 32 + wg_off) * 128 + wr_col;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        p0[j * 128] = __uint_as_float(r0[j]);
+                        p1[j * 128] = __uint_as_float(r1[j]);
+                    }
+                    hc4_tmem_ld16(t_strip + 128u, r0);
+                    hc4_tmem_ld16(t_strip + 192u, r1);
+                    asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+                    float* p2 = sm_u + (2 * 32 + wg_off) * 128 + wr_col;
+                    float* p3 = sm_u + (3 * 32 + wg_off) * 128 + wr_col;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        p2[j * 128] = __uint_as_float(r0[j]);
+                        p3[j * 128] = __uint_as_float(r1[j]);
+                    }
+                }
+                __syncthreads();
+
+                const int r_tok = s_tok + ep_r;
+                if (FULL64 || r_tok < tn) {
+                    const int g_tok = t_base + r_tok;
+                    const float xsc = __ldg(d_xsc + g_tok);
+                    const __nv_bfloat16* xn_row = scratch_xn + (size_t)g_tok * kHCDim + d0 + ep_c16 * 16;
+
+                    uint32_t xv[4][8];
+#pragma unroll
+                    for (int s = 0; s < kHC; ++s) {
+                        ld_v8_u32(xn_row + s * kHidden, xv[s]);
+                    }
+
+                    float acc[16] = {};
+#pragma unroll
+                    for (int s = 0; s < kHC; ++s) {
+                        const float* u_row = sm_u   + (s * 32 + ep_r) * 128;
+                        const float* w_row = sm_wsc + s * 128;
+                        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(xv[s]);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const int sw_off = ((q << 3) | (ep_c16 ^ (q << 1))) << 2;
+                            const float4 uv = *reinterpret_cast<const float4*>(u_row + sw_off);
+                            const float4 wv = *reinterpret_cast<const float4*>(w_row + sw_off);
+                            const float2 f0 = __bfloat1622float2(xp[q * 2 + 0]);
+                            const float2 f1 = __bfloat1622float2(xp[q * 2 + 1]);
+                            acc[q * 4 + 0] = fmaf(f0.x, sigmoid_f32(uv.x * (wv.x * xsc)), acc[q * 4 + 0]);
+                            acc[q * 4 + 1] = fmaf(f0.y, sigmoid_f32(uv.y * (wv.y * xsc)), acc[q * 4 + 1]);
+                            acc[q * 4 + 2] = fmaf(f1.x, sigmoid_f32(uv.z * (wv.z * xsc)), acc[q * 4 + 2]);
+                            acc[q * 4 + 3] = fmaf(f1.y, sigmoid_f32(uv.w * (wv.w * xsc)), acc[q * 4 + 3]);
+                        }
+                    }
+
+                    uint32_t ov[8];
+                    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        op[j] = __floats2bfloat162_rn(acc[j * 2 + 0] * 0.25f, acc[j * 2 + 1] * 0.25f);
+                    }
+                    st_v8_u32(mixed_out + (size_t)g_tok * kHidden + d0 + ep_c16 * 16, ov);
+                }
+                if (strip == 0 && (FULL64 || tn > 32)) __syncthreads();
             }
         }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
-    };
+        if (seg_end < u_end) __syncthreads();
 
-    const int n_batches = (tn + 31) >> 5;
-    ldXN32(sm_ep0, 0);
-    for (int b = 0; b < n_batches; ++b) {
-        const int c0  = b * 32;
-        const int lim = min(32, tn - c0);
-        __nv_bfloat16* cur_ep = (b & 1) ? sm_ep1 : sm_ep0;
-        if (b + 1 < n_batches) {
-            ldXN32((b & 1) ? sm_ep0 : sm_ep1, c0 + 32);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        }
-        __syncthreads();
-
-        const int wg_off = wg * 16;
-        float xsc_loc[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int r = c0 + wg_off + j;
-            xsc_loc[j] = (r < tn) ? __ldg(d_xsc + t_base + r) : 0.0f;
-        }
-
-        float acc[16] = {};
-#pragma unroll
-        for (int s = 0; s < kHC; ++s) {
-            uint32_t u[16];
-            hc4_tmem_ld16(trow0 + s * 128 + c0 + wg_off, u);
-            asm volatile("tcgen05.wait::ld.sync.aligned;\n");
-            const __nv_bfloat16* xs = cur_ep + s * 32 * 136 + wg_off * 136 + ltid;
-            const float ws = wsc[s];
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                acc[j] = fmaf(__bfloat162float(xs[j * 136]),
-                              sigmoid_f32(__uint_as_float(u[j]) * (ws * xsc_loc[j])),
-                              acc[j]);
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            sm_out[(wg_off + j) * 136 + ltid] = __float2bfloat16_rn(acc[j] * 0.25f);
-        }
-        __syncthreads();
-        if (ep_r0 < lim) {
-            reinterpret_cast<uint4*>(mixed_out + (size_t)(t_base + c0 + ep_r0) * kHidden + d0)[ep_c] =
-                *reinterpret_cast<const uint4*>(sm_out + ep_r0 * 136 + ep_c * 8);
-        }
-        if (ep_r0 + 16 < lim) {
-            reinterpret_cast<uint4*>(mixed_out + (size_t)(t_base + c0 + ep_r0 + 16) * kHidden + d0)[ep_c] =
-                *reinterpret_cast<const uint4*>(sm_out + (ep_r0 + 16) * 136 + ep_c * 8);
-        }
-        __syncthreads();
+        u = seg_end;
     }
 
     if (wid == 0) {
@@ -3677,7 +3740,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             const bool use_v8_mix   = (hc4_mode >= 5);
             const int kTile = (hc4_mode == 15) ? 512
                             : ((hc4_mode == 16) ? 640
-                            : ((hc4_mode == 17) ? ((T == 2048) ? 1024 : ((T >= 3072) ? 896 : 768))
+                            : ((hc4_mode == 17) ? ((T >= 2048) ? 1024 : 768)
                             : ((hc4_mode == 18) ? 896
                             : ((hc4_mode == 19) ? 1024
                             : ((hc4_mode == 9) ? 1024
@@ -3697,8 +3760,10 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             if (use_tc05_upmix) {
                 static bool hc4_tc05_attr_set = false;
                 if (!hc4_tc05_attr_set) {
-                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05, cudaFuncAttributeMaxDynamicSharedMemorySize, kHc4UpMixTc05Smem));
-                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05_v3<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kHc4UpMixTc05V3Smem));
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05_v3<true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05_v3<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kHc4UpMixTc05V3Smem));
+                    CUDA_CHECK(cudaFuncSetAttribute(k_hc4_up_mix_tcgen05_v3<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
                     hc4_tc05_attr_set = true;
                 }
             }
@@ -3779,10 +3844,17 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                     k_hc4_silu_quant_down_fp8<<<(ts + 7) / 8, 256, 0, stream>>>(scratch_down, d_fp8, d_xsc, ts);
                     m1(t_si);
                     m0();
-                    dim3 g(kHidden / 128, (ts + 127) / 128);
-                    k_hc4_up_mix_tcgen05<<<g, 256, kHc4UpMixTc05Smem, stream>>>(
-                        next_hc.up.fp8, next_hc.up.row_scale, d_fp8, d_xsc, scratch_xn,
-                        mixed_out + (size_t)t0 * kHidden, ts);
+                    const int total_units = (kHidden / 128) * ((ts + 63) >> 6);
+                    const int n_ctas = std::min(14, total_units);
+                    if ((ts & 63) == 0) {
+                        k_hc4_up_mix_tcgen05_v3<true><<<n_ctas, 256, kHc4UpMixTc05V3Smem, stream>>>(
+                            next_hc.up.fp8, next_hc.up.row_scale, d_fp8, d_xsc, scratch_xn,
+                            mixed_out + (size_t)t0 * kHidden, ts);
+                    } else {
+                        k_hc4_up_mix_tcgen05_v3<false><<<n_ctas, 256, kHc4UpMixTc05V3Smem, stream>>>(
+                            next_hc.up.fp8, next_hc.up.row_scale, d_fp8, d_xsc, scratch_xn,
+                            mixed_out + (size_t)t0 * kHidden, ts);
+                    }
                     m1(t_up);
                 } else {
                     m0();
