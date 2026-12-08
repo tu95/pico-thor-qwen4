@@ -65,13 +65,13 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 
 | 上下文长度 | 实测 Prompt | 冷 Prefill (`tok/s`) | 冷 TTFT | 关闭思考 Decode | 开启思考 Decode | 捞针校验 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,656 tok` | **`5,660.7 tok/s`** | `4.18 s` | **`71.9 tok/s`** | **`77.2 tok/s`** | `ALPHA-9042-THOR` 命中 |
-| **`34K`** | `34,196 tok` | **`5,625.7 tok/s`** | `6.08 s` | **`73.2 tok/s`** | **`107.4 tok/s`** | `BRAVO-3819-NANO` 命中 |
-| **`136K`** | `138,702 tok` | **`5,171.7 tok/s`** | `26.82 s` | **`66.4 tok/s`** | **`101.7 tok/s`** | `ZETA-5184-BLACKWELL` 命中 |
-| **`205K`** | `208,000 tok` | **`4,991.1 tok/s`** | `41.67 s` | **`72.6 tok/s`** | **`89.9 tok/s`** | `DELTA-6207-ORIN` 命中 |
-| **`256K`** | `259,031 tok` | **`4,846.4 tok/s`** | `53.45 s` | **`63.7 tok/s`** | **`82.3 tok/s`** | `COBALT-7391-ALPHA` 命中 |
+| **`24K`** | `23,543 tok` | **`5,980.3 tok/s`** | `3.94 s` | **`65.0 tok/s`** | **`76.9 tok/s`** | `ALPHA-9042-THOR` 命中 |
+| **`34K`** | `33,981 tok` | **`5,970.9 tok/s`** | `5.69 s` | **`71.2 tok/s`** | **`70.2 tok/s`** | `BRAVO-3819-NANO` 命中 |
+| **`136K`** | `137,857 tok` | **`5,441.5 tok/s`** | `25.33 s` | **`62.3 tok/s`** | **`103.3 tok/s`** | `ZETA-5184-BLACKWELL` 命中 |
+| **`205K`** | `206,730 tok` | **`5,234.7 tok/s`** | `39.49 s` | **`62.1 tok/s`** | **`95.2 tok/s`** | `DELTA-6207-ORIN` 命中 |
+| **`256K`** | `257,424 tok` | **`5,093.2 tok/s`** | `50.54 s` | **`57.7 tok/s`** | **`89.6 tok/s`** | `COBALT-7391-ALPHA` 命中 |
 
-*注：260K 长上下文单流开启 DFlash2 峰值解码达 **`105.7 tok/s`**（纯目标模型 `--no-dflash` 为 **`60.6 tok/s`**）。*
+*注：上表为含 HTTP / 分词 / IPC 的端到端实测；纯引擎 GPU Prefill（`--profile`，`T=2048`）实测 **`2K: 6,438 tok/s`（`318.1 ms`）· `24K: 6,353 tok/s`（`322.4 ms`）· `128K: 5,909 tok/s`（`346.6 ms`）· `256K: 5,486 tok/s`（`373.3 ms`）**。260K 长上下文单流开启 DFlash2 峰值解码达 **`105.7 tok/s`**（纯目标模型 `--no-dflash` 为 **`60.6 tok/s`**）。*
 
 **（b）`2 × 146K`（超 128K）100% 同步重叠双并发 Decode**
 
@@ -206,10 +206,10 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 
 - **硬件与默认配置**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，14 SMs @ 1.53 GHz，24 MiB L2，228 KiB SMEM/SM，512 TMEM cols，实测 256-bit LPDDR5X 连续只读 **`265.7–268.4 GB/s`**），`--dense-dtype fp8 --kv-dtype fp8`，默认 **FP8 DFlash2 + 共享 FP8 `lm_head`** + **无损 BF16 27L ViT**（`--no-vision` 可关）。
 - **原生多模态视觉编码器（`src/kernels/vision.{cuh,cu}`, `server.py`）**：27 层 BF16 ViT + 2×2 Spatial Merger + 3D 交错 M-RoPE + Q-tiled cuBLAS BF16 Tensor Core 视觉注意力（大图提速 `6.6×–7.1×`），支持 `VREQ` 零拷贝视觉 IPC 与 OpenAI/Anthropic 图片接口。
-- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：全 FP32 TMEM 累加、零哈希零排序直接 Union 构建、无条件 100% 位级精确 BF16 262K 稀疏索引，260K 解码采用 256-bit `v8` MMA 评分核与无分歧基数 Top-512 选择器。
-- **4 流 L2 常驻 `tcgen05` NVFP4 MoE + 单波次 HC4 + `v8` 融合解码（`src/kernels/moe_nvfp4.cu`, `hc4.cu`, `ple.cu`, `dense.cu`）**：Prefill 4 流并发 NVFP4；Decode/Verify（`T=1..64`）单 CTA 融合路由、配对 `ue4m3x4` 解码、`S1` Tensor Core MMA、`336-CTA` 动态专家队列、HC4 单波次调度（`48/66 regs`）、PLE 5→2 融合与 28-CTA 并行 argmax。
+- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：全 FP32 TMEM 累加、零哈希零排序直接 Union 构建、无条件 100% 位级精确 BF16 262K 稀疏索引；Prefill >32K 自动启用 2-CTA/SM 7-warp 专职化 `tcgen05` BF16 索引核（`N=128` 双缓冲 + 单趟扫描 `idx_k_comp` 消除中间矩阵写回），260K 解码采用 256-bit `v8` MMA 评分核与无分歧基数 Top-512 选择器。
+- **原生分组 `tcgen05` NVFP4 MoE + 单波次/批处理 HC4 + `v8` 融合解码（`src/kernels/moe_nvfp4.cu`, `hc4.cu`, `ple.cu`, `dense.cu`）**：Prefill 采用混合原生 Blackwell `sm_110a` 分组 `tcgen05.mma.kind::mxf4nvf4.block_scale.block16`（融合 8×ILP SwiGLU 与硬件 NVFP4 量化，小专家 `c<=48` 单次发射并与 shared expert 重叠）+ 4-stream `cublasLt` 大专家、以及 4-stream 批处理融合 HC4；Decode/Verify（`T=1..64`）单 CTA 融合路由、配对 `ue4m3x4` 解码、`S1` Tensor Core MMA、`336-CTA` 动态专家队列、HC4 单波次调度（`48/66 regs`）、PLE 5→2 融合与 28-CTA 并行 argmax。
 - **用户态 2-Way PLE 缓存 + 真异步 Layer-0 重叠预取（`src/safetensors.cpp`, `src/engine.cu`）**：Layer-1 巨型 PLE n-gram 表通过 `O_DIRECT` + 4 KiB 页合并回填实现 **0 显存占用**，与 GPU Layer-0 并行隐藏 NVMe I/O。
-- **精确 FP32 GDN（0-ULP `M=4` 延迟写回）& 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` 状态延迟写回 + 持久 Chunk-64 Prefill；`B=1..8` 全槽位静态拆分 CUDA Graph、`B=1..8` 自适应 DFlash2 步长、GPU 精确 Radix Top-K 与惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ`/`VREQ` 零拷贝二进制 IPC、4s SSE 心跳与秒级断连取消。
+- **精确 FP32 GDN（0-ULP `M=4` 延迟写回 & 2-CTA/SM `tcgen05` Chunk-64）& 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` 状态延迟写回 + 2-CTA/SM 零转置 `tcgen05` inter-chunk / 零 bank 冲突 Chunk-64 solve Prefill；`B=1..8` 全槽位静态拆分 CUDA Graph、`B=1..8` 自适应 DFlash2 步长、GPU 精确 Radix Top-K 与惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ`/`VREQ` 零拷贝二进制 IPC、4s SSE 心跳与秒级断连取消。
 
 ---
 

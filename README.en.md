@@ -65,13 +65,13 @@ Turn 1 validates 100% tool calling (`4/4`, `6/6`, `8/8`); Turn 2 hits **`99.1%�
 
 | Context Tier | Prompt Tokens | Cold Prefill (`tok/s`) | Cold TTFT | No-Thinking Decode | Thinking Decode | Needle Check |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,656 tok` | **`5,660.7 tok/s`** | `4.18 s` | **`71.9 tok/s`** | **`77.2 tok/s`** | `ALPHA-9042-THOR` exact |
-| **`34K`** | `34,196 tok` | **`5,625.7 tok/s`** | `6.08 s` | **`73.2 tok/s`** | **`107.4 tok/s`** | `BRAVO-3819-NANO` exact |
-| **`136K`** | `138,702 tok` | **`5,171.7 tok/s`** | `26.82 s` | **`66.4 tok/s`** | **`101.7 tok/s`** | `ZETA-5184-BLACKWELL` exact |
-| **`205K`** | `208,000 tok` | **`4,991.1 tok/s`** | `41.67 s` | **`72.6 tok/s`** | **`89.9 tok/s`** | `DELTA-6207-ORIN` exact |
-| **`256K`** | `259,031 tok` | **`4,846.4 tok/s`** | `53.45 s` | **`63.7 tok/s`** | **`82.3 tok/s`** | `COBALT-7391-ALPHA` exact |
+| **`24K`** | `23,543 tok` | **`5,980.3 tok/s`** | `3.94 s` | **`65.0 tok/s`** | **`76.9 tok/s`** | `ALPHA-9042-THOR` exact |
+| **`34K`** | `33,981 tok` | **`5,970.9 tok/s`** | `5.69 s` | **`71.2 tok/s`** | **`70.2 tok/s`** | `BRAVO-3819-NANO` exact |
+| **`136K`** | `137,857 tok` | **`5,441.5 tok/s`** | `25.33 s` | **`62.3 tok/s`** | **`103.3 tok/s`** | `ZETA-5184-BLACKWELL` exact |
+| **`205K`** | `206,730 tok` | **`5,234.7 tok/s`** | `39.49 s` | **`62.1 tok/s`** | **`95.2 tok/s`** | `DELTA-6207-ORIN` exact |
+| **`256K`** | `257,424 tok` | **`5,093.2 tok/s`** | `50.54 s` | **`57.7 tok/s`** | **`89.6 tok/s`** | `COBALT-7391-ALPHA` exact |
 
-*Note: At 260K context, peak solo decode with DFlash2 reaches **`105.7 tok/s`** (pure target `--no-dflash`: **`60.6 tok/s`**).*
+*Note: Table above is end-to-end live HTTP (incl. tokenization, IPC, and first-token decode). Pure GPU prefill (`--profile`, `T=2048`) reaches **`2K: 6,438 tok/s` (`318.1 ms`) · `24K: 6,353 tok/s` (`322.4 ms`) · `128K: 5,909 tok/s` (`346.6 ms`) · `256K: 5,486 tok/s` (`373.3 ms`)**. At 260K context, peak solo decode with DFlash2 reaches **`105.7 tok/s`** (pure target `--no-dflash`: **`60.6 tok/s`**).*
 
 **(b) True 100% Overlapped `2 × 146K` (>128K) Concurrent Decode**
 
@@ -197,10 +197,10 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 
 - **Hardware & Defaults**: NVIDIA DRIVE Thor (Blackwell `sm_110a`, 14 SMs @ 1.53 GHz, 24 MiB L2, 228 KiB SMEM/SM, 512 TMEM cols, **`265.7–268.4 GB/s`** measured streaming LPDDR5X read peak), `--dense-dtype fp8 --kv-dtype fp8`, default **FP8 DFlash2 + shared FP8 `lm_head`** + **Lossless BF16 27L ViT** (`--no-vision` to disable).
 - **Native Multimodal Vision Encoder (`src/kernels/vision.{cuh,cu}`, `server.py`)**: 27-layer BF16 ViT + 2×2 Spatial Merger + 3D interleaved M-RoPE + Q-tiled cuBLAS BF16 Tensor Core vision attention (`6.6×–7.1×` faster on large images), supporting `VREQ` binary IPC and OpenAI/Anthropic image APIs.
-- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4 (`src/kernels/qsa.cu`)**: Full FP32 TMEM accumulation, direct zero-hash/zero-sort union builder, unconditional 100% bit-exact BF16 262K sparse indexing, plus 256-bit `v8` MMA scorer and warp-uniform radix Top-512 selector for 260K decode.
-- **4-Stream L2-Resident `tcgen05` NVFP4 MoE, Single-Wave HC4 & Fused Decode (`src/kernels/moe_nvfp4.cu`, `hc4.cu`, `ple.cu`, `dense.cu`)**: 4-stream `tcgen05` NVFP4 prefill; `T=1..64` 1-CTA fused routing, paired `ue4m3x4` decode, `S1` Tensor Core MMA, `336-CTA` dynamic expert queue, single-wave HC4 (`48/66 regs`), 5→2 fused PLE, and 28-CTA parallel argmax.
+- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4 (`src/kernels/qsa.cu`)**: Full FP32 TMEM accumulation, direct zero-hash/zero-sort union builder, unconditional 100% bit-exact BF16 262K sparse indexing; Prefill >32K automatically switches to a 2-CTA/SM 7-warp warp-specialized `tcgen05` BF16 indexer (`N=128` double-buffered + single-pass `idx_k_comp` scan eliminating intermediate score writeback), plus 256-bit `v8` MMA scorer and warp-uniform radix Top-512 selector for 260K decode.
+- **Native Grouped `tcgen05` NVFP4 MoE, Batched/Single-Wave HC4 & Fused Decode (`src/kernels/moe_nvfp4.cu`, `hc4.cu`, `ple.cu`, `dense.cu`)**: Hybrid prefill combining native `sm_110a` grouped `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` (fused 8×ILP SwiGLU + hardware NVFP4 quant for small experts `c<=48`, overlapped with shared expert) + 4-stream `cublasLt` for large experts, plus 4-stream batched HC4 prefill; `T=1..64` 1-CTA fused routing, paired `ue4m3x4` decode, `S1` Tensor Core MMA, `336-CTA` dynamic expert queue, single-wave HC4 (`48/66 regs`), 5→2 fused PLE, and 28-CTA parallel argmax.
 - **2-Way PLE Userspace Cache + True Overlapped Layer-0 Prefetch (`src/safetensors.cpp`, `src/engine.cu`)**: Streams Layer-1 PLE n-gram rows via `O_DIRECT` + 4 KiB page coalescing at **0 VRAM**, overlapping NVMe I/O with Layer 0.
-- **Exact-FP32 GDN (0-ULP `M=4` Deferred Writeback) & Production Continuous-Batching Daemon (`src/kernels/gdn.cu`, `src/main.cu`, `server.py`)**: FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` deferred state writeback + persistent Chunk-64 prefill; unified `B=1..8` split static CUDA Graphs, batch-adaptive DFlash2 block length, GPU exact Radix Top-K & penalty sampling, cross-slot D2D prefix clone + 3-tier eviction protection, `BREQ`/`VREQ` binary IPC, 4 s SSE keepalives, and instant disconnect cancellation.
+- **Exact-FP32 GDN (0-ULP `M=4` Deferred Writeback & 2-CTA/SM `tcgen05` Chunk-64) & Production Continuous-Batching Daemon (`src/kernels/gdn.cu`, `src/main.cu`, `server.py`)**: FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` deferred state writeback + 2-CTA/SM zero-transpose `tcgen05` inter-chunk & bank-conflict-free Chunk-64 solve prefill; unified `B=1..8` split static CUDA Graphs, batch-adaptive DFlash2 block length, GPU exact Radix Top-K & penalty sampling, cross-slot D2D prefix clone + 3-tier eviction protection, `BREQ`/`VREQ` binary IPC, 4 s SSE keepalives, and instant disconnect cancellation.
 
 ---
 
