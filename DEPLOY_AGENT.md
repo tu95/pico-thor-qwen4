@@ -6,7 +6,7 @@
 
 ## 0. Choose Deployment Tier
 
-Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers high per-slot decode (`~68.5–70.6 tok/s` median, `281.8–282.3 tok/s` aggregate) while keeping generous GPU (`~7.8 GiB`) and host RAM (`~13.0 GiB`) headroom.
+Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers high per-slot decode (`~70.5–71.5 tok/s` median, `283.7–285.0 tok/s` aggregate) while keeping generous GPU (`~7.8 GiB`) and host RAM (`~13.0 GiB`) headroom.
 
 | Tier | `PICO_MAX_SLOTS` | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | `PICO_PLE_CACHE_MB` | Expected GPU Free | Expected Host `MemAvailable` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -30,14 +30,14 @@ df -h .
 
 Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
-- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `sm_110a` binary** from GitHub Release `v0.3.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
+- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `sm_110a` binary** from GitHub Release `v0.4.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
 - **Python**: Python 3.10+ (only `tiktoken` for text, plus `Pillow` & `numpy` for native vision; do **NOT** install PyTorch or `transformers`).
 - **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
 - If `python3` lives in a custom directory on this Thor host, record `PICO_PYTHON` to pass to `install_service.sh` in Step 6.
 
 ---
 
-## 2. Clone Repository, Pull Release `v0.3.0` CUDA 13 Runtime & Install Python Dependency
+## 2. Clone Repository, Pull Release `v0.4.0` CUDA 13 Runtime & Install Python Dependency
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
@@ -54,7 +54,7 @@ pip install -r requirements.txt
 Notes:
 - If already cloned, run `git pull --ff-only origin main` before `./scripts/setup_cuda13_thor.sh`.
 - **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls an extra `73 MiB` offline `nvcc 13.2` package) and then run `make -j$(nproc)`.
-- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.3.0` files (`pico-thor-cuda13-runtime-v0.3.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
+- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.4.0` files (`pico-thor-cuda13-runtime-v0.4.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
 
 ---
 

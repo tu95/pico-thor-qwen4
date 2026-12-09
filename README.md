@@ -1,45 +1,45 @@
 ![pico-thor-qwen4 banner](assets/banner.png)
 
 <p align="center">
-  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="DEPLOY_AGENT.md">Agent 自动部署文档</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.3.0">Release v0.3.0</a>
+  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="DEPLOY_AGENT.md">Agent 自动部署文档</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.4.0">Release v0.4.0</a>
 </p>
 
 # pico-thor-qwen4
 
 面向 **NVIDIA DRIVE Thor**（Blackwell `sm_110a`）从零手写的纯 CUDA C++ / PTX 推理引擎与生产级 HTTP 服务，零 PyTorch / 零 `transformers`，直接加载原始 Hugging Face Safetensors 权重运行 **`Qwen4-35B-A3B-NVFP4` + `FP8 DFlash2` + 原生无损 BF16 27L 视觉编码器**（100% 零妥协无损 BF16 稀疏索引，严格遵循 NVFP4 基础上零精度损失原则，最高 **`8 × 262K`** 静态全预分配并发，生产推荐 **`4 × 262K`** 甜点档位）。
 
-**`v0.3.0` 新特性**：
-- **cuBLAS 13.11 Grouped NVFP4 混合 MoE（Mode 9）+ 启动期 FP8 启发式自动选优**：零精度损失（`63/63 --test-kernels` 逐位/零误差通过，`moe_tcgen05_nvfp4 rel_l2=0, max_err=0`），`24K/34K/136K` 端到端冷 Prefill 推进至 **`6,883 / 6,834 / 6,223 tok/s`**（纯引擎 `--profile` 最高 **`7,453 tok/s`**），4 路并发 Code 达到 **`281.8 agg`（单路中位 `68.5 tok/s`）**、4 路 Pi Agent **`282.3 agg`（单路 `70.6 tok/s`）**；在旧版 CUDA 13.2 环境下自动无缝回退 Mode 5。
-- **开箱即用的自包含 CUDA 13 + cuBLAS 13.11 离线运行时（GitHub Release `v0.3.0`）**：哪怕是一台**纯新原厂 CUDA 12.x DRIVE OS Thor 车机**（没有 CUDA 13、没有 `nvcc`，甚至没有 `g++`），运行 `./scripts/setup_cuda13_thor.sh` 即可用户态免刷机拉取 CUDA 13.2 前向兼容层 + `cuBLAS 13.11.0.59` + 预编译验收好的 `sm_110a` 二进制，零环境变量直接跑满全部能力（需要从源码编译时加 `--with-toolkit` 拉取 `73 MiB` 离线 `nvcc 13.2`）。
+**`v0.4.0` 新特性（Prefill Wave-3 + Wave-4 零损提速）**：
+- **单波次 14-SM 持久 `tcgen05` GDN / HC4 + 10-Warp 三级流水 TMA QSA 精确索引 + 8 级深预取 MoE**：严格遵循 **在 NVFP4 基础上一点精度都不能降**（`63/63 --test-kernels`、`--test-parity` / `--test-batch4` 100% 逐位一致、`--test-prefix-cache max_logit_diff=0`），将纯引擎 `4K` Prefill 全面推破 **8,000+ tok/s**——**`8,254 tok/s @ 24K`（`+10.7%`）**、**`8,021 tok/s @ 128K`（`+13.3%`）**、**`7,726 tok/s @ 256K`（`+18.0%`）**；端到端 HTTP 冷 Prefill 达 **`7,357 tok/s @ 34K`、`6,715 tok/s @ 136K`、`6,238 tok/s @ 256K`**（`256K` TTFT 压至 **`41.71 s`**，10/10 捞针全中），`20.9K` 前缀缓存提速至 **`35.2×`**，4 路 Code **`283.7 agg`（单路中位 `70.5 tok/s`）**、8 路 Code **`305.1 agg`**、4 路 Pi Agent **`285.0 agg`（单路 `71.5 tok/s`）**。
+- **内置零依赖 Prometheus `/metrics` + 自包含离线 CUDA 13 + `cuBLAS 13.11` 运行时（GitHub Release `v0.4.0`）**：原生导出 `pico_qwen4_*` 与 `vllm:*` 兼容监控指标；哪怕在**纯新原厂 CUDA 12.x DRIVE OS Thor 车机**（无 CUDA 13 / `nvcc` / `g++`）上，运行 `./scripts/setup_cuda13_thor.sh` 即可用户态免刷机拉取 CUDA 13.2 前向兼容层 + `cuBLAS 13.11.0.59` + 预编译 `v0.4.0` 二进制，零环境变量开箱直跑（源码重编可加 `--with-toolkit`）。
 
 ---
 
 ## 一句话自动部署（复制发给你的 Coding Agent）
 
-在任意 NVIDIA DRIVE Thor 机器（含纯新原厂 CUDA 12.x 车机）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会自动拉取完整操作手册 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)，从 Release `v0.3.0` 获取离线 CUDA 13 + `cuBLAS 13.11` 运行时并一步完成环境检查、HugePages 配置、权重下载、零损校验与 systemd 上线：
+在任意 NVIDIA DRIVE Thor 机器（含纯新原厂 CUDA 12.x 车机）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会自动拉取完整操作手册 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)，从 Release `v0.4.0` 获取离线 CUDA 13 + `cuBLAS 13.11` 运行时并一步完成环境检查、HugePages 配置、权重下载、零损校验与 systemd 上线：
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md 的步骤，在这台 NVIDIA DRIVE Thor 上自动部署并验收 pico-thor-qwen4：从 GitHub Release v0.3.0 拉取离线 CUDA 13 + cuBLAS 13.11 运行时与预编译引擎（免刷机、无需改系统驱动），默认按 4×262K 甜点档位部署（如我指定 8×262K 再按 8 路配置）。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md 的步骤，在这台 NVIDIA DRIVE Thor 上自动部署并验收 pico-thor-qwen4：从 GitHub Release v0.4.0 拉取离线 CUDA 13 + cuBLAS 13.11 运行时与预编译引擎（免刷机、无需改系统驱动），默认按 4×262K 甜点档位部署（如我指定 8×262K 再按 8 路配置）。
 ```
 
 ---
 
-## 实测速度一览（NVIDIA DRIVE Thor · `v0.3.0` · `cuBLAS 13.11` + Mode 9 + FP8 自动选优 · 100% 无损默认配置）
+## 实测速度一览（NVIDIA DRIVE Thor · `v0.4.0` · 单波次 `tcgen05` Prefill + `cuBLAS 13.11` Mode 9 · 100% 无损默认配置）
 
 ![pico-thor-qwen4 benchmark overview](assets/benchmarks.png)
 
-> **关于生产档位甜点（`4×262K` vs `8×262K`）**：下表均在最严苛的满配 **`8×262K` + FP8 DFlash2 + 26L LoRA + 27L BF16 视觉** 下实测。实测可见 **4 路是最佳甜点**：4 路聚合吞吐已达 `281.8–282.3 tok/s` 且单路体验高达 `68.5–70.6 tok/s`，同时保留 `~7.8 GiB` GPU 与 `~13.0 GiB` 主机余量；继续升到 8 路总吞吐仅微涨，而单路体验降至 `36–40 tok/s`。
+> **关于生产档位甜点（`4×262K` vs `8×262K`）**：下表均在最严苛的满配 **`8×262K` + FP8 DFlash2 + 26L LoRA + 27L BF16 视觉** 下实测。实测可见 **4 路是最佳甜点**：4 路聚合吞吐已达 **`283.7–285.0 tok/s`** 且单路体验高达 **`70.5–71.5 tok/s`**，同时保留 `~7.8 GiB` GPU 与 `~13.0 GiB` 主机余量；继续升到 8 路总吞吐升至 `305–316 tok/s`，而单路体验降至 `38–40 tok/s`。
 
 ### 1. 单流与 4 路并发解码（全采样模式实测，默认 FP8 DFlash2 + LoRA + 原生视觉）
 
 | 测试场景 | 输出长度 | 关闭思考（`t=0`） | 开启思考（`t=0`） | 生产随机（`temp=1.0, top_k=20, top_p=0.95`） | 校验 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **单流 Code（`code_1x`）** | 320 tok | **`153.7 tok/s`** | **`119.7 tok/s`** | **`191.5 tok/s`** | PASS |
-| **单流散文（`prose_1x`）** | 320 tok | **`72.6 tok/s`** | **`85.8 tok/s`** | **`66.4 tok/s`** | PASS |
-| **单流 JSON（`struct_1x`）** | 320 tok | **`204.8 tok/s`** | **`162.8 tok/s`** | **`195.6 tok/s`** | PASS |
-| **4 路并发 Code（`code_4x`）** | 4×512 / 4×256 | **`227.6 dec`**（`217.9 wall`） | **`215.5 dec`**（`192.0 wall`） | **`209.5 dec`**（`194.8 wall`） | 4/4 PASS |
-| **4 路并发散文（`prose_4x`）** | 4×320 tok | **`177.9 dec`**（`167.7 wall`，单路 `44.8`） | — | — | 4/4 PASS |
-| **4 路并发 JSON（`struct_4x`）** | 4×256 tok | **`345.4 dec`**（`318.6 wall`） | **`265.0 dec`**（`231.2 wall`） | **`330.1 dec`**（`299.7 wall`） | 4/4 PASS |
+| **单流 Code（`code_1x`）** | 320 tok | **`166.5 tok/s`** | **`113.8 tok/s`** | **`143.3 tok/s`** | PASS |
+| **单流散文（`prose_1x`）** | 320 tok | **`86.6 tok/s`** | **`78.4 tok/s`** | **`72.0 tok/s`** | PASS |
+| **单流 JSON（`struct_1x`）** | 320 tok | **`196.1 tok/s`** | **`198.1 tok/s`** | **`203.2 tok/s`** | PASS |
+| **4 路并发 Code（`code_4x`）** | 4×512 / 4×256 | **`222.4 dec`**（`203.9 wall`） | **`201.3 dec`**（`188.3 wall`） | **`206.2 dec`**（`186.3 wall`） | 4/4 PASS |
+| **4 路并发散文（`prose_4x`）** | 4×320 tok | **`178.8 dec`**（`167.6 wall`，单路 `44.6`） | — | — | 4/4 PASS |
+| **4 路并发 JSON（`struct_4x`）** | 4×256 tok | **`322.2 dec`**（`297.9 wall`） | **`274.5 dec`**（`247.8 wall`） | **`315.1 dec`**（`280.0 wall`） | 4/4 PASS |
 
 ### 2. 高并发 Code & 真实 Pi Coding Agent 实测（`8×262K` 完全物理隔离）
 
@@ -47,12 +47,12 @@
 
 | 并发数 | 模式 | 聚合 Decode (`tok/s`) | 端到端聚合 Wall (`tok/s`) | 单路中位速度 (`tok/s`) | TTFT p50 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **2 路** | 关闭思考 | **`208.5`** | `191.9` | **`104.3`** | `0.17 s` |
-| **4 路（甜点推荐）** | 关闭思考 | **`281.8`** | `259.4` | **`68.5`** | `0.26 s` |
-| **6 路** | 关闭思考 | **`274.9`** | `250.5` | **`45.4`** | `0.38 s` |
-| **8 路** | 关闭思考 | **`287.5`** | `257.6` | **`36.2`** | `0.50 s` |
-| **4 / 6 / 8 路** | 开启思考 | **`217.1 / 211.8 / 243.1`** | `199.3 / 202.7 / 232.9` | **`54.4 / 35.3 / 30.3`** | `0.26–0.46 s` |
-| **8 路结构化 JSON** | 关闭思考 (`256 tok`) | **`452.6`** | `407.2` | **`56.5`** | `0.37 s` |
+| **2 路** | 关闭思考 | **`229.7`** | `207.0` | **`114.9`** | `0.16 s` |
+| **4 路（甜点推荐）** | 关闭思考 | **`283.7`** | `263.7` | **`70.5`** | `0.30 s` |
+| **6 路** | 关闭思考 | **`260.0`** | `236.5` | **`43.0`** | `0.38 s` |
+| **8 路** | 关闭思考 | **`305.1`** | `279.6` | **`38.6`** | `0.49 s` |
+| **4 / 6 / 8 路** | 开启思考 | **`216.9 / 230.7 / 247.4`** | `204.0 / 214.3 / 233.4` | **`54.6 / 37.9 / 30.5`** | `0.25–0.46 s` |
+| **8 路结构化 JSON** | 关闭思考 (`256 tok`) | **`440.9`** | `403.7` | **`54.8`** | `0.34 s` |
 
 **（b）真实 Pi Coding Agent 多轮并发（每路 ~26K 仓库上下文 + 6 个工具定义）**
 
@@ -60,10 +60,10 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 
 | 并发 Agent 数 | 采样模式 | 前缀命中率 | TTFT p50 | 聚合 Decode (`tok/s`) | 单 Agent 中位速度 (`tok/s`) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **4 Agent（甜点推荐）** | 贪心 / 关闭思考 | `99.76%` | **`0.31 s`** | **`282.3`** | **`70.6`** |
-| **6 Agent** | 贪心 / 关闭思考 | `99.76%` | **`0.41 s`** | **`278.2`** | **`47.4`** |
-| **8 Agent** | 贪心 / 关闭思考 | `99.76%` | **`0.51 s`** | **`321.7`** | **`39.6`** |
-| **8 Agent（生产随机）** | `temp=0.6` / 开启思考 | `99.77%` | **`0.50 s`** | **`229.5`** | **`27.7`** |
+| **4 Agent（甜点推荐）** | 贪心 / 关闭思考 | `99.76%` | **`0.33 s`** | **`285.0`** | **`71.5`** |
+| **6 Agent** | 贪心 / 关闭思考 | `99.76%` | **`0.42 s`** | **`287.9`** | **`47.5`** |
+| **8 Agent** | 贪心 / 关闭思考 | `99.76%` | **`0.51 s`** | **`316.4`** | **`39.6`** |
+| **8 Agent（生产随机）** | `temp=0.6` / 开启思考 | `99.77%` | **`0.52 s`** | **`221.7`** | **`27.7`** |
 
 ### 3. 全长度冷 Prefill（`24K → 256K`）与 `2 × 146K` 双并发重上下文解码
 
@@ -71,22 +71,22 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 
 | 上下文长度 | 实测 Prompt | 冷 Prefill (`tok/s`) | 冷 TTFT | 关闭思考 Decode | 开启思考 Decode | 捞针校验（关/开思考） |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,526 tok` | **`6,883.0 tok/s`** | **`3.42 s`** | **`85.6 tok/s`** | **`120.4 tok/s`** | 2/2 精确命中 |
-| **`34K`** | `34,037 tok` | **`6,833.8 tok/s`** | **`4.98 s`** | **`87.1 tok/s`** | **`95.5 tok/s`** | 2/2 精确命中 |
-| **`136K`** | `138,864 tok` | **`6,222.9 tok/s`** | **`22.31 s`** | **`85.8 tok/s`** | **`99.8 tok/s`** | 2/2 精确命中 |
-| **`205K`** | `208,799 tok` | **`5,902.6 tok/s`** | **`35.37 s`** | **`82.3 tok/s`** | **`79.9 tok/s`** | 2/2 精确命中 |
-| **`256K`** | `260,192 tok` | **`5,710.7 tok/s`** | **`45.56 s`** | **`84.1 tok/s`** | **`82.1 tok/s`** | 2/2 精确命中 |
+| **`24K`** | `23,526 tok` | **`7,099.9 tok/s`**（开思考 **`7,348.0`**） | **`3.31 s`**（开思考 **`3.20 s`**） | **`70.7 tok/s`** | **`101.4 tok/s`** | 2/2 精确命中 |
+| **`34K`** | `34,038 tok` | **`7,356.5 tok/s`** | **`4.63 s`** | **`84.9 tok/s`** | **`90.5 tok/s`** | 2/2 精确命中 |
+| **`136K`** | `138,865 tok` | **`6,714.9 tok/s`** | **`20.68 s`** | **`73.1 tok/s`** | **`113.6 tok/s`** | 2/2 精确命中 |
+| **`205K`** | `208,799 tok` | **`6,419.0 tok/s`** | **`32.53 s`** | **`79.4 tok/s`** | **`84.3 tok/s`** | 2/2 精确命中 |
+| **`256K`** | `260,190 tok` | **`6,237.6 tok/s`** | **`41.71 s`** | **`76.3 tok/s`** | **`86.2 tok/s`** | 2/2 精确命中 |
 
-*注：上表为含 HTTP / 分词 / IPC 的端到端实测（开启思考下 `24K` `6,806.2 tok/s / 3.45 s`、`34K` `6,708.5 / 5.07 s`、`136K` `6,167.9 / 22.51 s`、`256K` `5,710.6 / 45.56 s`，10/10 捞针全命中）。纯引擎 `--profile`（4K chunk）实测冷 Prefill 达 **`7,453 tok/s @ 24K`**、**`7,080 tok/s @ 128K`**、**`6,545 tok/s @ 256K`**。*
+*注：上表为含 HTTP / 分词 / IPC 的端到端实测（开启思考下 `24K` `7,348.0 tok/s / 3.20 s`、`34K` `7,230.2 / 4.71 s`、`136K` `6,637.3 / 20.92 s`、`205K` `6,392.3 / 32.66 s`、`256K` `6,190.3 / 42.03 s`，10/10 捞针全命中）。纯引擎 `--profile`（4K chunk）实测冷 Prefill 达 **`8,254 tok/s @ 24K`**、**`8,021 tok/s @ 128K`**、**`7,726 tok/s @ 256K`**。*
 
 **（b）`2 × 146K`（超 128K）100% 同步重叠双并发 Decode**
 
-两路各自装入完全独立的 ~146K 仓库上下文（冷 Prefill **`6,190.5 / 6,152.6 tok/s`**，`23.60 s / 23.84 s`），再 100% 同步并发生成 512 tok：
+两路各自装入完全独立的 ~146K 仓库上下文（冷 Prefill **`6,685.7 / 6,684.5 tok/s`**，**`21.85 s / 21.94 s`**，较 `v0.3.0` 提速 **`+8.3%`**），再 100% 同步并发生成 512 tok：
 
 | 场景 | Slot 0（`~146K` tok） | Slot 1（`~146K` tok） | 双路聚合 Decode | 表现说明 |
 | --- | ---: | ---: | ---: | --- |
-| **2 × 146K 纯 Code**（关闭思考） | **`75.2 tok/s`** | **`113.5 tok/s`** | **`188.7 tok/s`**（均 `~94.4`/路） | 对比短上下文 2 路（`104.3`/路）长上下文下近乎无衰减 |
-| **2 × 146K 长文/架构分析**（关闭思考） | **`39.9 tok/s`** | **`42.7 tok/s`** | **`82.5 tok/s`**（均 `~41.3`/路） | QSA Top-512 稀疏 + GDN $O(1)$ 状态 |
+| **2 × 146K 纯 Code**（关闭思考） | **`71.5 tok/s`** | **`91.5 tok/s`** | **`162.9 tok/s`**（均 `~81.5`/路） | 146K 重上下文下仍保持高吞吐并发 |
+| **2 × 146K 长文/架构分析**（关闭思考） | **`39.7 tok/s`** | **`43.2 tok/s`** | **`82.9 tok/s`**（均 `~41.5`/路） | QSA Top-512 稀疏 + GDN $O(1)$ 状态 |
 
 ### 4. 硬件 Roofline 理论天花板与达标率（Decode + Prefill 全算子深度解剖 · 零精度损失）
 
@@ -106,30 +106,31 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 | **4 路并发 `B=4`（CUDA Graph）** | `~4.70 GB`（~28 活跃专家） | `17.67 ms`（`+0.35ms` Graph = **`18.02 ms`**） | **`18.12 ms`**（`220.8 agg`，单路 `55.2`） | **`259.4 GB/s`** | **`97.5%`**（含 Graph **`99.4%`** · 针脚 `95.0%`） | **已顶死物理墙** |
 | **8 路并发 `B=8`（CUDA Graph）** | `~6.25 GB`（~44 活跃专家，含 L2 复用） | `~22.0–22.8 ms`（含 Graph 底噪） | **`23.24 ms`**（`344.2 agg`，单路 `43.0`） | **`~260+ GB/s`** | **`~95%–98%`** | **已顶死物理墙**；更高体验由 DFlash2 摊薄实现 |
 
-#### （b）Prefill 全算子硬件 Roofline 与达标率（`--profile`，`8×262K`，26L LoRA，`v0.3.0`）
+#### （b）Prefill 全算子硬件 Roofline 与达标率（`--profile`，`8×262K`，26L LoRA，`v0.4.0`）
 
-由于 Thor-U 的 NVFP4 算存比脊点高达 **`2,639 FLOPs/Byte`**，即便在 `T=4096` 大块 Prefill 下，40 层 256 个 NVFP4 专家仅读一遍权重就需 **`18.29 GB / 266 GB/s = 68.7 ms`**（纯 NVFP4 Tensor Core 计算仅 `14.7 ms`），Prefill 整体仍呈**重度访存带宽受限**特征。下表列出按严格零溢出物理底线计算的逐模块达标率：
+由于 Thor-U 的 NVFP4 算存比脊点高达 **`2,639 FLOPs/Byte`**，即便在 `T=4096` 大块 Prefill 下，40 层 256 个 NVFP4 专家仅读一遍权重就需 **`18.29 GB / 266 GB/s = 68.7 ms`**（纯 NVFP4 Tensor Core 计算仅 `14.7 ms`），Prefill 整体仍呈**重度访存带宽受限**特征。下表列出按严格零溢出物理底线计算的 `v0.4.0` 逐模块达标率：
 
 | Prefill 模块 / 整机阶段 | 瓶颈属性 | 实测耗时（`--profile`） | 严格物理理论底线（`266 GB/s` / 稠密 TC） | **硬件 Roofline 达标率** | 现状与剩余零损优化空间分析 |
 | --- | --- | ---: | ---: | ---: | --- |
 | **LM Head**（末 token FP8） | 内存带宽 | **`1.98 ms`** | `1.91 ms` | **`96.5%`** | **已顶死物理墙** |
-| **MoE40（`T=2048`，Mode 9）** | 内存带宽（`18.29 GB` 权重 + `4.1 GB` 激活） | **`92.76 ms`** | `84.2 ms`（纯权重 `68.7 ms`，计算仅 `7.3 ms`） | **`90.8%`** | **已顶近物理墙**（`cuBLAS 13.11` Grouped + 小专家 `tcgen05`） |
-| **MoE40（`T=4096`，Mode 9）** | 内存带宽（权重 + 激活 + 大专家 `gu_buf`） | **`152.56 ms`** | `99.7 ms`（零溢出理想）/ `~114 ms`（分块 GEMM） | **`65.3%`**（工程 `~75%`） | 大专家 `c>48` `gate_up` 写回 DRAM，融合原生 `tcgen05` SwiGLU 可再省 `~25–35 ms` |
-| **Dense FP8 大投影**（如 `qkv_4k` / `out_2k`） | 计算/写回脊点 | **`23.89 / 5.44 ms`** | `~15.7 / 3.9 ms`（纯算力） | **`65.6%–72.0%`**（脊点 `~90%+`） | `v0.3.0` 启动期 FP8 自动选优已消除 13.11 退化，实测 `230–253 TFLOPS` |
-| **HC4 ×80（`T=4096`，Mode 17）** | 内存带宽（`hyper [4K, 8192] BF16 = 67 MiB`） | **`135.74 ms`** | `55.0 ms`（单趟只读）/ `95.4 ms`（双趟 Mode 17） | **`40.5%`**（双趟 **`70.3%`**） | `4×` 宽残差流是 L2 的近 3 倍；压小 FP8 瓦片常驻 L2 理论可再省 `~30–45 ms` |
-| **GDN30（`T=4096`，Chunk-64 WY）** | L2/访存 + 串行跨块递归 | **`160.21 ms`** | `46.2 ms`（FP8 投影 `23.5 ms` + WY 流 `22.7 ms`） | **`28.8%`**（投影 `~62%`） | **Prefill 最大剩余空间**：`macro_chunks=8` 工作集 `~37 MiB > 24 MiB L2` 且 32 heads 在 14 SM 有尾波，深融合可再省 `~40–60 ms` |
-| **QSA10（`T=4096`，`24K → 256K`）** | Union KV 读 + 100% 精确 BF16 索引排序 | **`93.79 → 170.00 ms`** | `22.1 → 36.3 ms`（理想 Top-2048 + 索引 GEMM） | **`23.5% → 21.3%`**（Union 修正 `~50–60%`） | 16-token Union 放大 KV 读取 + 256K 精确 BF16 索引扫描 26.8 亿分数（严守零损绝不换有损 FP8 索引）；排序/瓦片调度仍有 `~20–30 ms` 空间 |
-| **整机 `PREFILL_24K`（`T=2048`）** | 综合 | **`288.78 ms`（`7,092 tok/s`）** | `152.4 ms`（`13,438 tok/s`）· 双趟 `172.6 ms` | **`52.8%`**（双趟 **`59.8%`**） | 短 chunk 下 MoE40 已达 `90.8%` |
-| **整机 `PREFILL_4K_24K`（`T=4096`）** | 综合 | **`549.60 ms`（`7,453 tok/s`）** | `228.9 ms`（`17,894 tok/s`）· 双趟 `269.3 ms` | **`41.6%`**（双趟 **`49.0%`**） | 工程可及上限约 `~9.5–11K tok/s`，已达成约 **`~70%–78%`** |
-| **整机 `PREFILL_4K_128K`（`T=4096`）** | 综合 | **`578.55 ms`（`7,080 tok/s`）** | `235.3 ms`（`17,408 tok/s`）· 双趟 `275.7 ms` | **`40.7%`**（双趟 **`47.7%`**） | 128K 长上下文近乎平直衰减 |
-| **整机 `PREFILL_4K_256K`（`T=4096`）** | 综合 | **`625.83 ms`（`6,545 tok/s`）** | `243.1 ms`（`16,849 tok/s`）· 双趟 `283.5 ms` | **`38.8%`**（双趟 **`45.3%`**） | 256K 100% 精确 BF16 索引下仍守 `6,545 tok/s` |
+| **MoE40（`T=2048`，Mode 9）** | 内存带宽（`18.29 GB` 权重 + `4.1 GB` 激活） | **`91.79 ms`** | `84.2 ms`（纯权重 `68.7 ms`，计算仅 `7.3 ms`） | **`91.7%`** | **已顶近物理墙**（`cuBLAS 13.11` Grouped + 8 级深预取 `tcgen05`） |
+| **MoE40（`T=4096`，Mode 9）** | 内存带宽（权重 + 激活 + 大专家 `gu_buf`） | **`149.09–150.28 ms`** | `99.7 ms`（零溢出理想）/ `~114 ms`（分块 GEMM） | **`66.3%–66.9%`**（工程 **`~76%`**） | 大专家 `c>80` `gate_up` 仍落 DRAM，原生融合 `tcgen05` SwiGLU 可再省 `~25–35 ms` |
+| **Dense FP8 大投影**（如 `qkv_4k` / `out_2k`） | 计算/写回脊点 | **`23.89 / 5.44 ms`** | `~15.7 / 3.9 ms`（纯算力） | **`65.6%–72.0%`**（脊点 `~90%+`） | 启动期 FP8 + BF16 启发式自动选优，实测 `230–253 TFLOPS` |
+| **HC4 ×80（`T=4096`，单波 v3）** | 内存带宽（`hyper [4K, 8192] BF16 = 67 MiB`） | **`123.79–124.05 ms`** | `55.0 ms`（单趟理想）/ `95.4 ms`（双趟模型） | **`44.3%`**（双趟 **`76.9%`**） | 14-SM 双缓冲 TMEM + XOR SMEM + 256-bit `v8` 写回已省 `11.7 ms`（+7 ms 跨桶 `row_scale` 融合） |
+| **GDN30（`T=4096`，单波 Chunk-64）** | L2/访存 + 串行跨块递归 | **`135.92–135.97 ms`** | `46.2 ms`（FP8 投影 `23.5 ms` + WY 流 `22.7 ms`） | **`34.0%`**（投影 `~62%`） | 单波 14-SM 2.5-head `tcgen05` + 工作集压入 `20 MiB < 24 MiB L2` + 4-CTA/SM solve 已砍 `24.2 ms`；跨阶段深融合仍有 `~25–35 ms` 空间 |
+| **QSA10（`T=4096`，`24K → 256K`）** | Union KV 读 + 100% 精确 BF16 索引排序 | **`78.72 → 114.13 ms`** | `22.1 → 36.3 ms`（理想 Top-2048 + 索引 GEMM） | **`28.1% → 31.8%`**（Union 修正 **`~75%–82%`**） | 10-warp 三级 TMA + 背靠背 `tcgen05` 精确 BF16 索引（256K 狂省 **`55.9 ms`**，严守零损绝不用有损 FP8 索引） |
+| **整机 `PREFILL_24K`（`T=2048`）** | 综合 | **`264.42 ms`（`7,745 tok/s`）** | `152.4 ms`（`13,438 tok/s`）· 双趟 `172.6 ms` | **`57.6%`**（双趟 **`65.3%`**） | 较 `v0.3.0` **`-24.4 ms (+9.2%)`**，MoE40 达 `91.7%` |
+| **整机 `PREFILL_4K_24K`（`T=4096`）** | 综合 | **`496.27 ms`（`8,254 tok/s`）** | `228.9 ms`（`17,894 tok/s`）· 双趟 `269.3 ms` | **`46.1%`**（双趟 **`54.3%`**） | 较 `v0.3.0` **`-53.3 ms (+10.7%)`**，首次突破 `8.2K tok/s` |
+| **整机 `PREFILL_4K_128K`（`T=4096`）** | 综合 | **`510.65 ms`（`8,021 tok/s`）** | `235.3 ms`（`17,408 tok/s`）· 双趟 `275.7 ms` | **`46.1%`**（双趟 **`54.0%`**） | 较 `v0.3.0` **`-67.9 ms (+13.3%)`**，128K 站稳 `8K+` |
+| **整机 `PREFILL_4K_256K`（`T=4096`）** | 综合 | **`530.15 ms`（`7,726 tok/s`）** | `243.1 ms`（`16,849 tok/s`）· 双趟 `283.5 ms` | **`45.9%`**（双趟 **`53.5%`**） | 较 `v0.3.0` **`-95.7 ms (+18.0%)`**，256K 零损精确索引守住 `7.7K+` |
 
-#### （c）本轮 `v0.3.0` 核心优化总览（严格遵守：在 NVFP4 基础上一点精度都不能降）
+#### （c）本轮 `v0.4.0` 核心优化总览（严格遵守：在 NVFP4 基础上一点精度都不能降）
 
-1. **`cuBLAS 13.11.0.59` 混合 Grouped NVFP4 MoE（Mode 9）**：运行时探测 `cublasLtGetVersion() >= 130400` 自动开启——小专家走原生 `sm_110a` 分组 `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` 并与 Shared Expert 并行重叠，大专家走零主机同步分块 `cuBLAS 13.11` Grouped NVFP4 GEMM（`T<3072 -> K=2, st=1, th=56`；`T>=3072 -> K=8, st=2, th=48`），独立 `bench_wave2` MoE `T=2048` 由 `133.38 → 126.05 ms`（`+5.8%`）、`T=4096` 由 `188.14 → 184.63 ms`（`+1.9%`），旧版 CUDA 13.2 自动无损回退 Mode 5。
-2. **启动期一次性 FP8 启发式自动选优（~70 ms）**：在 `get_fp8_plan` / `lt_warmup_prefill_plans` 中于启动阶段实测筛选 `cublasLt` 候选算法，根治新版 cuBLAS 在 Thor 14-SM 小规模阵列上默认选数据中心大 tile 导致的 `+6.9 ms` 回退（`qkv_4k 28.07 → 23.89 ms`、`pleK_4k 16.50 → 14.36 ms`、`out_2k 7.28 → 5.44 ms`）。
-3. **叠加此前无损底座（Round 4 Decode + Prefill Wave 1 & Wave 2）**：0-ULP GDN `M=4` 延迟写回、HC4 Mode 17 8-warp 512-TMEM 融合、QSA 2-CTA/SM 5-warp 2D-TMA 精确 BF16 索引、GDN 融合 `conv_prep_16hk` + 2-CTA/SM `tcgen05` Chunk-64、`B=1..8` 静态拆分 CUDA Graph、与原生无损 BF16 27L Qwen4-VL 视觉编码器。
-4. **自包含离线 CUDA 13 + `cuBLAS 13.11` 运行时与内置相对 `RPATH`**：`Makefile` 自动探测 `./cuda13/` 并内嵌 `DT_RPATH`（`$ORIGIN/../cuda13/...`），配合 GitHub Release `v0.3.0` 离线运行时与 `./scripts/setup_cuda13_thor.sh`，让任意原厂 CUDA 12.x DRIVE OS Thor 车机**免刷机、免 `nvcc`、免 `g++`、零环境变量**即享全速。
+1. **QSA10 10-Warp 三级流水 TMA + 背靠背 `tcgen05` 精确 BF16 索引器（`-15.1 ms @ 24K` / `-55.9 ms @ 256K`）**：重写 `M128×N256` 转置分块索引核，零 warp shuffle、防 FTZ 整数阈值比较、尾波 `Split-G` / `N160` 均衡、单趟 `keep_mask` 精确并列截断，并融合 `o_proj` `d_part_amax` 规约。
+2. **GDN30 单波 14-SM 2.5-Head 持久 `tcgen05` 跨块核 + L2 常驻工作集（`-24.2 ms @ 4K`）**：实测定位 Blackwell `sm_110a` 上 `tcgen05.alloc` 硬性限制 1 CTA/SM，把原 32-CTA 三波次（`14+14+4`）合并为 `Grid=14` 单波持久核（`512/512` TMEM、`216 KiB` 1024B 对齐 SMEM、0 spill）；消掉 `buf_Q_dec/buf_K_dec` 并将 `buf_U` 复用至 `buf_K_beta_g` 使 `macro_chunks=8` 工作集由 `34 → 20 MiB (< 24 MiB L2)`；融合 SMEM Tensor Core `kkqk_solve_fused` 消掉 60 次 batched GEMM 并提到 4 CTA/SM。
+3. **HC4×80 单波 14-SM 双缓冲 TMEM 持久核 + 256-bit `v8` 尾处理（`-11.7 ms` + 跨桶 `-7 ms`）**：`k_hc4_up_mix_tcgen05_v3<FULL64>` 将 512 列 TMEM 拆分为 2×256 列乒乓缓冲实现 MMA 与尾处理 100% 重叠，通过零 bank 冲突 XOR 转置排入 `64 KiB` SMEM 后直接 `ld/st_v8_u32` 读写（`168` regs, 0 spill）；叠加 `cuBLASLt` BF16 自动选优与 GDN/QSA 跨桶延迟 `row_scale` 融合。
+4. **MoE40 8 级深预取 `tcgen05` + `cuBLAS 13.11` Mode 9 调优（`-2.3~-3.5 ms @ 4K`）**：`tc05_gu_mp4` 升至 8 级 `164 KiB` SMEM 深度预取、`tc05_dn_mp4` 升至 8 槽 `176 KiB` 双组 `cp.async` + 2 次 MMA 屏障 + 32 行 TMEM 写回（0 spill），调优 Mode 9 阈值（`th=80`）与 BF16 `shared_gate_up` 自动选优。
+5. **自包含离线 CUDA 13 + `cuBLAS 13.11` 运行时 + 原生 Prometheus `/metrics`**：保留零环境变量相对 `RPATH` 与 GitHub Release `v0.4.0` 离线运行包，并新增零依赖 `/metrics`（原生 `pico_qwen4_*` + `vllm:*` 兼容）。
 
 ### 5. 原生 Qwen4-VL 多模态视觉实测（100% 无损 BF16 27L ViT）
 
@@ -137,8 +138,8 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 
 | 测试图片（线上 `8×262K` + DFlash2 + LoRA，关闭思考 `t=0`） | 视觉 + 文本总 Token | 端到端首字 TTFT（含 ViT 编码） | 后续流式 Decode | 识别验收 |
 | --- | ---: | ---: | ---: | --- |
-| **`assets/banner.png`**（高分横幅） | `1,883 tok` | **`3.13 s`** | **`116.4 tok/s`** | 精准识别文字与指标 |
-| **`assets/benchmarks.png`**（高分多图仪表盘） | `3,721 tok` | **`12.91 s`** | **`141.6 tok/s`** | 精准读取全部图表数据 |
+| **`assets/banner.png`**（高分横幅） | `1,883 tok` | **`3.11 s`** | **`141.4 tok/s`** | 精准识别文字与指标 |
+| **`assets/benchmarks.png`**（高分多图仪表盘） | `3,721 tok` | **`12.96 s`** | **`154.9 tok/s`** | 精准读取全部图表数据 |
 
 ### 6. 开源标准质量评测与零妥协精度验收
 
@@ -148,9 +149,9 @@ Turn 1 冷启动工具调用全部命中（`4/4`、`6/6`、`8/8`）；Turn 2 命
 | **GSM8K 100 题数学推理**（关闭思考, `temp=0.0`, FP8 DFlash2 + LoRA） | **`98 / 100 = 98.0% Exact Match`**，单流均速 **`164.7 tok/s`** |
 | **QSA 稀疏索引 Top-512 召回率**（无条件纯 BF16，零有损近似） | **`100.00%`（512/512）**；`tcgen05` Flash-Sparse-4 V4 全 FP32 TMEM 累加（`max_err = 0.00073`） |
 | **`--test-kernels`**（63 项 `sm_110a` PTX / `tcgen05` / Mode 9 Grouped NVFP4 / 5 项视觉 ViT 单测） | **63/63 全过**（`cuBLAS 13.11` Mode 9 与 `CUDA 13.2` Mode 5 回退双验证：`moe_tcgen05_nvfp4 rel_l2=0, max_err=0`） |
-| **`--test-parity`**（贪心 DFlash2 开 vs 关）与 **`--test-batch4`**（`blk=8`） | **100% 位级一致**（4/4 并发槽位与单流逐位一致，**`140.8 agg tok/s` / `2.76 s`**；GDN `M=4` 与 `M=1` 0-ULP 逐位一致） |
-| **`--test-prefix-cache`**（7 项：含跨槽 D2D 克隆与三级驱逐保护） | **7/7 全过**，`max_logit_diff = 0.000000`，`cos = 1.00000000` |
-| **20.9K 多轮前缀缓存 TTFT** | 直连 **`3.015 s → 0.098 s`（`30.8×`）** |
+| **`--test-parity`**（贪心 DFlash2 开 vs 关）与 **`--test-batch4`**（`blk=8`） | **100% 位级一致**（4/4 并发槽位与单流逐位一致；GDN `M=4` 与 `M=1` 0-ULP 逐位一致） |
+| **`--test-prefix-cache`**（跨槽 D2D 克隆与三级驱逐保护） | **全过**，`max_logit_diff = 0.000000`，`cos = 1.00000000` |
+| **20.9K 多轮前缀缓存 TTFT** | 直连 **`2.805 s → 0.080 s`（`35.2×`）** |
 | **Claude Code 多小时真实编程负载**（`112K–173K` 长上下文，300+ 轮） | 缓存命中率 **`96.8%–99.2%`** · `pf_p50 = 356–574 ms` · `/health 8 ms` · `0` nvmap/OOM 报错 |
 
 ---
@@ -180,14 +181,14 @@ cat /proc/sys/vm/nr_hugepages && free -h
 ### 1. 一键安装自包含 CUDA 13 + `cuBLAS 13.11` 运行时与依赖
 
 - **硬件**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，64 GiB 统一内存，原厂 DRIVE OS 内核即可，**无需升级系统 CUDA 驱动**）
-- **零编译直跑**：Release `v0.3.0` 提供自包含用户态运行包 `pico-thor-cuda13-runtime-v0.3.0.tar.gz`（`627 MiB`，含 CUDA 13.2 `compat` + `cuBLAS 13.11.0.59` + `libcudart.so.13` + 预编译 `sm_110a` 二进制 `pico-qwen4`），纯新车机**连 `nvcc` 和 `g++` 都不需要**。
+- **零编译直跑**：Release `v0.4.0` 提供自包含用户态运行包 `pico-thor-cuda13-runtime-v0.4.0.tar.gz`（`~627 MiB`，含 CUDA 13.2 `compat` + `cuBLAS 13.11.0.59` + `libcudart.so.13` + 预编译 `sm_110a` 二进制 `pico-qwen4`），纯新车机**连 `nvcc` 和 `g++` 都不需要**。
 - **Python**：纯文本仅需 `tiktoken`，启用图片多模态输入需 `Pillow` 与 `numpy`（零 PyTorch / 零 `transformers`）。
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# 拉取 Release v0.3.0 离线 CUDA 13 + cuBLAS 13.11 运行时与预编译二进制（自动校验 SHA256）
+# 拉取 Release v0.4.0 离线 CUDA 13 + cuBLAS 13.11 运行时与预编译二进制（自动校验 SHA256）
 ./scripts/setup_cuda13_thor.sh
 # 可选：若机器上有 g++ 且需要从源码重新编译，加 --with-toolkit（额外拉取 73 MiB 离线 nvcc 13.2）
 # ./scripts/setup_cuda13_thor.sh --with-toolkit
@@ -195,7 +196,7 @@ cd pico-thor-qwen4
 pip install -r requirements.txt
 ```
 
-*（如处离线/内网车机环境，可先下载 Release `v0.3.0` 的压缩包和 `SHA256SUMS.txt` 后执行 `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`；国内拉取加速可设 `PICO_GH_MIRROR="https://gh-proxy.com/"`。）*
+*（如处离线/内网车机环境，可先下载 Release `v0.4.0` 的压缩包和 `SHA256SUMS.txt` 后执行 `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`；国内拉取加速可设 `PICO_GH_MIRROR="https://gh-proxy.com/"`。）*
 
 ### 2. 下载原始 HF Safetensors 权重（零格式转换）
 
@@ -258,12 +259,12 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 ## 核心架构与工程设计
 
 - **硬件与默认配置**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，14 SMs @ 1.53 GHz，24 MiB L2，228 KiB SMEM/SM，512 TMEM cols，实测 256-bit LPDDR5X 连续只读 **`265.7–268.4 GB/s`**），`--dense-dtype fp8 --kv-dtype fp8`，默认 **FP8 DFlash2 + 共享 FP8 `lm_head`** + **无损 BF16 27L ViT**（`--no-vision` 可关）。
-- **cuBLAS 13.11 Grouped NVFP4 混合 MoE（Mode 9）+ 启动期 FP8 自动选优（`src/kernels/moe_nvfp4.cu`, `dense.cu`）**：运行时探测 `cublasLtGetVersion() >= 130400`，自动启用 **Mode 9**（原生 `sm_110a` 分组 `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` 处理小专家并与 shared expert 重叠 + `cuBLAS 13.11` 分块 Grouped NVFP4 GEMM 零同步处理大专家，`T<3072 -> K=2, st=1, th=56`、`T>=3072 -> K=8, st=2, th=48`），在 CUDA 13.2 下零修改回退 Mode 5；针对 Thor 14-SM 架构，启动期自动完成一次 ~70 ms FP8 `cublasLt` 启发式实测选优，消除新版本 cuBLAS 在大 `N` 矩阵上的默认 tile 回退。
+- **cuBLAS 13.11 Grouped NVFP4 混合 MoE（Mode 9）+ 8 级深预取 `tcgen05` + 启动期自动选优（`src/kernels/moe_nvfp4.cu`, `dense.cu`）**：运行时探测 `cublasLtGetVersion() >= 130400`，自动启用 **Mode 9**（8 级 `164–176 KiB` SMEM 原生 `sm_110a` 分组 `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` 处理小专家并与 shared expert 重叠 + `cuBLAS 13.11` 分块 Grouped NVFP4 GEMM 零同步处理大专家，`th=80`），旧版 CUDA 13.2 下零修改回退 Mode 5；启动期一次性完成 FP8 与 BF16 `cublasLt` 启发式实测选优。
 - **原生多模态视觉编码器（`src/kernels/vision.{cuh,cu}`, `server.py`）**：27 层 BF16 ViT + 2×2 Spatial Merger + 3D 交错 M-RoPE + Q-tiled cuBLAS BF16 Tensor Core 视觉注意力（大图提速 `6.6×–7.1×`），支持 `VREQ` 零拷贝视觉 IPC 与 OpenAI/Anthropic 图片接口。
-- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：全 FP32 TMEM 累加、零哈希零排序直接 Union 构建、无条件 100% 位级精确 BF16 262K 稀疏索引；Prefill >32K 自动启用 2-CTA/SM 7-warp 专职化 `tcgen05` BF16 索引核（`N=128` 双缓冲 + 单趟扫描 `idx_k_comp` 消除中间矩阵写回），260K 解码采用 256-bit `v8` MMA 评分核与无分歧基数 Top-512 选择器。
-- **单波次/批处理 HC4 + `v8` 融合解码（`src/kernels/hc4.cu`, `ple.cu`, `dense.cu`）**：4-stream 批处理融合 HC4 Prefill；Decode/Verify（`T=1..64`）单 CTA 融合路由、配对 `ue4m3x4` 解码、`S1` Tensor Core MMA、`336-CTA` 动态专家队列、HC4 单波次调度（`48/66 regs`）、PLE 5→2 融合与 28-CTA 并行 argmax。
+- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4（`src/kernels/qsa.cu`）**：全 FP32 TMEM 累加、零哈希零排序直接 Union 构建、无条件 100% 位级精确 BF16 262K 稀疏索引；长上下文 Prefill 采用 10-warp 三级流水 TMA + 背靠背 `tcgen05` 精确 BF16 索引核（零 shuffle、防 FTZ 整数阈值、尾波 `Split-G` 均衡、单趟 `keep_mask` 精确压缩，256K 较 `v0.3.0` 再省 `55.9 ms`），260K 解码采用 256-bit `v8` MMA 评分核与无分歧基数 Top-512 选择器。
+- **14-SM 单波双缓冲 TMEM HC4 + `v8` 融合解码（`src/kernels/hc4.cu`, `ple.cu`, `dense.cu`）**：`k_hc4_up_mix_tcgen05_v3` 将 512 列 TMEM 拆为 2×256 列乒乓缓冲实现 MMA 与尾处理 100% 重叠 + XOR 转置 256-bit `v8` 直写（0 spill），叠加 GDN/QSA 跨桶延迟 `row_scale` 融合；Decode/Verify（`T=1..64`）单 CTA 融合路由、`S1` Tensor Core MMA、`336-CTA` 动态专家队列、HC4 单波次调度（`48/66 regs`）、PLE 5→2 融合与 28-CTA 并行 argmax。
 - **用户态 2-Way PLE 缓存 + 真异步 Layer-0 重叠预取（`src/safetensors.cpp`, `src/engine.cu`）**：Layer-1 巨型 PLE n-gram 表通过 `O_DIRECT` + 4 KiB 页合并回填实现 **0 显存占用**，与 GPU Layer-0 并行隐藏 NVMe I/O。
-- **精确 FP32 GDN（0-ULP `M=4` 延迟写回 & 2-CTA/SM `tcgen05` Chunk-64）& 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` 状态延迟写回 + 2-CTA/SM 零转置 `tcgen05` inter-chunk / 零 bank 冲突 Chunk-64 solve Prefill；`B=1..8` 全槽位静态拆分 CUDA Graph、`B=1..8` 自适应 DFlash2 步长、GPU 精确 Radix Top-K 与惩罚采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ`/`VREQ` 零拷贝二进制 IPC、4s SSE 心跳与秒级断连取消。
+- **精确 FP32 GDN（0-ULP `M=4` 延迟写回 & 14-SM 单波 `tcgen05` Chunk-64）& 生产级连续批处理守护进程（`src/kernels/gdn.cu`, `src/main.cu`, `server.py`, `metrics.py`）**：FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` 状态延迟写回 + 14-SM 单波 2.5-head 持久 `tcgen05` 跨块核（`512/512` TMEM、`20 MiB` 工作集常驻 24 MiB L2）与 4-CTA/SM 融合 SMEM Tensor Core `kkqk_solve_fused`；`B=1..8` 全槽位静态拆分 CUDA Graph、自适应 DFlash2 步长、GPU 精确 Radix Top-K 采样、跨槽 D2D 前缀克隆 + 三级驱逐保护、`BREQ`/`VREQ` 二进制 IPC、零依赖 Prometheus `/metrics` 与秒级断连取消。
 
 ---
 
@@ -299,7 +300,7 @@ pico-thor-qwen4/
 ├── ensure_hugepages.sh            # Thor HugePages 内存页与 journald 上限启动守卫
 ├── install_service.sh             # 幂等 systemd 生产服务安装脚本
 ├── scripts/
-│   ├── setup_cuda13_thor.sh       # Release v0.3.0 离线 CUDA 13 + cuBLAS 13.11 运行时一键安装脚本
+│   ├── setup_cuda13_thor.sh       # Release v0.4.0 离线 CUDA 13 + cuBLAS 13.11 运行时一键安装脚本
 │   └── thor_bench.py              # 标准化端到端 HTTP 流式测速脚本
 ├── tests/
 │   └── test_metrics.py            # /metrics 本地纯单测与 mock IPC 集成测试
