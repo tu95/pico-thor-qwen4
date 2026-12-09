@@ -1,45 +1,45 @@
 ![pico-thor-qwen4 banner](assets/banner.png)
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b> · <a href="DEPLOY_AGENT.md">Agent Auto-Deploy Playbook</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.4.0">Release v0.4.0</a>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="DEPLOY_AGENT.md">Agent Auto-Deploy Playbook</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.5.0">Release v0.5.0</a>
 </p>
 
 # pico-thor-qwen4
 
 A from-scratch, zero-PyTorch, zero-`transformers`, pure CUDA C++ / PTX (`sm_110a`) inference engine and production HTTP server for **`Qwen4-35B-A3B-NVFP4` + `FP8 DFlash2` + Native Lossless BF16 27L Vision Encoder** on **NVIDIA DRIVE Thor** (Blackwell embedded SoC) — loading raw Hugging Face Safetensors directly with **100% bit-exact BF16 sparse indexing**, strict zero-precision-loss NVFP4 execution, up to **`8 × 262K`** static concurrent slots, and **`4 × 262K`** as the recommended production sweet spot.
 
-**What's New in `v0.4.0` (Prefill Wave-3 + Wave-4 Zero-Loss Squeeze)**:
-- **Single-Wave 14-SM Persistent `tcgen05` GDN / HC4 + 10-Warp 3-Stage TMA QSA Indexer + 8-Stage Deep-Prefetch MoE**: Strictly zero precision loss over NVFP4 (`63/63 --test-kernels`, 100% bit-exact `--test-parity` & `--test-batch4`, `--test-prefix-cache max_logit_diff=0`), breaking past **8,000+ tok/s** pure-engine `4K` prefill — **`8,254 tok/s @ 24K` (`+10.7%`)**, **`8,021 tok/s @ 128K` (`+13.3%`)**, and **`7,726 tok/s @ 256K` (`+18.0%`)**; end-to-end HTTP cold prefill reaches **`7,357 tok/s @ 34K`**, **`6,715 tok/s @ 136K`**, and **`6,238 tok/s @ 256K`** (`41.71 s` TTFT, 10/10 exact needles), `20.9K` prefix cache hits **`35.2×`** speedup, 4-way Code hits **`283.7 agg` (`70.5 tok/s` median)**, 8-way Code **`305.1 agg`**, and 4-agent Pi Coding **`285.0 agg` (`71.5 tok/s` median)**.
-- **Zero-Dependency Prometheus `/metrics` + Self-Contained Offline CUDA 13 + `cuBLAS 13.11` Runtime (GitHub Release `v0.4.0`)**: Exports native `pico_qwen4_*` + `vllm:*` compatible metrics; even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit** (no CUDA 13, no `nvcc`, no `g++`), run `./scripts/setup_cuda13_thor.sh` to install user-mode CUDA 13.2 forward-compat + `cuBLAS 13.11.0.59` + the verified prebuilt `v0.4.0` `sm_110a` binary — zero OS/driver changes, zero `LD_LIBRARY_PATH` setup.
+**What's New in `v0.5.0` (Prefill Wave-5 Full-Stack Zero-Loss Squeeze)**:
+- **Zero-SMEM 256-bit `v8` Prep + 2D TMA `tcgen05` NVFP4 MoE + Exact-512 Seed Indexer + 2D-Parallel PLE**: Strictly zero precision loss over NVFP4 (`63/63 --test-kernels`, 11/11 `--test-parity` & 4/4 `--test-batch4` 100% bit-exact, 7/7 `--test-prefix-cache max_logit_diff=0`), breaking past **8,000+ tok/s** on BOTH 2K prefill AND full-256K 4K prefill — **`8,595 tok/s @ 4K/24K` (`+15.3%` vs `v0.3.0`)**, **`8,321 tok/s @ 4K/128K` (`+17.5%`)**, **`8,001 tok/s @ 4K/256K` (`+22.2%`)**, and **`8,054 tok/s @ 2K/24K` (`+13.6%`)**; end-to-end HTTP cold prefill reaches **`7,570 tok/s @ 24K` (`3.11 s`)**, **`7,594 tok/s @ 34K` (`4.48 s`)**, **`6,867 tok/s @ 136K` (`20.22 s`)**, and **`6,366 tok/s @ 256K` (`40.87 s`)** (10/10 exact needles), `2×146K` dual-slot Code hits **`173.5 agg`**, 4-way Code hits **`284.0 agg` (`70.8 tok/s` median)**, and 8-agent Pi Coding hits **`322.2 agg` (`40.1 tok/s` median)**.
+- **Zero-Dependency Prometheus `/metrics` + Self-Contained Offline CUDA 13 + `cuBLAS 13.11` Runtime (GitHub Release `v0.5.0`)**: Exports native `pico_qwen4_*` + `vllm:*` compatible metrics; even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit** (no CUDA 13, no `nvcc`, no `g++`), run `./scripts/setup_cuda13_thor.sh` to install user-mode CUDA 13.2 forward-compat + `cuBLAS 13.11.0.59` + the verified prebuilt `v0.5.0` `sm_110a` binary — zero OS/driver changes, zero `LD_LIBRARY_PATH` setup.
 
 ---
 
 ## One-Sentence Auto-Deploy (Paste to Your Coding Agent)
 
-Paste this single sentence into **Claude Code / Codex / OpenClaw / Cursor** on any NVIDIA DRIVE Thor machine (including a fresh stock CUDA 12.x car unit) — your agent will fetch [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md), pull the self-contained CUDA 13 + `cuBLAS 13.11` runtime from Release `v0.4.0`, and automatically complete HugePages setup, weight download, lossless verification, and `systemd` deployment:
+Paste this single sentence into **Claude Code / Codex / OpenClaw / Cursor** on any NVIDIA DRIVE Thor machine (including a fresh stock CUDA 12.x car unit) — your agent will fetch [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md), pull the self-contained CUDA 13 + `cuBLAS 13.11` runtime from Release `v0.5.0`, and automatically complete HugePages setup, weight download, lossless verification, and `systemd` deployment:
 
 ```text
-Read and strictly follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md to deploy and verify pico-thor-qwen4 on this NVIDIA DRIVE Thor machine: pull the self-contained CUDA 13 + cuBLAS 13.11 runtime and prebuilt binary from GitHub Release v0.4.0 (no OS/driver changes needed), defaulting to the 4×262K sweet-spot tier (or 8×262K only if I explicitly ask for 8 slots).
+Read and strictly follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md to deploy and verify pico-thor-qwen4 on this NVIDIA DRIVE Thor machine: pull the self-contained CUDA 13 + cuBLAS 13.11 runtime and prebuilt binary from GitHub Release v0.5.0 (no OS/driver changes needed), defaulting to the 4×262K sweet-spot tier (or 8×262K only if I explicitly ask for 8 slots).
 ```
 
 ---
 
-## Benchmarks on NVIDIA DRIVE Thor (`v0.4.0` · Single-Wave `tcgen05` Prefill + `cuBLAS 13.11` Mode 9 · 100% Lossless Defaults)
+## Benchmarks on NVIDIA DRIVE Thor (`v0.5.0` · Wave-5 Full-Stack 256-bit `v8` + 2D TMA `tcgen05` · 100% Lossless Defaults)
 
 ![pico-thor-qwen4 benchmark overview](assets/benchmarks-en.png)
 
-> **Why `4×262K` is the Recommended Production Sweet Spot**: All tables below are measured on the fully loaded **`8×262K` + FP8 DFlash2 + 26L LoRA + 27L BF16 Vision** deployment. At **4-way concurrency**, aggregate throughput already reaches **`283.7–285.0 tok/s`** while keeping per-user speed crisp at **`70.5–71.5 tok/s`** with `~7.8 GiB` GPU and `~13.0 GiB` host RAM headroom. Scaling further to 8-way lifts aggregate throughput to `305–316 tok/s` while halving per-slot experience to `38–40 tok/s`.
+> **Why `4×262K` is the Recommended Production Sweet Spot**: All tables below are measured on the fully loaded **`8×262K` + FP8 DFlash2 + 26L LoRA + 27L BF16 Vision** deployment. At **4-way concurrency**, aggregate throughput already reaches **`283.4–284.0 tok/s`** while keeping per-user speed crisp at **`70.8–71.5 tok/s`** with `~7.8 GiB` GPU and `~13.0 GiB` host RAM headroom. Scaling further to 8-way lifts aggregate throughput to `300–322 tok/s` while halving per-slot experience to `37–40 tok/s`.
 
 ### 1. Single-Stream & 4-Way Concurrent Decode (All Sampling Modes, Default FP8 DFlash2 + LoRA + Vision)
 
 | Workload | Output | No-Thinking (`t=0`) | Thinking ON (`t=0`) | Production Stochastic (`temp=1.0, top_k=20, top_p=0.95`) | Check |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Solo Code (`code_1x`)** | 320 tok | **`166.5 tok/s`** | **`113.8 tok/s`** | **`143.3 tok/s`** | PASS |
-| **Solo Prose (`prose_1x`)** | 320 tok | **`86.6 tok/s`** | **`78.4 tok/s`** | **`72.0 tok/s`** | PASS |
-| **Solo JSON (`struct_1x`)** | 320 tok | **`196.1 tok/s`** | **`198.1 tok/s`** | **`203.2 tok/s`** | PASS |
-| **4-Way Code (`code_4x`)** | 4×512 / 4×256 | **`222.4 dec`** (`203.9 wall`) | **`201.3 dec`** (`188.3 wall`) | **`206.2 dec`** (`186.3 wall`) | 4/4 PASS |
-| **4-Way Prose (`prose_4x`)** | 4×320 tok | **`178.8 dec`** (`167.6 wall`, `44.6`/slot) | — | — | 4/4 PASS |
-| **4-Way JSON (`struct_4x`)** | 4×256 tok | **`322.2 dec`** (`297.9 wall`) | **`274.5 dec`** (`247.8 wall`) | **`315.1 dec`** (`280.0 wall`) | 4/4 PASS |
+| **Solo Code (`code_1x`)** | 320 tok | **`168.8 tok/s`** | **`126.1 tok/s`** | **`144.2 tok/s`** | PASS |
+| **Solo Prose (`prose_1x`)** | 320 tok | **`74.7 tok/s`** | **`91.6 tok/s`** | **`75.5 tok/s`** | PASS |
+| **Solo JSON (`struct_1x`)** | 320 tok | **`205.3 tok/s`** | **`184.0 tok/s`** | **`200.4 tok/s`** | PASS |
+| **4-Way Code (`code_4x`)** | 4×512 / 4×256 | **`226.4 dec`** (`211.2 wall`) | **`197.4 dec`** (`182.3 wall`) | **`222.4 dec`** (`199.9 wall`) | 4/4 PASS |
+| **4-Way Prose (`prose_4x`)** | 4×320 tok | **`175.0 dec`** (`162.3 wall`, `43.6`/slot) | — | — | 4/4 PASS |
+| **4-Way JSON (`struct_4x`)** | 4×256 tok | **`348.1 dec`** (`320.8 wall`) | **`255.9 dec`** (`227.1 wall`) | **`316.8 dec`** (`292.0 wall`) | 4/4 PASS |
 
 ### 2. High-Concurrency Code & Realistic Pi Coding Agent (Isolated `8×262K`)
 
@@ -47,12 +47,12 @@ Read and strictly follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/
 
 | Concurrency | Mode | Aggregate Decode (`tok/s`) | End-to-End Wall (`tok/s`) | Per-Slot Median (`tok/s`) | TTFT p50 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **2-way** | No-Thinking | **`229.7`** | `207.0` | **`114.9`** | `0.16 s` |
-| **4-way (Sweet Spot)** | No-Thinking | **`283.7`** | `263.7` | **`70.5`** | `0.30 s` |
-| **6-way** | No-Thinking | **`260.0`** | `236.5` | **`43.0`** | `0.38 s` |
-| **8-way** | No-Thinking | **`305.1`** | `279.6` | **`38.6`** | `0.49 s` |
-| **4 / 6 / 8-way** | Thinking ON | **`216.9 / 230.7 / 247.4`** | `204.0 / 214.3 / 233.4` | **`54.6 / 37.9 / 30.5`** | `0.25–0.46 s` |
-| **8-way JSON** | No-Thinking (`256 tok`) | **`440.9`** | `403.7` | **`54.8`** | `0.34 s` |
+| **2-way** | No-Thinking | **`216.3`** | `205.0` | **`108.1`** | `0.17 s` |
+| **4-way (Sweet Spot)** | No-Thinking | **`284.0`** | `258.2` | **`70.8`** | `0.28 s` |
+| **6-way** | No-Thinking | **`258.3`** | `245.3` | **`42.8`** | `0.40 s` |
+| **8-way** | No-Thinking | **`300.4`** | `272.5` | **`37.1`** | `0.49 s` |
+| **4 / 6 / 8-way** | Thinking ON | **`212.8 / 223.6 / 246.1`** | `202.3 / 208.5 / 228.6` | **`53.4 / 36.1 / 30.5`** | `0.27–0.42 s` |
+| **8-way JSON** | No-Thinking (`256 tok`) | **`438.6`** | `393.9` | **`55.1`** | `0.36 s` |
 
 **(b) Realistic Multi-Turn Pi Coding Agent (`~26K` repo context + 6 tool schemas per agent)**
 
@@ -60,10 +60,10 @@ Turn 1 validates 100% tool calling (`4/4`, `6/6`, `8/8`); Turn 2 hits **`99.76%�
 
 | Concurrent Agents | Sampling Mode | Prefix Cache Hit | TTFT p50 | Aggregate Decode (`tok/s`) | Per-Agent Median (`tok/s`) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **4 Agents (Sweet Spot)** | Greedy / No-Thinking | `99.76%` | **`0.33 s`** | **`285.0`** | **`71.5`** |
-| **6 Agents** | Greedy / No-Thinking | `99.76%` | **`0.42 s`** | **`287.9`** | **`47.5`** |
-| **8 Agents** | Greedy / No-Thinking | `99.76%` | **`0.51 s`** | **`316.4`** | **`39.6`** |
-| **8 Agents (Prod)** | `temp=0.6` / Thinking ON | `99.77%` | **`0.52 s`** | **`221.7`** | **`27.7`** |
+| **4 Agents (Sweet Spot)** | Greedy / No-Thinking | `99.76%` | **`0.31 s`** | **`283.4`** | **`71.5`** |
+| **6 Agents** | Greedy / No-Thinking | `99.76%` | **`0.41 s`** | **`290.4`** | **`48.1`** |
+| **8 Agents** | Greedy / No-Thinking | `99.76%` | **`0.54 s`** | **`322.2`** | **`40.1`** |
+| **8 Agents (Prod)** | `temp=0.6` / Thinking ON | `99.77%` | **`0.51 s`** | **`219.6`** | **`27.7`** |
 
 ### 3. Full-Range Cold Prefill (`24K → 256K`) & `2 × 146K` Concurrent Decode
 
@@ -71,22 +71,22 @@ Turn 1 validates 100% tool calling (`4/4`, `6/6`, `8/8`); Turn 2 hits **`99.76%�
 
 | Context Tier | Prompt Tokens | Cold Prefill (`tok/s`) | Cold TTFT | No-Thinking Decode | Thinking Decode | Needle Check (Off/On) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`24K`** | `23,526 tok` | **`7,099.9 tok/s`** (Think **`7,348.0`**) | **`3.31 s`** (Think **`3.20 s`**) | **`70.7 tok/s`** | **`101.4 tok/s`** | 2/2 exact |
-| **`34K`** | `34,038 tok` | **`7,356.5 tok/s`** | **`4.63 s`** | **`84.9 tok/s`** | **`90.5 tok/s`** | 2/2 exact |
-| **`136K`** | `138,865 tok` | **`6,714.9 tok/s`** | **`20.68 s`** | **`73.1 tok/s`** | **`113.6 tok/s`** | 2/2 exact |
-| **`205K`** | `208,799 tok` | **`6,419.0 tok/s`** | **`32.53 s`** | **`79.4 tok/s`** | **`84.3 tok/s`** | 2/2 exact |
-| **`256K`** | `260,190 tok` | **`6,237.6 tok/s`** | **`41.71 s`** | **`76.3 tok/s`** | **`86.2 tok/s`** | 2/2 exact |
+| **`24K`** | `23,526 tok` | **`7,047.0 tok/s`** (Think **`7,569.6`**) | **`3.34 s`** (Think **`3.11 s`**) | **`83.5 tok/s`** | **`90.1 tok/s`** | 2/2 exact |
+| **`34K`** | `34,036 tok` | **`7,593.5 tok/s`** | **`4.48 s`** | **`95.3 tok/s`** | **`97.5 tok/s`** | 2/2 exact |
+| **`136K`** | `138,866 tok` | **`6,866.6 tok/s`** | **`20.22 s`** | **`84.5 tok/s`** | **`93.0 tok/s`** | 2/2 exact |
+| **`205K`** | `208,798 tok` | **`6,559.8 tok/s`** | **`31.83 s`** | **`79.1 tok/s`** | **`77.5 tok/s`** | 2/2 exact |
+| **`256K`** | `260,191 tok` | **`6,365.9 tok/s`** | **`40.87 s`** | **`79.4 tok/s`** | **`77.3 tok/s`** | 2/2 exact |
 
-*Note: Table above is end-to-end live HTTP (incl. tokenization, IPC, and first-token decode; with Thinking ON: `24K` `7,348.0 tok/s / 3.20 s`, `34K` `7,230.2 / 4.71 s`, `136K` `6,637.3 / 20.92 s`, `205K` `6,392.3 / 32.66 s`, `256K` `6,190.3 / 42.03 s`, 10/10 needles exact). Pure engine `--profile` (4K chunk) reaches **`8,254 tok/s @ 24K`**, **`8,021 tok/s @ 128K`**, and **`7,726 tok/s @ 256K`**.*
+*Note: Table above is end-to-end live HTTP (incl. tokenization, IPC, and first-token decode; with Thinking ON: `24K` `7,569.6 tok/s / 3.11 s`, `34K` `7,430.6 / 4.58 s`, `136K` `6,787.9 / 20.46 s`, `205K` `6,514.2 / 32.05 s`, `256K` `6,342.7 / 41.02 s`, 10/10 needles exact). Pure engine `--profile` (4K chunk) reaches **`8,595 tok/s @ 24K`**, **`8,321 tok/s @ 128K`**, and **`8,001 tok/s @ 256K`** (`8,054 tok/s @ 2K/24K`).*
 
 **(b) True 100% Overlapped `2 × 146K` (>128K) Concurrent Decode**
 
-Both slots load distinct ~146K repository contexts first (cold prefill **`6,685.7 / 6,684.5 tok/s`**, **`21.85 s / 21.94 s`**, **`+8.3%`** vs `v0.3.0`), then launch `512`-token generation simultaneously:
+Both slots load distinct ~146K repository contexts first (cold prefill **`6,868.6 / 6,817.1 tok/s`**, **`21.27 s / 21.51 s`**, **`+11.2%`** vs `v0.3.0`), then launch `512`-token generation simultaneously:
 
 | Workload | Slot 0 (`~146K` ctx) | Slot 1 (`~146K` ctx) | Aggregate Decode | Behavior |
 | --- | ---: | ---: | ---: | --- |
-| **2 × 146K Pure Code** (No-Thinking) | **`71.5 tok/s`** | **`91.5 tok/s`** | **`162.9 tok/s`** (`~81.5`/slot) | High dual-slot throughput at 146K context |
-| **2 × 146K Prose / Analysis** (No-Thinking) | **`39.7 tok/s`** | **`43.2 tok/s`** | **`82.9 tok/s`** (`~41.5`/slot) | QSA Top-512 sparse + $O(1)$ GDN state |
+| **2 × 146K Pure Code** (No-Thinking) | **`67.0 tok/s`** | **`106.5 tok/s`** | **`173.5 tok/s`** (`~86.8`/slot) | High dual-slot throughput at 146K context |
+| **2 × 146K Prose / Analysis** (No-Thinking) | **`40.1 tok/s`** | **`47.0 tok/s`** | **`87.0 tok/s`** (`~43.5`/slot) | QSA Top-512 sparse + $O(1)$ GDN state |
 
 ### 4. Hardware Roofline Ceilings & Utilization Rates (Decode + Prefill · Strict Zero Precision Loss)
 
@@ -100,37 +100,38 @@ With **native 256-bit `ld/st.global.v8.u32`, 0-ULP deferred GDN `M=4` state writ
 
 | Workload (CUDA Graph / Eager) | Mandatory Traffic / Step (`gdn_M=4`) | Physical Transfer Floor (`266 GB/s` / incl. Graph) | Measured Time & Speed | Effective BW | **Roofline Utilization Rate** (vs Measured BW / `273.1 GB/s` Pin) | Verdict |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **LM Head Standalone (FP8 `248K×2K`)** | `0.509 GB` | `1.91 ms` (pin `1.86 ms`) | **`1.94 ms`** | **`262.4 GB/s`** | **`98.5%`** (pin `96.0%`) | **At physical silicon wall** |
-| **`B=1` Solo (CUDA Graph)** | `~3.01 GB` | `11.32 ms` (`+0.35ms` Graph = **`11.67 ms`**) | **`12.87 ms`** (`77.7 tok/s`, Ph0 `12.69 ms`) | **`233.9 GB/s`** (Ph0 `237.2`) | **`90.7%`** (Ph0 **`92.0%`** · pin `85.6% / 86.9%`) | **Near physical ceiling** |
+| **LM Head Standalone (FP8 `248K×2K`)** | `0.509 GB` | `1.91 ms` (pin `1.86 ms`) | **`1.93 ms`** | **`263.7 GB/s`** | **`99.0%`** (pin `96.4%`) | **At physical silicon wall** |
+| **`B=1` Solo (CUDA Graph)** | `~3.01 GB` | `11.32 ms` (`+0.35ms` Graph = **`11.67 ms`**) | **`12.87 ms`** (`77.7 tok/s`, Ph0 `12.68 ms`) | **`233.9 GB/s`** (Ph0 `237.4`) | **`90.7%`** (Ph0 **`92.0%`** · pin `85.6% / 86.9%`) | **Near physical ceiling** |
 | **Speculative Verify `VERIFY_T8` (`1×8`)** | `~5.46 GB` | `20.53 ms` (pin `19.99 ms`) | **`21.74 ms`** (`368 tok/s`) | **`251.1 GB/s`** | **`94.4%`** (pin `92.0%`) | **At physical silicon wall** |
-| **`B=4` Concurrent (CUDA Graph)** | `~4.70 GB` (~28 active experts) | `17.67 ms` (`+0.35ms` Graph = **`18.02 ms`**) | **`18.12 ms`** (`220.8 agg`, `55.2`/slot) | **`259.4 GB/s`** | **`97.5%`** (incl. Graph **`99.4%`** · pin `95.0%`) | **At physical silicon wall** |
-| **`B=8` Concurrent (CUDA Graph)** | `~6.25 GB` (~44 active experts, w/ L2 reuse) | `~22.0–22.8 ms` (incl. Graph floor) | **`23.24 ms`** (`344.2 agg`, `43.0`/slot) | **`~260+ GB/s`** | **`~95%–98%`** | **At physical silicon wall**; higher solo speed via DFlash2 |
+| **`B=4` Concurrent (CUDA Graph)** | `~4.70 GB` (~28 active experts) | `17.67 ms` (`+0.35ms` Graph = **`18.02 ms`**) | **`18.10 ms`** (`221.0 agg`, `55.3`/slot) | **`259.7 GB/s`** | **`97.6%`** (incl. Graph **`99.6%`** · pin `95.1%`) | **At physical silicon wall** |
+| **`B=8` Concurrent (CUDA Graph)** | `~6.25 GB` (~44 active experts, w/ L2 reuse) | `~22.0–22.8 ms` (incl. Graph floor) | **`23.31 ms`** (`343.3 agg`, `42.9`/slot) | **`~260+ GB/s`** | **`~95%–98%`** | **At physical silicon wall**; higher solo speed via DFlash2 |
 
-#### (b) Prefill Component & Whole-Engine Hardware Roofline & Utilization Rate (`--profile`, `8×262K`, 26L LoRA, `v0.4.0`)
+#### (b) Prefill Component & Whole-Engine Hardware Roofline & Utilization Rate (`--profile`, `8×262K`, 26L LoRA, `v0.5.0`)
 
 Because Thor-U's NVFP4 ridge point is **`2,639 FLOPs/Byte`**, even at `T=4096` prefill simply streaming all 40 layers × 256 NVFP4 experts once from LPDDR5X costs **`18.29 GB / 266 GB/s = 68.7 ms`** (while pure NVFP4 Tensor Core compute takes only `14.7 ms`). Prefill remains predominantly **memory-bandwidth bound**:
 
-| Prefill Component / Stage | Primary Bound | Measured (`--profile`) | Strict Physical Floor (`266 GB/s` / Dense TC) | **Roofline Utilization Rate** | Status & Remaining Zero-Loss Headroom |
+| Prefill Component / Stage | Primary Bound | Measured (`--profile`) | Strict Physical Floor (`266 GB/s` / Dense TC) | **Roofline Utilization Rate** | Status & Optimization Progress |
 | --- | --- | ---: | ---: | ---: | --- |
-| **LM Head** (last token FP8) | Memory BW | **`1.98 ms`** | `1.91 ms` | **`96.5%`** | **At physical silicon wall** |
-| **MoE40 (`T=2048`, Mode 9)** | Memory BW (`18.29 GB` W + `4.1 GB` act) | **`91.79 ms`** | `84.2 ms` (weights-only `68.7 ms`, compute `7.3 ms`) | **`91.7%`** | **Near physical wall** (`cuBLAS 13.11` Grouped + 8-stage `tcgen05`) |
-| **MoE40 (`T=4096`, Mode 9)** | Memory BW (W + act + large-expert `gu_buf`) | **`149.09–150.28 ms`** | `99.7 ms` (zero-spill ideal) / `~114 ms` (chunked GEMM) | **`66.3%–66.9%`** (**`~76%`** practical) | Large experts (`c>80`) still spill `gu_buf`; native fused `tcgen05` SwiGLU could save `~25–35 ms` |
-| **Dense FP8 Large GEMMs** (`qkv_4k` / `out_2k`) | Compute / Writeback Ridge | **`23.89 / 5.44 ms`** | `~15.7 / 3.9 ms` (compute only) | **`65.6%–72.0%`** (`~90%+` at ridge) | Boot-time FP8 + BF16 heuristic autotuning (`230–253 TFLOPS`) |
-| **HC4 ×80 (`T=4096`, Single-Wave v3)** | Memory BW (`hyper [4K, 8192] BF16 = 67 MiB`) | **`123.79–124.05 ms`** | `55.0 ms` (1-pass ideal) / `95.4 ms` (2-pass model) | **`44.3%`** (2-pass **`76.9%`**) | 14-SM double-buffered TMEM + XOR SMEM + 256-bit `v8` saves `11.7 ms` (+`7 ms` deferred `row_scale`) |
-| **GDN30 (`T=4096`, Single-Wave Chunk-64)** | L2 / Memory + Serial Recurrence | **`135.92–135.97 ms`** | `46.2 ms` (FP8 proj `23.5 ms` + WY stream `22.7 ms`) | **`34.0%`** (proj `~62%`) | Single-wave 14-SM 2.5-head `tcgen05` + `20 MiB < 24 MiB L2` + 4-CTA/SM solve cuts `24.2 ms`; cross-stage fusion has `~25–35 ms` left |
-| **QSA10 (`T=4096`, `24K → 256K`)** | Union KV Read + Exact BF16 Indexer Sort | **`78.72 → 114.13 ms`** | `22.1 → 36.3 ms` (ideal Top-2048 + idx GEMM) | **`28.1% → 31.8%`** (**`~75%–82%`** union-adj.) | 10-warp 3-stage TMA + back-to-back `tcgen05` exact BF16 indexer (`-55.9 ms` @ 256K; zero-loss rule forbids lossy FP8 indexing) |
-| **Full Engine `PREFILL_24K` (`T=2048`)** | Mixed | **`264.42 ms` (`7,745 tok/s`)** | `152.4 ms` (`13,438 tok/s`) · 2-pass `172.6 ms` | **`57.6%`** (2-pass **`65.3%`**) | **`-24.4 ms (+9.2%)`** vs `v0.3.0`; `MoE40` at `91.7%` |
-| **Full Engine `PREFILL_4K_24K` (`T=4096`)** | Mixed | **`496.27 ms` (`8,254 tok/s`)** | `228.9 ms` (`17,894 tok/s`) · 2-pass `269.3 ms` | **`46.1%`** (2-pass **`54.3%`**) | **`-53.3 ms (+10.7%)`** vs `v0.3.0`; first past `8.2K tok/s` |
-| **Full Engine `PREFILL_4K_128K` (`T=4096`)** | Mixed | **`510.65 ms` (`8,021 tok/s`)** | `235.3 ms` (`17,408 tok/s`) · 2-pass `275.7 ms` | **`46.1%`** (2-pass **`54.0%`**) | **`-67.9 ms (+13.3%)`** vs `v0.3.0`; `8K+` sustained at 128K |
-| **Full Engine `PREFILL_4K_256K` (`T=4096`)** | Mixed | **`530.15 ms` (`7,726 tok/s`)** | `243.1 ms` (`16,849 tok/s`) · 2-pass `283.5 ms` | **`45.9%`** (2-pass **`53.5%`**) | **`-95.7 ms (+18.0%)`** vs `v0.3.0`; `7.7K+` at 256K exact BF16 |
+| **LM Head** (last token FP8) | Memory BW | **`1.97 ms`** | `1.91 ms` | **`97.0%`** | **At physical silicon wall** |
+| **PLE** (Layer-1 dilated conv + gate) | Memory BW | **`3.32 ms`** (2K `1.62 ms`) | `~2.15 ms` | **`64.8%`** | Eliminated `128 MiB` `scratch_gated` traffic + 2D-parallel `v8` (`-30.4%`) |
+| **MoE40 (`T=2048`, Mode 9)** | Memory BW (`18.29 GB` W + `4.1 GB` act) | **`89.57–90.15 ms`** | `84.2 ms` (weights-only `68.7 ms`, compute `7.3 ms`) | **`93.8%`** | **At physical wall** (2D TMA `tcgen05` + L2-hot chunk gather + `th=160`) |
+| **MoE40 (`T=4096`, Mode 9)** | Memory BW (W + act + large-expert `gu_buf`) | **`147.28–147.55 ms`** | `99.7 ms` (zero-spill ideal) / `~114 ms` (chunked GEMM) | **`67.6%`** (**`~77%`** practical) | 2D TMA `gu_tma_mp4/mp2` + `dn_tma_mp4` + `combine_v8` (`-2.0 ms`) |
+| **Dense FP8 Large GEMMs** (`qkv_4k` / `out_2k`) | Compute / Writeback Ridge | **`23.89 / 5.44 ms`** | `~15.7 / 3.9 ms` (compute only) | **`65.6%–72.0%`** (`~90%+` at ridge) | Boot-time FP8/BF16 autotuning + full 256-bit `v8` quant/scale/dequant |
+| **HC4 ×80 (`T=4096`, Single-Wave v3)** | Memory BW (`hyper [4K, 8192] BF16 = 67 MiB`) | **`123.50–123.57 ms`** | `55.0 ms` (1-pass ideal) / `95.4 ms` (2-pass model) | **`44.5%`** (2-pass **`77.2%`**) | 14-SM double-buffered TMEM + 256-bit `v8` + hoisted 4× loads (`-12.2 ms` total) |
+| **GDN30 (`T=4096`, Single-Wave Chunk-64)** | L2 / Memory + Serial Recurrence | **`132.81–132.84 ms`** | `46.2 ms` (FP8 proj `23.5 ms` + WY stream `22.7 ms`) | **`34.8%`** (proj `~62%`) | 67-row `v8_cs` conv-prep + stacked `W=Tk@K` + 32 quarter-warp `v8` unpack (`-27.4 ms` total) |
+| **QSA10 (`T=4096`, `24K → 256K`)** | Union KV Read + Exact BF16 Indexer Sort | **`66.86 → 102.56 ms`** | `22.1 → 36.3 ms` (ideal Top-2048 + idx GEMM) | **`33.1% → 35.4%`** (**`~82%–88%`** union-adj.) | 4× zero-SMEM `v8` prep + exact-512 seed + 0-rewrite `min_key` (`-67.4 ms` @ 256K vs `v0.3.0`) |
+| **Full Engine `PREFILL_24K` (`T=2048`)** | Mixed | **`254.28 ms` (`8,054 tok/s`)** | `152.4 ms` (`13,438 tok/s`) · 2-pass `172.6 ms` | **`59.9%`** (2-pass **`67.9%`**) | **`-10.1 ms`** vs `v0.4.0`, **`+13.6%`** vs `v0.3.0`; first 2K past **`8K`** |
+| **Full Engine `PREFILL_4K_24K` (`T=4096`)** | Mixed | **`476.55 ms` (`8,595 tok/s`)** | `228.9 ms` (`17,894 tok/s`) · 2-pass `269.3 ms` | **`48.0%`** (2-pass **`56.5%`**) | **`-19.7 ms`** vs `v0.4.0`, **`+15.3%`** vs `v0.3.0`; near `8.6K tok/s` |
+| **Full Engine `PREFILL_4K_128K` (`T=4096`)** | Mixed | **`492.23 ms` (`8,321 tok/s`)** | `235.3 ms` (`17,408 tok/s`) · 2-pass `275.7 ms` | **`47.8%`** (2-pass **`56.0%`**) | **`-18.4 ms`** vs `v0.4.0`, **`+17.5%`** vs `v0.3.0`; `8.3K+` at 128K |
+| **Full Engine `PREFILL_4K_256K` (`T=4096`)** | Mixed | **`511.94 ms` (`8,001 tok/s`)** | `243.1 ms` (`16,849 tok/s`) · 2-pass `283.5 ms` | **`47.5%`** (2-pass **`55.4%`**) | **`-18.2 ms`** vs `v0.4.0`, **`+22.2%`** vs `v0.3.0`; **full-256K past `8K`** |
 
-#### (c) Summary of `v0.4.0` Zero-Loss Optimizations
+#### (c) Summary of `v0.5.0` (Prefill Wave-5) Zero-Loss Optimizations
 
-1. **QSA10 10-Warp 3-Stage TMA + Back-to-Back `tcgen05` Exact BF16 Indexer (`-15.1 ms @ 24K` / `-55.9 ms @ 256K`)**: Transposed `M128×N256` indexer kernel with zero warp shuffles, FTZ-proof `u32` threshold comparison, tail-wave `Split-G`/`N160` load balancing, single-pass `keep_mask` exact tie-breaking compaction, and fused `o_proj` `d_part_amax`.
-2. **GDN30 Single-Wave 14-SM 2.5-Head Persistent `tcgen05` Inter-Chunk + L2-Fit Working Set (`-24.2 ms @ 4K`)**: Exploiting Blackwell `sm_110a`'s hard 1-CTA/SM limit for `tcgen05.alloc`, collapses 32-CTA 3-wave scheduling (`14+14+4`) into a single `Grid=14` wave (`512/512` TMEM cols, `216 KiB` 1024B-aligned SMEM, 0 spills); removes `buf_Q_dec/buf_K_dec` and aliases `buf_U = buf_K_beta_g` to shrink working set from `34 → 20 MiB (< 24 MiB L2)`; fuses SMEM Tensor Core `kkqk_solve_fused` at 4 CTA/SM (eliminating 60 batched GEMMs).
-3. **HC4×80 Single-Wave 14-SM Double-Buffered-TMEM + 256-bit `v8` Epilogue (`-11.7 ms` + `-7 ms` deferred `row_scale`)**: `k_hc4_up_mix_tcgen05_v3<FULL64>` splits 512 TMEM cols into two 256-col ping-pong buffers to overlap chunk `i+1` Tensor Core MMAs 100% with chunk `i` epilogue, drains via 0-bank-conflict XOR-swizzled `64 KiB` SMEM directly into 256-bit `ld/st_v8_u32` (`168` regs, 0 spills), paired with `cuBLASLt` BF16 autotuning and cross-bucket deferred `row_scale` fusion.
-4. **MoE40 8-Stage Deep-Prefetch `tcgen05` + `cuBLAS 13.11` Mode 9 (`-2.3~-3.5 ms @ 4K`)**: Upgrades `tc05_gu_mp4` to 8-stage `164 KiB` SMEM deep prefetch and `tc05_dn_mp4` to 8-slot `176 KiB` upfront 2-group `cp.async` with 2 MMA barriers and 32-row TMEM epilogue (0 spills), tuned Mode 9 threshold (`th=80`), plus `cuBLASLt` BF16 `shared_gate_up` autotuning.
-5. **Self-Contained Offline CUDA 13 Runtime + Native Prometheus `/metrics`**: Preserves embedded `$ORIGIN/../cuda13` `DT_RPATH` and Release `v0.4.0` air-gapped tarballs, plus zero-dependency `/metrics` (`pico_qwen4_*` + `vllm:*` compat).
+1. **QSA10 Zero-SMEM 256-bit `v8` Prep + Exact Top-512 First-Pass Pruning (`-11.86 / -12.02 / -11.57 ms @ 4K`)**: Rewrites all 4 prefill prep kernels (`k_qsa_q_norm_rope_v8`, `k_qsa_kv_norm_rope_store_v8`, `k_qsa_idx_q_norm_rope_v8`, `k_qsa_idx_k_compress_prefill_v8`) to 0-SMEM, 0-barrier, 0-spill 256-bit `v8`; tightens `kQsaIdxTc05FirstG=512` (exact seed under smallest-`g_abs` tie-breaking) with a zero-rewrite `min_key` Fast Path 3 in `k_qsa_idx_compact_run` (100% bit-exact Top-512).
+2. **GDN30 67-Row `v8_cs` Conv-Prep + Stacked `W = Tk_pair @ K` + 32 Quarter-Warp `v8` Unpack (`-3.15 ms @ 4K`)**: `k_gdn_conv_prep_fused_v3` (0 spills) eliminates `buf_K_beta_g` writes; `k_gdn_chunk64_kkqk_solve_fused<true>` stacks `W` projection; `k_gdn_chunk64_unpack_32w_v8` vectorizes gated-RMSNorm unpack to 32 quarter-warps/CTA at 256-bit width.
+3. **MoE40 2D TMA `tcgen05` NVFP4 + L2-Hot Chunk Gather + Mode 9 Tuning (`-2.0 ms @ 4K` / `-1.9 ms @ 2K`, `rel_l2=0`)**: Adds 3 zero-spill 2D TMA `tcgen05` NVFP4 grouped kernels (`gu_tma_mp4`, `gu_tma_mp2`, `dn_tma_mp4`), L2-resident per-chunk gather (`k_moe_gather_chunk_nvfp4_v8`), Mode 9 `moe_hybrid_thresh=160`, and `k_moe_gather_combine_shared_v8` (pushing 2K MoE to **`93.8%`** Roofline).
+4. **PLE 128 MiB Traffic Elimination + 2D-Parallel `v8` Dilated Conv (`-1.45 ms @ 4K`, `-30.4%`)**: `k_ple_gate_and_norm_v8` caches `V[t]` across all 4 streams and stores only `64 KiB` `gate_sig` (eliminating `128 MiB` `scratch_gated` DRAM traffic); `k_ple_dilated_conv_add_v8` replaces the 4,096-step serial scalar loop with a 2D-parallel 3-phase modulo-3 register window + `16 KiB` bank-free SMEM `conv_w` (0 spills).
+5. **Full-Stack Dense FP8 256-bit `v8` Helpers + Hoisted HC4 Loads (`-0.51 ms` HC4 + cross-bucket wins)**: Upgrades `k_amax_bf16_v8`, `k_bf16_to_fp8_v8` (16B `uint4` store), `k_apply_col_scale_bf16_v8`, and `k_dequant_fp8_to_bf16_v8`; retains zero-dependency Prometheus `/metrics` and self-contained offline CUDA 13 + `cuBLAS 13.11` tarballs (Release `v0.5.0`).
 
 ### 5. Native Qwen4-VL Multimodal Vision (100% Lossless BF16 27L ViT)
 
@@ -138,20 +139,20 @@ Enabled by default directly from raw Safetensors (**27-layer BF16 ViT + 2×2 Spa
 
 | Image (`8×262K` + DFlash2 + LoRA, No-Thinking `t=0`) | Total Prompt Tokens | End-to-End TTFT (incl. ViT) | Decode Speed | Quality Check |
 | --- | ---: | ---: | ---: | --- |
-| **`assets/banner.png`** (high-res banner) | `1,883 tok` | **`3.11 s`** | **`141.4 tok/s`** | Accurate OCR & layout |
-| **`assets/benchmarks.png`** (high-res chart grid) | `3,721 tok` | **`12.96 s`** | **`154.9 tok/s`** | Accurate chart extraction |
+| **`assets/banner.png`** (high-res banner) | `1,883 tok` | **`3.11 s`** | **`134.4 tok/s`** | Accurate OCR & layout |
+| **`assets/benchmarks.png`** (high-res chart grid) | `3,721 tok` | **`12.95 s`** | **`143.6 tok/s`** | Accurate chart extraction |
 
 ### 6. Standard Quality Evals & Zero-Compromise Verification
 
 | Evaluation / Check | Measured Result |
 | --- | --- |
-| **OpenAI HumanEval (164/164 unit tests)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`154 / 164 = 93.90% Pass@1`**, avg **`210.7 tok/s`** |
-| **GSM8K (100 problems)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`98 / 100 = 98.0% Exact Match`**, avg **`164.7 tok/s`** |
+| **OpenAI HumanEval (164/164 unit tests)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`154 / 164 = 93.90% Pass@1`**, avg **`216.4 tok/s`** |
+| **GSM8K (100 problems)** (`enable_thinking=false, temp=0.0`, FP8 DFlash2 + LoRA) | **`97 / 100 = 97.0% Exact Match`**, avg **`170.2 tok/s`** |
 | **QSA Sparse Indexer Top-512 Recall** (unconditional BF16, zero lossy approximations) | **`100.00%` (512/512)**; `tcgen05` Flash-Sparse-4 V4 accumulates in FP32 TMEM (`max_err = 0.00073`) |
-| **`--test-kernels`** (63 `sm_110a` PTX / `tcgen05` / Mode 9 Grouped NVFP4 / 5 ViT self-tests) | **63/63 PASS** on both `cuBLAS 13.11` (Mode 9) and `CUDA 13.2` fallback (Mode 5): `moe_tcgen05_nvfp4 rel_l2=0, max_err=0` |
-| **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** (`4/4` concurrent slots bit-exact vs solo; GDN `M=4` vs `M=1` 0-ULP bit-exact) |
-| **`--test-prefix-cache`** (cross-slot D2D clone & 3-tier eviction) | **PASS**, `max_logit_diff = 0.000000`, `cos = 1.00000000` |
-| **20.9K Multi-Turn Prefix Cache TTFT** | Direct **`2.805 s → 0.080 s` (`35.2×`)** |
+| **`--test-kernels`** (63 `sm_110a` PTX / `tcgen05` / Mode 9 Grouped NVFP4 / 5 ViT self-tests) | **63/63 PASS** in empty `env -i` sandbox: `moe_tcgen05_nvfp4 rel_l2=0, max_err=0`, `qsa_indexer_tiled` 100% bit-exact |
+| **`--test-parity`** (greedy DFlash2 ON vs OFF) & **`--test-batch4`** (`blk=8`) | **100% bit-exact** (11/11 solo & `4/4` concurrent slots bit-exact; GDN `M=4` vs `M=1` 0-ULP bit-exact) |
+| **`--test-prefix-cache`** (7 cross-slot D2D clone & 3-tier eviction checks) | **7/7 PASS**, `max_logit_diff = 0.000000`, `cos = 1.00000000` |
+| **20.9K Multi-Turn Prefix Cache TTFT** | Direct **`2.714 s → 0.097 s` (`27.9×`)** |
 | **Live Multi-Hour Claude Code Workload** (`112K–173K` context, 300+ turns) | **`96.8%–99.2%`** cache hit · `pf_p50 = 356–574 ms` · `/health 8 ms` · `0` nvmap/OOM errors |
 
 ---
@@ -180,7 +181,7 @@ cat /proc/sys/vm/nr_hugepages && free -h
 
 ### 1. Pull Self-Contained CUDA 13 + `cuBLAS 13.11` Runtime & Python Dependency
 
-Release `v0.4.0` ships a self-contained user-mode runtime bundle (`pico-thor-cuda13-runtime-v0.4.0.tar.gz`, `~627 MiB`: CUDA 13.2 compat + `cuBLAS 13.11.0.59` + `libcudart.so.13` + verified prebuilt `v0.4.0` `sm_110a` binary) — **no OS flashing, no system driver changes, and neither `nvcc` nor `g++` is required**:
+Release `v0.5.0` ships a self-contained user-mode runtime bundle (`pico-thor-cuda13-runtime-v0.5.0.tar.gz`, `~627 MiB`: CUDA 13.2 compat + `cuBLAS 13.11.0.59` + `libcudart.so.13` + verified prebuilt `v0.5.0` `sm_110a` binary) — **no OS flashing, no system driver changes, and neither `nvcc` nor `g++` is required**:
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
@@ -194,7 +195,7 @@ cd pico-thor-qwen4
 pip install -r requirements.txt  # tiktoken (+ Pillow/numpy for multimodal images; zero PyTorch/transformers)
 ```
 
-*(For air-gapped Thor benches, copy the Release `v0.4.0` tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`; set `PICO_GH_MIRROR` if behind a mirror.)*
+*(For air-gapped Thor benches, copy the Release `v0.5.0` tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`; set `PICO_GH_MIRROR` if behind a mirror.)*
 
 ### 2. Download Raw Hugging Face Safetensors Weights (Zero Conversion)
 
@@ -257,12 +258,12 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 qwen4-35b-a3b --no-thinki
 ## Architecture & Engineering Design
 
 - **Hardware & Defaults**: NVIDIA DRIVE Thor (Blackwell `sm_110a`, 14 SMs @ 1.53 GHz, 24 MiB L2, 228 KiB SMEM/SM, 512 TMEM cols, **`265.7–268.4 GB/s`** measured streaming LPDDR5X read peak), `--dense-dtype fp8 --kv-dtype fp8`, default **FP8 DFlash2 + shared FP8 `lm_head`** + **Lossless BF16 27L ViT** (`--no-vision` to disable).
-- **`cuBLAS 13.11` Hybrid Grouped NVFP4 MoE (Mode 9) + 8-Stage Deep-Prefetch `tcgen05` + Boot-Time Autotuner (`src/kernels/moe_nvfp4.cu`, `dense.cu`)**: Dynamically detects `cublasLtGetVersion() >= 130400` and selects **Mode 9** — combining 8-stage `164–176 KiB` SMEM native `sm_110a` grouped `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` for small experts (overlapped with Shared Expert) with zero-sync chunked `cuBLAS 13.11` Grouped NVFP4 GEMM for large experts (`th=80`), falling back seamlessly to Mode 5 on CUDA 13.2, paired with boot-time FP8 & BF16 heuristic autotuning.
+- **`cuBLAS 13.11` Hybrid Grouped NVFP4 MoE (Mode 9) + 2D TMA `tcgen05` + Boot-Time Autotuner (`src/kernels/moe_nvfp4.cu`, `dense.cu`)**: Dynamically detects `cublasLtGetVersion() >= 130400` and selects **Mode 9** — combining 2D TMA 8-stage `164–177 KiB` SMEM native `sm_110a` grouped `tcgen05.mma.kind::mxf4nvf4.block_scale.block16` for small experts (overlapped with Shared Expert) with L2-hot chunk gather + zero-sync chunked `cuBLAS 13.11` Grouped NVFP4 GEMM for large experts (`th=160`) and `combine_v8`, falling back seamlessly to Mode 5 on CUDA 13.2, paired with boot-time FP8 & BF16 heuristic autotuning.
 - **Native Multimodal Vision Encoder (`src/kernels/vision.{cuh,cu}`, `server.py`)**: 27-layer BF16 ViT + 2×2 Spatial Merger + 3D interleaved M-RoPE + Q-tiled cuBLAS BF16 Tensor Core vision attention (`6.6×–7.1×` faster on large images), supporting `VREQ` binary IPC and OpenAI/Anthropic image APIs.
-- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4 (`src/kernels/qsa.cu`)**: Full FP32 TMEM accumulation, direct zero-hash/zero-sort union builder, unconditional 100% bit-exact BF16 262K sparse indexing; long-context prefill uses a 10-warp 3-stage TMA + back-to-back `tcgen05` exact BF16 indexer (zero shuffle, FTZ-proof `u32` threshold, tail-wave `Split-G` balancing, single-pass `keep_mask` exact compaction, cutting `55.9 ms` at 256K), plus 256-bit `v8` MMA scorer and warp-uniform radix Top-512 selector for 260K decode.
-- **Single-Wave 14-SM Double-Buffered TMEM HC4 & Fused Decode (`src/kernels/hc4.cu`, `ple.cu`, `dense.cu`)**: `k_hc4_up_mix_tcgen05_v3` splits 512 TMEM cols into two 256-col ping-pong buffers for 100% MMA/epilogue overlap with XOR-swizzled 256-bit `v8` writeback (0 spills), plus cross-bucket deferred `row_scale` fusion from GDN/QSA; `T=1..64` 1-CTA fused routing, `S1` Tensor Core MMA, `336-CTA` dynamic expert queue, single-wave HC4 (`48/66 regs`), 5→2 fused PLE, and 28-CTA parallel argmax.
+- **Blackwell `tcgen05` UMMA + TMEM Flash-Sparse-4 V4 (`src/kernels/qsa.cu`)**: Full FP32 TMEM accumulation, direct zero-hash/zero-sort union builder, unconditional 100% bit-exact BF16 262K sparse indexing; prefill combines zero-SMEM 256-bit `v8` prep with a 10-warp 3-stage TMA + back-to-back `tcgen05` exact BF16 indexer (exact-512 first-pass seed + 0-rewrite `min_key` Fast Path 3 + single-pass `keep_mask` exact compaction, cutting `67.4 ms` at 256K vs `v0.3.0`), plus 256-bit `v8` MMA scorer and warp-uniform radix Top-512 selector for 260K decode.
+- **Single-Wave 14-SM Double-Buffered TMEM HC4 + 2D-Parallel `v8` PLE & Fused Decode (`src/kernels/hc4.cu`, `ple.cu`, `dense.cu`)**: `k_hc4_up_mix_tcgen05_v3` splits 512 TMEM cols into two 256-col ping-pong buffers for 100% MMA/epilogue overlap with XOR-swizzled 256-bit `v8` writeback (0 spills); PLE eliminates `128 MiB` `scratch_gated` round-trips and replaces the 4,096-step serial loop with a 2D-parallel `v8` dilated conv; all Dense FP8 helper kernels run at 256-bit `v8` width; `T=1..64` 1-CTA fused routing, `S1` Tensor Core MMA, `336-CTA` dynamic expert queue, single-wave HC4 (`48/66 regs`), 5→2 fused PLE, and 28-CTA parallel argmax.
 - **2-Way PLE Userspace Cache + True Overlapped Layer-0 Prefetch (`src/safetensors.cpp`, `src/engine.cu`)**: Streams Layer-1 PLE n-gram rows via `O_DIRECT` + 4 KiB page coalescing at **0 VRAM**, overlapping NVMe I/O with Layer 0.
-- **Exact-FP32 GDN (0-ULP `M=4` Deferred Writeback & Single-Wave 14-SM `tcgen05` Chunk-64) & Production Continuous-Batching Daemon (`src/kernels/gdn.cu`, `src/main.cu`, `server.py`, `metrics.py`)**: FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` deferred state writeback + single-wave 14-SM 2.5-head persistent `tcgen05` inter-chunk (`512/512` TMEM, `20 MiB` L2-fit working set) and 4-CTA/SM fused SMEM Tensor Core `kkqk_solve_fused`; unified `B=1..8` split static CUDA Graphs, batch-adaptive DFlash2 block length, GPU exact Radix Top-K & penalty sampling, cross-slot D2D prefix clone + 3-tier eviction protection, `BREQ`/`VREQ` binary IPC, zero-dependency Prometheus `/metrics`, 4 s SSE keepalives, and instant disconnect cancellation.
+- **Exact-FP32 GDN (0-ULP `M=4` Deferred Writeback & Single-Wave 14-SM `tcgen05` Chunk-64) & Production Continuous-Batching Daemon (`src/kernels/gdn.cu`, `src/main.cu`, `server.py`, `metrics.py`)**: FP32 2-Row `v8.u32` GDN WY-8 + 0-ULP `M=4` deferred state writeback + 67-row 256-bit `v8_cs` fused conv-prep + stacked `W=Tk@K` + single-wave 14-SM 2.5-head persistent `tcgen05` inter-chunk (`512/512` TMEM, `20 MiB` L2-fit working set) + 32 quarter-warp `v8` unpack; unified `B=1..8` split static CUDA Graphs, batch-adaptive DFlash2 block length, GPU exact Radix Top-K & penalty sampling, cross-slot D2D prefix clone + 3-tier eviction protection, `BREQ`/`VREQ` binary IPC, zero-dependency Prometheus `/metrics`, 4 s SSE keepalives, and instant disconnect cancellation.
 
 ---
 
