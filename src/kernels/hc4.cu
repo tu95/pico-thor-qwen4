@@ -2916,15 +2916,19 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
     __nv_bfloat16* hy_t = hyper   + (size_t)t * kHCDim;
     __nv_bfloat16* xn_t = next_xn + (size_t)t * kHCDim;
 
-    // Pass 1: Issue ALL 4 hyper loads concurrently -> inject_add -> store hyper -> accumulate ss[0..3]!
+    // Pass 1: Issue ALL 4 hyper loads concurrently (4x DRAM MLP!) -> inject_add -> store hyper -> accumulate ss[0..3]!
     uint4 nhv[4];
+#pragma unroll
+    for (int s = 0; s < kHC; ++s) {
+        const uint4* hp = reinterpret_cast<const uint4*>(hy_t + s * kHidden) + tx;
+        nhv[s] = CS_HYPER ? hc4_ld_v4_cs_u32(hp) : *hp;
+    }
     float ss[4];
 #pragma unroll
     for (int s = 0; s < kHC; ++s) {
         const float ws = cur_w[s];
         uint4* hp = reinterpret_cast<uint4*>(hy_t + s * kHidden) + tx;
-        const uint4 hv = CS_HYPER ? hc4_ld_v4_cs_u32(hp) : *hp;
-        const __nv_bfloat162* hp2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        const __nv_bfloat162* hp2 = reinterpret_cast<const __nv_bfloat162*>(&nhv[s]);
         float2 f0 = __bfloat1622float2(hp2[0]), f1 = __bfloat1622float2(hp2[1]);
         float2 f2 = __bfloat1622float2(hp2[2]), f3 = __bfloat1622float2(hp2[3]);
 
@@ -2938,11 +2942,14 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
 
         float2 xf0 = __bfloat1622float2(nhp[0]), xf1 = __bfloat1622float2(nhp[1]);
         float2 xf2 = __bfloat1622float2(nhp[2]), xf3 = __bfloat1622float2(nhp[3]);
-        float s_loc = fmaf(xf0.x, xf0.x, fmaf(xf0.y, xf0.y,
-                      fmaf(xf1.x, xf1.x, fmaf(xf1.y, xf1.y,
-                      fmaf(xf2.x, xf2.x, fmaf(xf2.y, xf2.y,
-                      fmaf(xf3.x, xf3.x, xf3.y * xf3.y)))))));
-        ss[s] = warp_reduce_sum(s_loc);
+        ss[s] = fmaf(xf0.x, xf0.x, fmaf(xf0.y, xf0.y,
+                fmaf(xf1.x, xf1.x, fmaf(xf1.y, xf1.y,
+                fmaf(xf2.x, xf2.x, fmaf(xf2.y, xf2.y,
+                fmaf(xf3.x, xf3.x, xf3.y * xf3.y)))))));
+    }
+#pragma unroll
+    for (int s = 0; s < kHC; ++s) {
+        ss[s] = warp_reduce_sum(ss[s]);
     }
     if (lane == 0) {
         sm_red[0][wid] = ss[0];
@@ -3673,7 +3680,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             return e ? std::atoi(e) : 17; // 17=tile768 batched inj_norm_w(CS) + fused FP8 tcgen05 up_mix (zero scratch_up!)
         }();
         static int sp_hcf = 0;
-        const bool do_sp = subprof_enabled() && (T == 2048) && (++sp_hcf == 20);
+        const bool do_sp = subprof_enabled() && (T == 2048 || T == 4096) && (++sp_hcf == 20 || sp_hcf == 100);
         cudaEvent_t ev0, ev1; float dt = 0;
         double t_inj = 0, t_dn = 0, t_si = 0, t_up = 0, t_mix = 0;
         auto m0 = [&]() { if (do_sp) cudaEventRecord(ev0, stream); };
@@ -3732,7 +3739,7 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                 m1(t_mix);
             }
         } else {
-            const bool use_tc05_upmix = (hc4_mode >= 15);
+            const bool use_tc05_upmix  = (hc4_mode >= 15);
             const bool use_v8_inj   = (hc4_mode == 5 || hc4_mode == 7 || hc4_mode == 10 || hc4_mode == 11);
             const bool use_cs_hy    = (hc4_mode >= 10 && hc4_mode <= 14) || use_tc05_upmix;
             const bool use_cs_all   = (hc4_mode == 13 || hc4_mode == 14) || use_tc05_upmix;
@@ -3897,8 +3904,8 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
         }
 
         if (do_sp) {
-            fprintf(stderr, "[subprof HC4_FUSED(mode=%d) x80] total=%.2fms | inj_norm_w=%.2f down=%.2f silu=%.2f up=%.2f mix=%.2f\n",
-                    hc4_mode, 80*(t_inj+t_dn+t_si+t_up+t_mix), 80*t_inj, 80*t_dn, 80*t_si, 80*t_up, 80*t_mix);
+            fprintf(stderr, "[subprof HC4_FUSED(mode=%d T=%d) x80] total=%.2fms | inj_norm_w=%.2f down=%.2f silu=%.2f up=%.2f mix=%.2f\n",
+                    hc4_mode, T, 80*(t_inj+t_dn+t_si+t_up+t_mix), 80*t_inj, 80*t_dn, 80*t_si, 80*t_up, 80*t_mix);
             cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         }
         return;

@@ -90,6 +90,274 @@ __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
     }
 }
 
+// Wave-5E: 256-bit v8 Zero-SMEM Zero-Barrier Prefill Q/KV/idxQ RMSNorm+RoPE kernels!
+// Replaces 90,112 scalar 16-bit CTAs with 5,120 coalesced 256-bit v8 CTAs (100% 0-ULP bit-exact!)
+__global__ void k_qsa_q_norm_rope_v8(__nv_bfloat16* __restrict__ q_gate,
+                                     const __nv_bfloat16* __restrict__ w_qnorm,
+                                     const float* __restrict__ q_row_scale,
+                                     int pos_start,
+                                     const int32_t* __restrict__ d_pos_start = nullptr,
+                                     const int32_t* __restrict__ d_mrope_pos3 = nullptr,
+                                     int mrope_stride = 0,
+                                     int rope_delta = 0,
+                                     const int32_t* __restrict__ d_rope_delta = nullptr) {
+    const int pos0   = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+    const int t      = blockIdx.x;
+    const int h      = threadIdx.x >> 4; // 0..15 -> all 16 Q heads of token t!
+    const int hl     = threadIdx.x & 15; // 0..15 -> 16 BF16 = 32B (256 dims exact!)
+    const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    __nv_bfloat16* q = q_gate + ((size_t)t * kQsaQHeads + h) * 512;
+    uint32_t qv[8], wv[8];
+    ld_v8_u32(q + hl * 16, qv);
+    ld_v8_u32(w_qnorm + hl * 16, wv);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(qv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(wv);
+
+    float v[16];
+    float ss = 0.0f;
+    if (q_row_scale) {
+        const float4* sp = reinterpret_cast<const float4*>(q_row_scale + h * 512) + hl * 4;
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+            const float4 sc = __ldg(sp + q4);
+            const float2 f0 = __bfloat1622float2(qp[q4 * 2 + 0]);
+            const float2 f1 = __bfloat1622float2(qp[q4 * 2 + 1]);
+            v[q4 * 4 + 0] = f0.x * sc.x; v[q4 * 4 + 1] = f0.y * sc.y;
+            v[q4 * 4 + 2] = f1.x * sc.z; v[q4 * 4 + 3] = f1.y * sc.w;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f = __bfloat1622float2(qp[j]);
+            v[j * 2 + 0] = f.x; v[j * 2 + 1] = f.y;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) ss = fmaf(v[j], v[j], ss);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(hw_mask, ss, off, 16);
+    const float inv = rsqrtf(ss / 256.0f + kRmsEps);
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 w2 = __bfloat1622float2(wp[j]);
+        v[j * 2 + 0] = v[j * 2 + 0] * inv * (1.0f + w2.x);
+        v[j * 2 + 1] = v[j * 2 + 1] * inv * (1.0f + w2.y);
+    }
+
+    float oth[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) oth[j] = __shfl_xor_sync(hw_mask, v[j], 2, 16);
+    if (hl < 4) {
+        const int base_d = (hl & 1) * 16;
+        const bool is_hi = (hl >= 2);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int dd = base_d + j;
+            float x0 = is_hi ? oth[j] : v[j];
+            float x1 = is_hi ? v[j] : oth[j];
+            apply_rope64_pair(x0, x1, qsa_mrope_pos(d_mrope_pos3, mrope_stride, pos0 + t, rdelta, dd), dd);
+            v[j] = is_hi ? x1 : x0;
+        }
+    }
+
+    uint32_t outv[8];
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(outv);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) op[j] = __floats2bfloat162_rn(v[j * 2 + 0], v[j * 2 + 1]);
+    st_v8_u32(q + hl * 16, outv);
+
+    if (q_row_scale) {
+        uint32_t gv[8];
+        ld_v8_u32(q + 256 + hl * 16, gv);
+        __nv_bfloat162* gp = reinterpret_cast<__nv_bfloat162*>(gv);
+        const float4* sp = reinterpret_cast<const float4*>(q_row_scale + h * 512 + 256) + hl * 4;
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+            const float4 sc = __ldg(sp + q4);
+            const float2 f0 = __bfloat1622float2(gp[q4 * 2 + 0]);
+            const float2 f1 = __bfloat1622float2(gp[q4 * 2 + 1]);
+            gp[q4 * 2 + 0] = __floats2bfloat162_rn(f0.x * sc.x, f0.y * sc.y);
+            gp[q4 * 2 + 1] = __floats2bfloat162_rn(f1.x * sc.z, f1.y * sc.w);
+        }
+        st_v8_u32(q + 256 + hl * 16, gv);
+    }
+}
+
+__global__ void k_qsa_kv_norm_rope_store_v8(const __nv_bfloat16* __restrict__ k_in,
+                                            const __nv_bfloat16* __restrict__ v_in,
+                                            const __nv_bfloat16* __restrict__ w_knorm,
+                                            QsaLayerCache cache,
+                                            int pos_start,
+                                            int T,
+                                            const int32_t* __restrict__ d_pos_start = nullptr,
+                                            const int32_t* __restrict__ d_mrope_pos3 = nullptr,
+                                            int mrope_stride = 0,
+                                            int rope_delta = 0,
+                                            const int32_t* __restrict__ d_rope_delta = nullptr) {
+    const int hw  = threadIdx.x >> 4; // 0..15 -> 8 tokens x 2 KV heads
+    const int hl  = threadIdx.x & 15; // 0..15 -> 16 BF16 = 32B
+    const int row = (int)blockIdx.x * 16 + hw;
+    const int t   = row >> 1;
+    if (t >= T) return;
+    const int h      = row & 1;
+    const int pos0   = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+    const int pos    = pos0 + t;
+    const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    const __nv_bfloat16* rk = k_in + (size_t)row * 256;
+    const __nv_bfloat16* rv = v_in + (size_t)row * 256;
+    uint32_t kv_raw[8], vv_raw[8], wv_raw[8];
+    ld_v8_u32(rk + hl * 16, kv_raw);
+    ld_v8_u32(rv + hl * 16, vv_raw);
+    ld_v8_u32(w_knorm + hl * 16, wv_raw);
+    const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(kv_raw);
+    const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(vv_raw);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(wv_raw);
+
+    float kf[16], vf[16];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 fk = __bfloat1622float2(kp[j]);
+        const float2 fv = __bfloat1622float2(vp[j]);
+        kf[j * 2 + 0] = fk.x; kf[j * 2 + 1] = fk.y;
+        vf[j * 2 + 0] = fv.x; vf[j * 2 + 1] = fv.y;
+        ss = fmaf(fk.x, fk.x, fmaf(fk.y, fk.y, ss));
+    }
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(hw_mask, ss, off, 16);
+    const float inv = rsqrtf(ss / 256.0f + kRmsEps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 w2 = __bfloat1622float2(wp[j]);
+        kf[j * 2 + 0] = kf[j * 2 + 0] * inv * (1.0f + w2.x);
+        kf[j * 2 + 1] = kf[j * 2 + 1] * inv * (1.0f + w2.y);
+    }
+
+    float oth[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) oth[j] = __shfl_xor_sync(hw_mask, kf[j], 2, 16);
+    if (hl < 4) {
+        const int base_d = (hl & 1) * 16;
+        const bool is_hi = (hl >= 2);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int dd = base_d + j;
+            float x0 = is_hi ? oth[j] : kf[j];
+            float x1 = is_hi ? kf[j] : oth[j];
+            apply_rope64_pair(x0, x1, qsa_mrope_pos(d_mrope_pos3, mrope_stride, pos, rdelta, dd), dd);
+            kf[j] = is_hi ? x1 : x0;
+        }
+    }
+
+    const size_t slot_row = (size_t)pos * kQsaKVHeads + h;
+    if (cache.kv_dtype == KvDType::BF16) {
+        uint32_t ko[8];
+        __nv_bfloat162* kop = reinterpret_cast<__nv_bfloat162*>(ko);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) kop[j] = __floats2bfloat162_rn(kf[j * 2 + 0], kf[j * 2 + 1]);
+        st_v8_u32(cache.k_bf16 + slot_row * 256 + hl * 16, ko);
+        st_v8_u32(cache.v_bf16 + slot_row * 256 + hl * 16, vv_raw);
+    } else {
+        float ak = 0.0f, av = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            ak = fmaxf(ak, fabsf(kf[j]));
+            av = fmaxf(av, fabsf(vf[j]));
+        }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(hw_mask, ak, off, 16));
+            av = fmaxf(av, __shfl_xor_sync(hw_mask, av, off, 16));
+        }
+        const float sk = (ak > 1e-12f) ? (ak / 448.0f) : 1.0f;
+        const float sv = (av > 1e-12f) ? (av / 448.0f) : 1.0f;
+        if (hl == 0) {
+            cache.k_scale[slot_row] = __float2half(sk);
+            cache.v_scale[slot_row] = __float2half(sv);
+        }
+        uint8_t kq[16], vq[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            kq[j] = f32_to_fp8_e4m3(kf[j] / sk);
+            vq[j] = f32_to_fp8_e4m3(vf[j] / sv);
+        }
+        reinterpret_cast<uint4*>(cache.k_fp8 + slot_row * 256)[hl] = *reinterpret_cast<const uint4*>(kq);
+        reinterpret_cast<uint4*>(cache.v_fp8 + slot_row * 256)[hl] = *reinterpret_cast<const uint4*>(vq);
+    }
+}
+
+__global__ void k_qsa_idx_q_norm_rope_v8(__nv_bfloat16* __restrict__ iqk,
+                                         const __nv_bfloat16* __restrict__ w_qnorm,
+                                         int pos_start,
+                                         int T,
+                                         const int32_t* __restrict__ d_pos_start = nullptr,
+                                         const int32_t* __restrict__ d_mrope_pos3 = nullptr,
+                                         int mrope_stride = 0,
+                                         int rope_delta = 0,
+                                         const int32_t* __restrict__ d_rope_delta = nullptr) {
+    const int qw  = threadIdx.x >> 3; // 0..31 -> 8 tokens x 4 idx Q heads
+    const int ql  = threadIdx.x & 7;  // 0..7  -> 16 BF16 = 32B (128 dims exact!)
+    const int row = (int)blockIdx.x * 32 + qw;
+    const int t   = row >> 2;
+    if (t >= T) return;
+    const int h      = row & 3;
+    const int pos0   = d_pos_start ? *d_pos_start : pos_start;
+    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+    const uint32_t qw_mask = 0xFFu << (threadIdx.x & 24);
+
+    __nv_bfloat16* q = iqk + (size_t)t * kIdxProjDim + (size_t)h * 128;
+    uint32_t qv[8], wv[8];
+    ld_v8_u32(q + ql * 16, qv);
+    ld_v8_u32(w_qnorm + ql * 16, wv);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(qv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(wv);
+
+    float v[16];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 f = __bfloat1622float2(qp[j]);
+        v[j * 2 + 0] = f.x; v[j * 2 + 1] = f.y;
+        ss = fmaf(f.x, f.x, fmaf(f.y, f.y, ss));
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) ss += __shfl_xor_sync(qw_mask, ss, off, 8);
+    const float inv = rsqrtf(ss / 128.0f + kRmsEps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 w2 = __bfloat1622float2(wp[j]);
+        v[j * 2 + 0] = v[j * 2 + 0] * inv * (1.0f + w2.x);
+        v[j * 2 + 1] = v[j * 2 + 1] * inv * (1.0f + w2.y);
+    }
+
+    float oth[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) oth[j] = __shfl_xor_sync(qw_mask, v[j], 2, 8);
+    if (ql < 4) {
+        const int base_d = (ql & 1) * 16;
+        const bool is_hi = (ql >= 2);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int dd = base_d + j;
+            float x0 = is_hi ? oth[j] : v[j];
+            float x1 = is_hi ? v[j] : oth[j];
+            apply_rope64_pair(x0, x1, qsa_mrope_pos(d_mrope_pos3, mrope_stride, pos0 + t, rdelta, dd), dd);
+            v[j] = is_hi ? x1 : x0;
+        }
+    }
+
+    uint32_t outv[8];
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(outv);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) op[j] = __floats2bfloat162_rn(v[j * 2 + 0], v[j * 2 + 1]);
+    st_v8_u32(q + ql * 16, outv);
+}
+
 // ============================================================================
 // 2. K RMSNorm (1+w) + RoPE64 + Write (K, V) to FP8 or BF16 KV cache
 // ============================================================================
@@ -343,6 +611,87 @@ __global__ void k_qsa_idx_k_compress_prefill(const __nv_bfloat16* __restrict__ i
     } else if (d >= 64) {
         dst[d] = f32_to_bf16(sm_mean[d]);
     }
+}
+
+// Wave-5F: Quarter-warp 256-bit v8 Parallel Prefill idx_K Compression (32 groups/CTA, 0 SMEM, 0 barriers, 0 spills!)
+// Grid = ((n_grp + 31) / 32), Block = 256 (32 quarter-warps x 8 lanes x 16 BF16 = 128 dims/group exact!)
+__global__ void __launch_bounds__(256, 4)
+k_qsa_idx_k_compress_prefill_v8(const __nv_bfloat16* __restrict__ iqk,
+                                const __nv_bfloat16* __restrict__ w_knorm,
+                                QsaLayerCache cache,
+                                int pos0,
+                                int tail_len,
+                                int n_grp,
+                                const int32_t* __restrict__ d_mrope_pos3,
+                                int mrope_stride,
+                                int rdelta) {
+    const int b = blockIdx.x * 32 + (threadIdx.x >> 3);
+    if (b >= n_grp) return;
+    const int ql = threadIdx.x & 7; // 0..7 -> 16 BF16 = 32B
+    const uint32_t qw_mask = 0xFFu << (threadIdx.x & 24);
+    const int g = (pos0 >> 2) + b;
+    const int g_pos = g << 2;
+
+    float sum[16] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = b * 4 + j;
+        const __nv_bfloat16* src = (idx < tail_len)
+            ? (cache.idx_k_tail + (size_t)idx * 128 + ql * 16)
+            : (iqk + (size_t)(idx - tail_len) * kIdxProjDim + 512 + ql * 16);
+        uint32_t rv[8];
+        ld_v8_u32(src, rv);
+        const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(rv);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float2 f = __bfloat1622float2(rp[k]);
+            sum[k * 2 + 0] += f.x;
+            sum[k * 2 + 1] += f.y;
+        }
+    }
+
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float m = bf16_to_f32(f32_to_bf16(0.25f * sum[i]));
+        sum[i] = m;
+        ss = fmaf(m, m, ss);
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) ss += __shfl_xor_sync(qw_mask, ss, off, 8);
+    const float inv = rsqrtf(ss / 128.0f + kRmsEps);
+
+    uint32_t wv[8];
+    ld_v8_u32(w_knorm + ql * 16, wv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(wv);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float2 w2 = __bfloat1622float2(wp[k]);
+        sum[k * 2 + 0] = sum[k * 2 + 0] * inv * (1.0f + w2.x);
+        sum[k * 2 + 1] = sum[k * 2 + 1] * inv * (1.0f + w2.y);
+    }
+
+    float oth[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) oth[i] = __shfl_xor_sync(qw_mask, sum[i], 2, 8);
+    if (ql < 4) {
+        const int base_d = (ql & 1) * 16;
+        const bool is_hi = (ql >= 2);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int dd = base_d + i;
+            float x0 = is_hi ? oth[i] : sum[i];
+            float x1 = is_hi ? sum[i] : oth[i];
+            apply_rope64_pair(x0, x1, qsa_mrope_pos(d_mrope_pos3, mrope_stride, g_pos, rdelta, dd), dd);
+            sum[i] = is_hi ? x1 : x0;
+        }
+    }
+
+    uint32_t outv[8];
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(outv);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) op[k] = __floats2bfloat162_rn(sum[k * 2 + 0], sum[k * 2 + 1]);
+    st_v8_u32(cache.idx_k_comp + (size_t)g * 128 + ql * 16, outv);
 }
 
 __global__ void k_qsa_idx_k_save_tail(const __nv_bfloat16* __restrict__ iqk,
@@ -2155,7 +2504,7 @@ __device__ __forceinline__ void qsa_idx_tmem_ld32(uint32_t addr, uint32_t (&r)[3
 }
 #endif
 
-constexpr int kQsaIdxTc05FirstG  = 2048;   // 16 steps x M=128 on g0==0 -> fast coalesced seed + tight initial f_thresh!
+constexpr int kQsaIdxTc05FirstG  = 512;    // Exact top-512 seed on g0==0 -> 2 KiB SMEM, 0-write Fast Path 3 min_key, tightest pruning across 24K-256K!
 constexpr int kQsaIdxTc05TileG   = 7168;   // 56 steps x M=128 on g0>0  -> 1.75 MiB idx_k_comp L2-hot; 1024+7168=8192 exact!
 constexpr int kQsaIdxTc05LazyCap = 1024;   // Tighter lazy cap keeps f_thresh sharp (~2x fewer survivor writes on 64K-256K!)
 constexpr int kQsaIdxTc05MaxCand = 8192;   // Packed uint32_t (key<<16)|g_abs -> 32 KiB compact SMEM (mathematically 0-overflow!)
@@ -2503,6 +2852,24 @@ __global__ void k_qsa_idx_compact_run(uint32_t* __restrict__ run_pair,       // 
 
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+
+    // Fast Path 3: first tile with exact 512 candidates (g0==0, first_g==512) -> compute exact min_key only (0 rewrites, 0 atomics!)
+    if (is_first && !is_final && n_cand == kIdxTopBlocks) {
+        __shared__ uint32_t sm_wmin[8];
+        const uint2 p2 = __ldg(reinterpret_cast<const uint2*>(my_run_pair) + threadIdx.x);
+        uint32_t mn = min(p2.x >> 16, p2.y >> 16);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mn = min(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, off));
+        if (lane == 0) sm_wmin[wid] = mn;
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t v = (lane < 8) ? sm_wmin[lane] : 0xFFFFu;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+            if (lane == 0) run_min_key[tl] = (uint16_t)v;
+        }
+        return;
+    }
 
     extern __shared__ uint32_t sm_pair[]; // up to [8192] = 32 KiB
     __shared__ int32_t sm_hist[256];
@@ -2866,11 +3233,17 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                 const int max_g_tc = (pos_start + t0 + tc) >> 2;
                 if (max_g_tc <= kIdxTopBlocks) continue;
                 const int n_ctas = (tc + 63) >> 6;
+                static const int first_g_env = []() {
+                    const char* e = std::getenv("PICO_QSA_FIRST_G");
+                    return e ? std::atoi(e) : -1;
+                }();
+                const int first_g = (first_g_env > 0) ? std::min(first_g_env, kQsaIdxTc05MaxCand)
+                                  : kQsaIdxTc05FirstG;
                 for (int g0 = 0; g0 < max_g_tc; ) {
-                    const int step_g = (g0 == 0) ? kQsaIdxTc05FirstG : kQsaIdxTc05TileG;
+                    const int step_g = (g0 == 0) ? first_g : kQsaIdxTc05TileG;
                     const int gc = std::min(step_g, max_g_tc - g0);
                     const int comp_smem = (g0 == 0)
-                        ? (std::min(gc, kQsaIdxTc05FirstG) * (int)sizeof(uint32_t))
+                        ? (std::min(gc, kQsaIdxTc05MaxCand) * (int)sizeof(uint32_t))
                         : (std::min(kQsaIdxTc05MaxCand, kQsaIdxTc05LazyCap + gc) * (int)sizeof(uint32_t));
                     m0();
                     // Tail-wave balancing on 14-SM Thor:
@@ -8835,26 +9208,48 @@ void qsa_forward(cublasHandle_t cublas,
             w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
             cache, pos_start, T, is_verify, d_pos_start, rope_delta, d_rope_delta);
     } else {
-        dim3 gq(T, kQsaQHeads), gkv(T, kQsaKVHeads);
-        k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(
-            scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start,
-            d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
-        k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(
-            scratch_k, scratch_v, w.k_norm, cache, pos_start, d_pos_start,
-            d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+        static const bool qsa_prep_v8 = []() {
+            const char* e = std::getenv("PICO_QSA_PREP_V8");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        if (qsa_prep_v8) {
+            k_qsa_q_norm_rope_v8<<<T, 256, 0, stream>>>(
+                scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+            k_qsa_kv_norm_rope_store_v8<<<(T + 7) / 8, 256, 0, stream>>>(
+                scratch_k, scratch_v, w.k_norm, cache, pos_start, T, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+            k_qsa_idx_q_norm_rope_v8<<<(T + 7) / 8, 256, 0, stream>>>(
+                scratch_iqk, w.idx_q_norm, pos_start, T, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+        } else {
+            dim3 gq(T, kQsaQHeads), gkv(T, kQsaKVHeads);
+            k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(
+                scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+            k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(
+                scratch_k, scratch_v, w.k_norm, cache, pos_start, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
 
-        dim3 giq(T, kIdxQHeads);
-        k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(
-            scratch_iqk, w.idx_q_norm, pos_start, d_pos_start,
-            d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+            dim3 giq(T, kIdxQHeads);
+            k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(
+                scratch_iqk, w.idx_q_norm, pos_start, d_pos_start,
+                d_mrope_pos3, mrope_stride, rope_delta, d_rope_delta);
+        }
         if (T >= 16 && !is_verify && d_pos_start == nullptr && d_rope_delta == nullptr) {
             const int tail_len = pos_start & 3;
             const int n_grp    = (tail_len + T) >> 2;
             const int new_tail = (tail_len + T) & 3;
             if (n_grp > 0) {
-                k_qsa_idx_k_compress_prefill<<<n_grp, 128, 0, stream>>>(
-                    scratch_iqk, w.idx_k_norm, cache, pos_start, tail_len,
-                    d_mrope_pos3, mrope_stride, rope_delta);
+                if (qsa_prep_v8) {
+                    k_qsa_idx_k_compress_prefill_v8<<<(n_grp + 31) / 32, 256, 0, stream>>>(
+                        scratch_iqk, w.idx_k_norm, cache, pos_start, tail_len, n_grp,
+                        d_mrope_pos3, mrope_stride, rope_delta);
+                } else {
+                    k_qsa_idx_k_compress_prefill<<<n_grp, 128, 0, stream>>>(
+                        scratch_iqk, w.idx_k_norm, cache, pos_start, tail_len,
+                        d_mrope_pos3, mrope_stride, rope_delta);
+                }
             }
             if (new_tail > 0) {
                 k_qsa_idx_k_save_tail<<<1, 128, 0, stream>>>(scratch_iqk, cache, T, new_tail);

@@ -528,6 +528,131 @@ __global__ void k_amax_bf16_u4(const __nv_bfloat16* __restrict__ X,
     }
 }
 
+// Wave-5F: 256-bit v8 BF16 amax, BF16->FP8 quant (32B read + 16B uint4 store!), and col-scale!
+__global__ void k_amax_bf16_v8(const __nv_bfloat16* __restrict__ X,
+                               float* __restrict__ part_amax,
+                               size_t total_v8) {
+    float mx = 0.0f;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_v8;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        uint32_t v[8];
+        ld_v8_u32(X + idx * 16, v);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f = __bfloat1622float2(p[j]);
+            mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    mx = warp_reduce_max(mx);
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = mx;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        v = warp_reduce_max(v);
+        if (lane == 0) part_amax[blockIdx.x] = v;
+    }
+}
+
+__global__ void k_bf16_to_fp8_v8(const __nv_bfloat16* __restrict__ X,
+                                 uint8_t* __restrict__ X_fp8,
+                                 const float* __restrict__ part_amax,
+                                 float* __restrict__ d_x_scale,
+                                 int M, int M_pad, int K) {
+    __shared__ float sm_inv;
+    if (threadIdx.x < 32) {
+        float mx = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int bi = threadIdx.x + j * 32;
+            if (bi < kAmaxBlocks) mx = fmaxf(mx, __ldg(part_amax + bi));
+        }
+        mx = warp_reduce_max(mx);
+        if (threadIdx.x == 0) {
+            float sc = (mx > 1e-12f) ? (mx / 448.0f) : 1.0f;
+            if (blockIdx.x == 0) *d_x_scale = sc;
+            sm_inv = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+
+    const float inv_sc = sm_inv;
+    const int k_v8 = K >> 4; // 16 BF16 (32B) -> 16 FP8 (16B uint4!)
+    const size_t total_v8 = (size_t)M_pad * k_v8;
+    const size_t valid_v8 = (size_t)M * k_v8;
+    uint4* du = reinterpret_cast<uint4*>(X_fp8);
+
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_v8;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        if (idx < valid_v8) {
+            uint32_t v[8];
+            ld_v8_u32(X + idx * 16, v);
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(v);
+            uint32_t w[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 f0 = __bfloat1622float2(p[q * 2 + 0]);
+                const float2 f1 = __bfloat1622float2(p[q * 2 + 1]);
+                const uint16_t q0 = f32x2_to_fp8x2_u16(f0.x * inv_sc, f0.y * inv_sc);
+                const uint16_t q1 = f32x2_to_fp8x2_u16(f1.x * inv_sc, f1.y * inv_sc);
+                w[q] = (uint32_t)q0 | ((uint32_t)q1 << 16);
+            }
+            du[idx] = make_uint4(w[0], w[1], w[2], w[3]);
+        } else {
+            du[idx] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+template <bool ACCUM>
+__global__ void k_apply_col_scale_bf16_v8(const __nv_bfloat16* __restrict__ src,
+                                          const float* __restrict__ col_scale,
+                                          __nv_bfloat16* __restrict__ dst,
+                                          int M, int N) {
+    const int row  = (int)blockIdx.x;
+    if (row >= M) return;
+    const int n_v8 = N >> 4;
+    const __nv_bfloat16* sr = src + (size_t)row * N;
+    __nv_bfloat16*       dr = dst + (size_t)row * N;
+    for (int c = (int)threadIdx.x; c < n_v8; c += (int)blockDim.x) {
+        uint32_t v[8];
+        ld_v8_u32(sr + (size_t)c * 16, v);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(v);
+        const float4* sp = reinterpret_cast<const float4*>(col_scale) + c * 4;
+        uint32_t ov[8];
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);
+        if constexpr (ACCUM) {
+            uint32_t old[8];
+            ld_v8_u32(dr + (size_t)c * 16, old);
+            const __nv_bfloat162* oldp = reinterpret_cast<const __nv_bfloat162*>(old);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 sc = __ldg(sp + q);
+                const float2 f0 = __bfloat1622float2(p[q * 2 + 0]);
+                const float2 f1 = __bfloat1622float2(p[q * 2 + 1]);
+                const float2 o0 = __bfloat1622float2(oldp[q * 2 + 0]);
+                const float2 o1 = __bfloat1622float2(oldp[q * 2 + 1]);
+                op[q * 2 + 0] = __floats2bfloat162_rn(fmaf(f0.x, sc.x, o0.x), fmaf(f0.y, sc.y, o0.y));
+                op[q * 2 + 1] = __floats2bfloat162_rn(fmaf(f1.x, sc.z, o1.x), fmaf(f1.y, sc.w, o1.y));
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 sc = __ldg(sp + q);
+                const float2 f0 = __bfloat1622float2(p[q * 2 + 0]);
+                const float2 f1 = __bfloat1622float2(p[q * 2 + 1]);
+                op[q * 2 + 0] = __floats2bfloat162_rn(f0.x * sc.x, f0.y * sc.y);
+                op[q * 2 + 1] = __floats2bfloat162_rn(f1.x * sc.z, f1.y * sc.w);
+            }
+        }
+        st_v8_u32(dr + (size_t)c * 16, ov);
+    }
+}
+
 __global__ void k_bf16_to_fp8_u4(const __nv_bfloat16* __restrict__ X,
                                  uint8_t* __restrict__ X_fp8,
                                  const float* __restrict__ part_amax,
@@ -893,6 +1018,35 @@ __global__ void k_fp8_smallm_dyn(const uint8_t* __restrict__ W,
                 Yb[(size_t)m * N + row] = f32_to_bf16(s);
             }
         }
+    }
+}
+
+__global__ void k_dequant_fp8_to_bf16_v8(const uint8_t* __restrict__ src,
+                                         const float* __restrict__ row_scale,
+                                         __nv_bfloat16* __restrict__ dst,
+                                         int N, int K) {
+    const int row  = (int)blockIdx.x;
+    if (row >= N) return;
+    const int k_u4 = K >> 4; // 16 FP8 -> 16 BF16 (32B st_v8!)
+    const uint4* sr = reinterpret_cast<const uint4*>(src + (size_t)row * K);
+    __nv_bfloat16* dr = dst + (size_t)row * K;
+    const float sc = __ldg(row_scale + row);
+    auto conv4 = [&](uint32_t u, uint32_t& o0, uint32_t& o1) {
+        float f0, f1, f2, f3;
+        fp8x4_to_f32x4(u, f0, f1, f2, f3);
+        __nv_bfloat162 b0 = __floats2bfloat162_rn(f0 * sc, f1 * sc);
+        __nv_bfloat162 b1 = __floats2bfloat162_rn(f2 * sc, f3 * sc);
+        o0 = *reinterpret_cast<uint32_t*>(&b0);
+        o1 = *reinterpret_cast<uint32_t*>(&b1);
+    };
+    for (int ku = (int)threadIdx.x; ku < k_u4; ku += (int)blockDim.x) {
+        const uint4 w = __ldg(sr + ku);
+        uint32_t ov[8];
+        conv4(w.x, ov[0], ov[1]);
+        conv4(w.y, ov[2], ov[3]);
+        conv4(w.z, ov[4], ov[5]);
+        conv4(w.w, ov[6], ov[7]);
+        st_v8_u32(dr + (size_t)ku * 16, ov);
     }
 }
 
@@ -3999,9 +4153,14 @@ void fp8_dequant_to_bf16(const uint8_t* src,
                          int N, int K,
                          cudaStream_t stream) {
     if (N <= 0 || K <= 0) return;
-    const size_t total_u4 = (size_t)N * (K >> 4);
-    k_dequant_fp8_to_bf16<<<(int)((total_u4 + 255) / 256), 256, 0, stream>>>(
-        src, row_scale, dst, N, K);
+    if ((K & 15) == 0 && (K >> 4) >= 16) {
+        const int blk = ((K >> 4) >= 256) ? 256 : (((K >> 4) >= 128) ? 128 : 64);
+        k_dequant_fp8_to_bf16_v8<<<N, blk, 0, stream>>>(src, row_scale, dst, N, K);
+    } else {
+        const size_t total_u4 = (size_t)N * (K >> 4);
+        k_dequant_fp8_to_bf16<<<(int)((total_u4 + 255) / 256), 256, 0, stream>>>(
+            src, row_scale, dst, N, K);
+    }
 }
 
 void bf16_linear(cublasHandle_t cublas,
@@ -4353,35 +4512,32 @@ bool dense_linear(cublasHandle_t cublas,
                 ? Y
                 : reinterpret_cast<__nv_bfloat16*>(x_fp8 + x_fp8_bytes);
 
-            const size_t valid_u4 = (size_t)M * (W.K >> 3);
-            const size_t total_u4 = (size_t)M_pad * (W.K >> 3);
+            const size_t valid_v8 = (size_t)M * (W.K >> 4);
+            const size_t total_v8 = (size_t)M_pad * (W.K >> 4);
             if (!precomputed_amax) {
-                k_amax_bf16_u4<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_u4);
+                k_amax_bf16_v8<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_v8);
             }
-            int g2 = (int)std::min<size_t>(4096, (total_u4 + 255) / 256);
-            k_bf16_to_fp8_u4<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, W.K);
+            int g2 = (int)std::min<size_t>(4096, (total_v8 + 255) / 256);
+            k_bf16_to_fp8_v8<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, W.K);
 
             lt_fp8_gemm_bf16out(W.fp8, x_fp8, y_gemm, ctx.d_one, ctx.d_x_scale, M_pad, W.N, W.K, stream);
 
             if (direct_out && skip_row_scale) {
                 return true; // Caller applies W.row_scale[n] in its fused consumer kernel!
             }
-            const size_t out_u4 = (size_t)M * (W.N >> 3);
-            int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
+            const int blk3 = ((W.N >> 4) >= 256) ? 256 : 128;
             if (accumulate) {
-                k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
+                k_apply_col_scale_bf16_v8<true><<<M, blk3, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
             } else {
-                k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
+                k_apply_col_scale_bf16_v8<false><<<M, blk3, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
             }
             return false;
         }
     }
 
     // Fallback for small-W/bandwidth-bound prefill shapes (hc.down, shared_expert, qsa.k/v, or M=9..63):
-    // fast vectorized uint4 dequant to scratch BF16 + cuBLAS BF16 Tensor Core (130 TFLOPS!)
-    size_t total_u4 = (size_t)W.N * (W.K >> 4);
-    k_dequant_fp8_to_bf16<<<(int)((total_u4 + 255) / 256), 256, 0, stream>>>(
-        W.fp8, W.row_scale, fp8_dequant_scratch, W.N, W.K);
+    // fast vectorized 256-bit v8 dequant to scratch BF16 + cuBLAS BF16 Tensor Core!
+    fp8_dequant_to_bf16(W.fp8, W.row_scale, fp8_dequant_scratch, W.N, W.K, stream);
     bf16_linear(cublas, fp8_dequant_scratch, X, Y, M, W.N, W.K, stream, accumulate);
     return false;
 }
@@ -4400,11 +4556,11 @@ bool dense_quantize_x_fp8(const __nv_bfloat16* X,
 
     LtContext& ctx = lt_context();
     uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(fp8_scratch);
-    const size_t valid_u4 = (size_t)M * (K >> 3);
-    const size_t total_u4 = (size_t)M_pad * (K >> 3);
-    k_amax_bf16_u4<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_u4);
-    int g2 = (int)std::min<size_t>(4096, (total_u4 + 255) / 256);
-    k_bf16_to_fp8_u4<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, K);
+    const size_t valid_v8 = (size_t)M * (K >> 4);
+    const size_t total_v8 = (size_t)M_pad * (K >> 4);
+    k_amax_bf16_v8<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_v8);
+    int g2 = (int)std::min<size_t>(4096, (total_v8 + 255) / 256);
+    k_bf16_to_fp8_v8<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, K);
 
     out.x_fp8 = x_fp8;
     out.d_x_scale = ctx.d_x_scale;
@@ -4436,12 +4592,11 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
             __nv_bfloat16* y_gemm = direct_out ? Y : qx.tail_scratch;
             lt_fp8_gemm_bf16out(W.fp8, qx.x_fp8, y_gemm, ctx.d_one, qx.d_x_scale, qx.M_pad, W.N, W.K, stream);
             if (direct_out && skip_row_scale) return true;
-            const size_t out_u4 = (size_t)qx.M * (W.N >> 3);
-            int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
+            const int blk3 = ((W.N >> 4) >= 256) ? 256 : 128;
             if (accumulate) {
-                k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
+                k_apply_col_scale_bf16_v8<true><<<qx.M, blk3, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
             } else {
-                k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
+                k_apply_col_scale_bf16_v8<false><<<qx.M, blk3, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
             }
             return false;
         }
