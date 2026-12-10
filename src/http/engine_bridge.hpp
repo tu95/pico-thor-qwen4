@@ -79,6 +79,25 @@ public:
         return cancelled_.load(std::memory_order_acquire);
     }
 
+    PopResult try_pop(int32_t& out_tok, GenEndStats& out_end) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tokens_.empty()) {
+            out_tok = tokens_.front();
+            tokens_.pop_front();
+            return PopResult::TOKEN;
+        }
+        if (done_) {
+            out_end = end_stats_;
+            return PopResult::END;
+        }
+        if (cancelled_.load(std::memory_order_relaxed)) {
+            out_end = GenEndStats{};
+            out_end.finish_reason = "cancelled";
+            return PopResult::END;
+        }
+        return PopResult::TIMEOUT;
+    }
+
     PopResult pop(int32_t& out_tok, GenEndStats& out_end, int timeout_ms) {
         std::unique_lock<std::mutex> lk(mu_);
         auto ready = [&]() { return !tokens_.empty() || done_ || cancelled_.load(std::memory_order_relaxed); };

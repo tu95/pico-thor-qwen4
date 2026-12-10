@@ -487,6 +487,50 @@ def main():
 
     check("11. Prometheus /metrics + Basalt Web UI APIs (/api/state/stream, /api/logs, /api/monitor, /slots)", t_metrics_and_basalt)
 
+    # 12. Qwen4 Official Anti-Loop Defaults + Server-Side /api/bench (pre-warmed concurrent decode)
+    def t_defaults_and_bench():
+        st, _, raw = http_req("GET", "/get_server_info")
+        assert st == 200
+        si = json.loads(raw)
+        assert abs(si.get("default_temperature", -1) - 1.0) < 1e-6, si
+        assert abs(si.get("default_presence_penalty", -1) - 1.0) < 1e-6, si
+
+        # Default sampling request (omits temperature & presence_penalty -> T=1.0, presence_penalty=1.0)
+        st, _, raw = http_req("POST", "/v1/chat/completions", {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Say hello in one short sentence."}],
+            "enable_thinking": False,
+            "max_tokens": 32,
+        })
+        assert st == 200, raw.decode()
+        d = json.loads(raw)
+        assert d["choices"][0]["message"]["content"].strip(), d
+
+        # Server-side true-concurrency /api/bench with 4K KV pre-warm
+        evs = read_sse_events("POST", "/api/bench", {
+            "mode": "decode",
+            "concurrency": [1, 2],
+            "prompt_type": "code",
+            "max_tokens": 64,
+            "temperature": 0,
+            "thinking": False,
+            "start_ctx": 4096,
+            "flush_cache": True,
+        }, max_events=500, timeout=120)
+        res_evs = [json.loads(data) for ev, data in evs if ev == "result"]
+        done_evs = [json.loads(data) for ev, data in evs if ev == "done"]
+        assert len(res_evs) == 2, f"expected 2 wave results, got {len(res_evs)}"
+        assert done_evs and done_evs[-1]["status"] == "completed", done_evs
+        for r in res_evs:
+            assert r["streamsOk"] == r["concurrency"], r
+            assert r["warmed"] is True and r["cachedTokens"] >= 3900, r
+            assert r["aggregateDecodeTps"] > 50, r
+        return (f"defaults=T:{si['default_temperature']}/pres:{si['default_presence_penalty']} "
+                f"bench4K: x1={res_evs[0]['aggregateDecodeTps']} x2={res_evs[1]['aggregateDecodeTps']} tok/s "
+                f"(cached={res_evs[1]['cachedTokens']})")
+
+    check("12. Qwen4 anti-loop defaults + server-side /api/bench (4K KV pre-warm)", t_defaults_and_bench)
+
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n=== RESULT: {passed}/{len(results)} PASSED ===", flush=True)
     if passed != len(results):
