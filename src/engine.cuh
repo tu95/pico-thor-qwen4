@@ -182,7 +182,7 @@ public:
 
         enum class Phase { PREFILL, DECODE, DONE } phase = Phase::PREFILL;
 
-        // Per-session DFlash2 draft state
+        // Per-session DFlash2 / DDTree draft state
         bool    has_draft  = false;
         int     draft_len  = 0;     // drafted token count in h_draft (0, 3, 5, or 7)
         float   ema_al     = 3.5f;  // EMA accepted+bonus tokens/step (adaptive causal blk)
@@ -190,6 +190,9 @@ public:
         int32_t h_draft[kDfDrafts] = {};
         int32_t h_cand[kDfDrafts * kDfSelTopK] = {};
         float   h_qrows[kDfDrafts * kDfSelTopK] = {};
+        bool    has_tree   = false;
+        int     tree_N     = 0;     // DDTree node count (4, 6, 8, 10, 12, or 16)
+        DfTreePack h_tree  = {};
 
         // Background PLE prefetch for solo long prefill
         std::thread ple_th;
@@ -267,6 +270,7 @@ public:
     // Built-in Thor sm_110a GPU kernel, prefix-cache & parity self-tests!
     bool run_kernel_selftests();
     bool run_prefix_cache_selftest();
+    bool run_ddtree_audit(const std::vector<int32_t>& prompt_ids);
     void run_profile(int prefill_len);
 
     void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
@@ -315,16 +319,22 @@ private:
                                  bool defer_gdn = false,
                                  const int32_t* d_gdn_pending = nullptr);
 
-    // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..4, any slot permutation!)
-    void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const;
+    // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..8, any slot permutation!)
+    void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids,
+                                  bool is_tree = false, int tree_N = 0) const;
     void flush_gdn_deferred(SlotState& slot, cudaStream_t stream);
-    void forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn = false);
-    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy, bool defer_gdn = false);
+    void forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn = false, bool is_tree = false);
+    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy, bool defer_gdn = false, bool is_tree = false);
     void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
                                    int blk, bool update_state, bool all_greedy);
+    void launch_target_tree_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
+                                        int tree_N, bool all_greedy);
     void launch_df2_draft_batch_graph(int B, int blk);
+    void launch_df2_tree_batch_graph(int B, int tree_N);
     void commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
-                                         const int* n_commits, int verify_blk, cudaStream_t stream);
+                                         const int* n_commits, int verify_blk, cudaStream_t stream,
+                                         bool is_tree = false,
+                                         const uint8_t commit_paths[][kDfBlock] = nullptr);
 
     void launch_verify8_graph(int slot_id, const int32_t* verify_ids, int pos_verify, bool greedy);
     void launch_decode1_graph(int slot_id, int32_t tok, int pos, bool greedy);
@@ -380,6 +390,12 @@ private:
     cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][3][2]  = {}; // [B-1][blk_idx][ui][all_greedy]
     cudaGraphExec_t graph_df2_batch_[kMaxSlots][3]        = {}; // [B-1][draft_idx]
     cudaGraphExec_t graph_commit_batch_[kMaxSlots][3]     = {}; // [B-1][draft_idx]
+
+    // DDTree static CUDA Graphs for B = 1..kMaxSlots, tree_idx in 0..5 -> N in {4, 6, 8, 10, 12, 16} (B*N <= 64)
+    cudaGraphExec_t graph_tree_fwd_l0_[kMaxSlots][6]      = {}; // [B-1][tree_idx]
+    cudaGraphExec_t graph_tree_fwd_l1_39_[kMaxSlots][6][2]= {}; // [B-1][tree_idx][all_greedy]
+    cudaGraphExec_t graph_tree_df2_[kMaxSlots][6]         = {}; // [B-1][tree_idx]
+    cudaGraphExec_t graph_tree_commit_[kMaxSlots][6]      = {}; // [B-1][tree_idx]
     GpuBuf          d_batch_meta_;       // stream_main_ metadata (verify / decode1 / draft)
     BatchStepMeta*  h_batch_meta_ = nullptr;
     GpuBuf          d_commit_meta_;      // stream_commit_ metadata (zero cross-stream race!)
@@ -433,9 +449,15 @@ private:
     GpuBuf  ws_token_ids_;      // [kMaxChunk] I32
     GpuBuf  ws_argmax_out_;     // [8] I32
 
-    // Verify traces for 30 GDN layers per slot (for B = 1..kMaxSlots concurrent verify)
+    // Verify traces for 30 GDN layers (64 contiguous rows/layer: linear/deferred slot s uses [s*8..s*8+7],
+    // DDTree verify batch lane b uses [b*N..b*N+N-1] with B*N <= 64 -> 0 extra VRAM!)
     GpuBuf ws_gdn_traces_;
     GdnVerifyTrace gdn_traces_[kMaxSlots][kGdnLayers];
+    GdnVerifyTrace gdn_layer_trace_base_[kGdnLayers];
+
+    // Shared temporary QSA tree KV + path-specific Indexer K slab (~1.6 MiB total across 10 layers!)
+    GpuBuf       ws_qsa_tree_kv_;
+    QsaTreeKvBuf qsa_tree_kv_[kQsaLayers];
 
     // DFlash2 workspace (sized for kMaxSlots concurrent draft!)
     GpuBuf ws_df2_slab_;

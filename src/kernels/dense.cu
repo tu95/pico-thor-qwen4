@@ -3610,6 +3610,30 @@ __global__ void k_sample_rows_batch(const int32_t* __restrict__ topk_ids, // [B,
     out_ids[b] = device_sample_from_probs(sm_ids, sm_p, keep, meta->u_res[b][0]);
 }
 
+// GPU tree-row sampling (DDTree verify: B * N rows -> out_ids[B * N], 100% mathematically lossless!)
+__global__ void k_sample_tree_rows_batch(const int32_t* __restrict__ topk_ids, // [B * N, 256]
+                                         const float* __restrict__ topk_vals,  // [B * N, 256]
+                                         const BatchStepMeta* __restrict__ meta,
+                                         int32_t* __restrict__ out_ids,        // [B * N]
+                                         int N) {
+    if (threadIdx.x != 0) return;
+    const int row = blockIdx.x;
+    const int b   = row / N;
+    const int n   = row % N;
+    const size_t roff = (size_t)row * kMaxSampleTopK;
+    if (meta->greedy[b] || meta->temperature[b] <= 0.0f) {
+        out_ids[row] = topk_ids[roff + 0];
+        return;
+    }
+    const int k_req = (meta->top_k[b] > 0 && meta->top_k[b] <= kMaxSampleTopK) ? meta->top_k[b] : kMaxSampleTopK;
+    const int k_eff = max(1, min(k_req, meta->max_top_k));
+    __shared__ int32_t sm_ids[kMaxSampleTopK];
+    __shared__ float   sm_p[kMaxSampleTopK];
+    const int keep = device_build_filtered_probs(
+        topk_ids + roff, topk_vals + roff, k_eff, meta->temperature[b], meta->top_p[b], sm_ids, sm_p);
+    out_ids[row] = device_sample_from_probs(sm_ids, sm_p, keep, meta->u_res[b][n]);
+}
+
 // Two-stage exact global Top-K (K <= 16) over [M, V]
 constexpr int kTopKBlocks     = 64;
 constexpr int kFastTopKBlocks = 128;
@@ -4614,7 +4638,7 @@ bool dense_linear(cublasHandle_t cublas,
         return e ? std::atoi(e) : 0;
     }();
     const bool use_lt_fp8 =
-        (M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
+        (M >= 65) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
         (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048) ||
          (dense_fp8_smallw && M >= 1024 && (size_t)W.N * (size_t)W.K >= (size_t)256 * 4096));
 
@@ -4668,7 +4692,7 @@ bool dense_quantize_x_fp8(const __nv_bfloat16* X,
                           cudaStream_t stream,
                           bool precomputed_amax) {
     out = Fp8QuantAct{};
-    if (M < 48 || (K & 15) != 0 || fp8_scratch == nullptr) return false;
+    if (M < 65 || (K & 15) != 0 || fp8_scratch == nullptr) return false;
     const int M_pad = (M + 15) & ~15;
     const size_t x_fp8_bytes = ((size_t)M_pad * K + 255ull) & ~255ull;
     constexpr size_t kScratchCap = kFp8ScratchBytes;
@@ -4708,7 +4732,7 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
         return e ? std::atoi(e) : 0;
     }();
     const bool use_lt_fp8 =
-        (qx.M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
+        (qx.M >= 65) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
         (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048) ||
          (dense_fp8_preq_smallw && qx.M >= 512 && W.N >= 256));
     if (use_lt_fp8 && W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr && W.K == qx.K) {
@@ -4999,7 +5023,10 @@ __global__ void k_apply_penalties_batch_f32(float* __restrict__ logits,
         int nd = 0;
         if (verify_ids && k > 0) {
             const int32_t* vbase = verify_ids + b * blk;
+            const bool use_tree = (meta->is_tree != 0);
+            const uint16_t amask = use_tree ? meta->tree_anc_mask[b][k] : 0u;
             for (int d = 1; d <= k; ++d) {
+                if (use_tree && ((amask & (uint16_t)(1u << d)) == 0u)) continue;
                 int32_t tok = vbase[d];
                 if (tok < 0 || tok >= V) continue;
                 int found = -1;
@@ -5187,6 +5214,28 @@ void gpu_sample_rows_batch(const float* logits,
     k_topk_radix_stage1<<<dim3(n_splits, B), 512, 0, stream>>>(logits, part_ord, part_id, V, kMaxSampleTopK, d_meta);
     k_topk_radix_stage2<<<B, 256, 0, stream>>>(part_ord, part_id, topk_ids, topk_val, n_splits, kMaxSampleTopK, kMaxSampleTopK, d_meta);
     k_sample_rows_batch<<<B, 32, 0, stream>>>(topk_ids, topk_val, d_meta, out_ids);
+}
+
+void gpu_sample_tree_rows_batch(const float* logits,
+                                const BatchStepMeta* d_meta,
+                                int32_t* out_ids,
+                                void* scratch_buf,
+                                int B, int N, int V,
+                                cudaStream_t stream) {
+    const int M = B * N;
+    if (M <= 0) return;
+    const int n_splits = (V + 8191) / 8192;
+    auto align256_sz = [](size_t x) { return (x + 255ull) & ~255ull; };
+    uint8_t* base = static_cast<uint8_t*>(scratch_buf);
+    size_t off = 0;
+    uint32_t* part_ord = reinterpret_cast<uint32_t*>(base + off); off += align256_sz((size_t)M * n_splits * kMaxSampleTopK * sizeof(uint32_t));
+    int32_t*  part_id  = reinterpret_cast<int32_t*>(base + off);  off += align256_sz((size_t)M * n_splits * kMaxSampleTopK * sizeof(int32_t));
+    int32_t*  topk_ids = reinterpret_cast<int32_t*>(base + off);  off += align256_sz((size_t)M * kMaxSampleTopK * sizeof(int32_t));
+    float*    topk_val = reinterpret_cast<float*>(base + off);
+
+    k_topk_radix_stage1<<<dim3(n_splits, M), 512, 0, stream>>>(logits, part_ord, part_id, V, kMaxSampleTopK, d_meta);
+    k_topk_radix_stage2<<<M, 256, 0, stream>>>(part_ord, part_id, topk_ids, topk_val, n_splits, kMaxSampleTopK, kMaxSampleTopK, d_meta);
+    k_sample_tree_rows_batch<<<M, 32, 0, stream>>>(topk_ids, topk_val, d_meta, out_ids, N);
 }
 
 void gpu_topk_radix_rows_f32(const float* logits,

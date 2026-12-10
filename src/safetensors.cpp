@@ -656,6 +656,40 @@ void PleDiskReader::compute_ngram_rows(const int32_t prev_tokens[2],
     }
 }
 
+void PleDiskReader::compute_ngram_rows_tree(const int32_t prev_tokens[2],
+                                            const int32_t* tree_tokens,
+                                            const int8_t* tree_parents,
+                                            int tree_N,
+                                            int64_t* out_rows_16) const {
+    const int64_t m0 = multipliers_[0];
+    const int64_t m1 = multipliers_[1];
+    const int64_t m2 = multipliers_[2];
+    const int32_t eos = eos_token_id_;
+
+    for (int t = 0; t < tree_N; ++t) {
+        const int p1 = (int)tree_parents[t];
+        const int p2 = (p1 >= 0) ? (int)tree_parents[p1] : -1;
+        const int32_t raw0 = tree_tokens[t];
+        const int32_t raw1 = (p1 >= 0) ? tree_tokens[p1] : prev_tokens[1];
+        const int32_t raw2 = (p2 >= 0) ? tree_tokens[p2] : ((p1 >= 0) ? prev_tokens[1] : prev_tokens[0]);
+
+        int64_t t0 = (int64_t)raw0;
+        int64_t t1 = (raw1 != eos) ? (int64_t)raw1 : (int64_t)eos;
+        int64_t t2 = (raw1 != eos && raw2 != eos) ? (int64_t)raw2 : (int64_t)eos;
+
+        uint64_t mix2 = (uint64_t)(t0 * m0) ^ (uint64_t)(t1 * m1);
+        uint64_t mix3 = mix2 ^ (uint64_t)(t2 * m2);
+
+        int64_t* dst = out_rows_16 + (size_t)t * 16;
+        for (int h = 0; h < 8; ++h) {
+            dst[h] = (int64_t)(mix2 % (uint64_t)head_vocab_sizes_[h]) + head_offsets_[h];
+        }
+        for (int h = 8; h < 16; ++h) {
+            dst[h] = (int64_t)(mix3 % (uint64_t)head_vocab_sizes_[h]) + head_offsets_[h];
+        }
+    }
+}
+
 void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
                                 const int32_t* input_ids,
                                 int T,
@@ -873,6 +907,126 @@ void PleDiskReader::lookup_bf16_batch(int B,
                            input_ids_flat + (size_t)b * blk,
                            blk,
                            rows.data() + (size_t)b * blk * 16);
+    }
+
+    const bool use_cache = (cache_sets_ > 0);
+    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    if (use_cache) {
+        for (int job = 0; job < total_reads; ++job) {
+            uint8_t local_fp8[128];
+            if (cache_probe(rows[job], local_fp8)) {
+                is_miss[job] = 0;
+                uint16_t* dst = out_bf16_flat + (size_t)job * 128;
+                for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+            }
+        }
+    }
+
+    struct MissItem { int64_t row; int32_t job; };
+    std::vector<MissItem> misses;
+    misses.reserve((size_t)total_reads);
+    for (int job = 0; job < total_reads; ++job) {
+        if (is_miss[job]) misses.push_back({rows[job], job});
+    }
+    if (misses.empty()) return;
+
+    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+        return a.row < b.row;
+    });
+
+    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
+    std::vector<UniqueSpan> spans;
+    spans.reserve(misses.size());
+    for (int32_t i = 0; i < (int32_t)misses.size(); ) {
+        int32_t j = i + 1;
+        while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
+        spans.push_back({misses[i].row, i, j});
+        i = j;
+    }
+
+    struct PageJob {
+        int64_t  shard_id;
+        uint64_t aligned_off;
+        size_t   read_len;
+        int32_t  span_beg;
+        int32_t  span_end;
+    };
+    std::vector<PageJob> pages;
+    pages.reserve(spans.size());
+    for (int32_t u = 0; u < (int32_t)spans.size(); ) {
+        const int64_t sid = spans[u].row / shard_rows_;
+        const int64_t lr  = spans[u].row % shard_rows_;
+        const uint64_t bo = shards_[sid].file_offset + (uint64_t)lr * 128ull;
+        const uint64_t ao = bo & ~4095ull;
+        const size_t rlen = ((bo - ao + 128ull) > 4096ull) ? 8192ull : 4096ull;
+        int32_t v = u + 1;
+        while (v < (int32_t)spans.size()) {
+            const int64_t sid2 = spans[v].row / shard_rows_;
+            if (sid2 != sid) break;
+            const int64_t lr2 = spans[v].row % shard_rows_;
+            const uint64_t bo2 = shards_[sid2].file_offset + (uint64_t)lr2 * 128ull;
+            if (bo2 < ao || bo2 + 128ull > ao + rlen) break;
+            ++v;
+        }
+        pages.push_back({sid, ao, rlen, u, v});
+        u = v;
+    }
+
+    const int n_pages = (int)pages.size();
+    [[maybe_unused]] const int n_threads = std::min(32, n_pages);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        alignas(4096) uint8_t bounce[8192];
+        uint16_t tmp_bf16[128];
+
+        #pragma omp for schedule(dynamic, 2)
+        for (int p = 0; p < n_pages; ++p) {
+            const PageJob& pj = pages[p];
+            const ShardLoc& loc = shards_[pj.shard_id];
+            const int fd = fds_[loc.fd_idx];
+            ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+
+            for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
+                const int64_t gr = spans[u].row;
+                const int64_t lr = gr % shard_rows_;
+                const uint64_t in_off = (loc.file_offset + (uint64_t)lr * 128ull) - pj.aligned_off;
+                uint8_t zero128[128];
+                const uint8_t* src_fp8 = nullptr;
+                if (r < (ssize_t)(in_off + 128ull)) {
+                    std::memset(zero128, 0, 128);
+                    src_fp8 = zero128;
+                } else {
+                    src_fp8 = bounce + in_off;
+                    if (use_cache) cache_insert(gr, src_fp8, /*is_demand=*/true);
+                }
+                for (int d = 0; d < 128; ++d) tmp_bf16[d] = fp8_to_bf16_lut_[src_fp8[d]];
+                for (int32_t k = spans[u].beg; k < spans[u].end; ++k) {
+                    std::memcpy(out_bf16_flat + (size_t)misses[k].job * 128, tmp_bf16, 128 * sizeof(uint16_t));
+                }
+            }
+            if (use_cache && r >= 128) {
+                backfill_page_to_cache(pj.shard_id, pj.aligned_off, (size_t)r, bounce, /*demand_row=*/-1);
+            }
+        }
+    }
+}
+
+void PleDiskReader::lookup_bf16_tree_batch(int B,
+                                           const int32_t prev_tokens[][2],
+                                           const int32_t* tree_tokens_flat,
+                                           const int8_t tree_parents[][16],
+                                           int tree_N,
+                                           uint16_t* out_bf16_flat) const {
+    if (B <= 0 || tree_N <= 0) return;
+    const int T_tot = B * tree_N;
+    const int total_reads = T_tot * 16;
+    std::vector<int64_t> rows((size_t)total_reads);
+    for (int b = 0; b < B; ++b) {
+        compute_ngram_rows_tree(prev_tokens[b],
+                                tree_tokens_flat + (size_t)b * tree_N,
+                                tree_parents[b],
+                                tree_N,
+                                rows.data() + (size_t)b * tree_N * 16);
     }
 
     const bool use_cache = (cache_sets_ > 0);

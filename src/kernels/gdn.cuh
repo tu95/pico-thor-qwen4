@@ -56,6 +56,7 @@ void gdn_forward_batch(cublasHandle_t cublas,
                        cudaStream_t stream);
 
 // Static-CUDA-Graph-safe 3D-grid batched GDN forward (reads per-slot pointers from d_meta on-device!).
+// When is_tree == true: runs exact Incidence-Algebra Tree WY-16 (blk in 2..16, 0-ULP exact along every tree path!).
 void gdn_forward_batch_meta(cublasHandle_t cublas,
                             const GdnWeights& w,
                             const __nv_bfloat16* x_in,          // [B * blk, 2048]
@@ -69,11 +70,12 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
                             float*         scratch_b,           // [B * blk, 32]
                             __nv_bfloat16* scratch_out_v,       // [B * blk, 4096]
                             __nv_bfloat16* fp8_scratch,
-                            void*          wy8_scratch,         // >= B * 392 KiB (e.g. ws_shared_big_)
+                            void*          wy8_scratch,         // >= B * 800 KiB (e.g. ws_shared_big_)
                             int B, int blk,
                             bool update_state,
                             cudaStream_t stream,
-                            bool defer_write = false);
+                            bool defer_write = false,
+                            bool is_tree = false);
 
 // Flush deferred GDN S_state updates (n_pending in 1..7) from trace without touching conv_state!
 void gdn_flush_deferred_state(float* S_state,
@@ -126,5 +128,17 @@ void gdn_test_wy8(const float* S_state,
                   void* scratch_392k,
                   int T,
                   cudaStream_t stream);
+
+// Unit-test helper: verify Exact-FP32 Tree Conv1D + Tree WY-16 (N<=16) on an arbitrary branching tree!
+void gdn_test_wy16_tree(const __nv_bfloat16* qkv_raw,
+                        const __nv_bfloat16* conv_w,
+                        const float* g_buf,
+                        const float* beta_buf,
+                        const BatchStepMeta* d_meta,
+                        __nv_bfloat16* qkv_act_tmp,
+                        __nv_bfloat16* out_tree,
+                        void* scratch_1m,
+                        int N,
+                        cudaStream_t stream);
 
 } // namespace pico

@@ -267,6 +267,14 @@ void gpu_sample_rows_batch(const float* logits,               // [B, V] FP32
                            int B, int V,
                            cudaStream_t stream);
 
+// Exact GPU stochastic / greedy sampling for DDTree verify (B * N rows -> out_ids[B * N], 100% lossless!):
+void gpu_sample_tree_rows_batch(const float* logits,          // [B * N, V] FP32
+                                const BatchStepMeta* d_meta,
+                                int32_t* out_ids,             // [B * N]
+                                void* scratch_buf,            // >= 8 MiB
+                                int B, int N, int V,
+                                cudaStream_t stream);
+
 // Unit-test helper: exact Radix Top-K (K <= 256) direct output for selftest verification!
 void gpu_topk_radix_rows_f32(const float* logits,
                              int32_t* out_ids,                // [M, K]

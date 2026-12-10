@@ -129,6 +129,133 @@ inline int draft_blk_to_idx(int blk) {
     return 2; // blk == 8
 }
 
+inline int tree_blk_to_idx(int tree_N) {
+    if (tree_N == 4)  return 0;
+    if (tree_N == 6)  return 1;
+    if (tree_N == 8)  return 2;
+    if (tree_N == 10) return 3;
+    if (tree_N == 12) return 4;
+    return 5; // tree_N == 16
+}
+
+// DDTree runtime configuration via env:
+//   PICO_DDTREE=0         -> disabled (baseline linear DFlash2)
+//   PICO_DDTREE=4/6/8/10/12/16 -> fixed compact tree node budget N (clamped so B*N <= 64)
+//   PICO_DDTREE=1 or auto -> auto Thor-tuned DDTree budget (solo N=12, B=2 N=8, B=3..4 N=6/8, B>=5 N=4/8)
+inline int ddtree_mode() {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const char* env = std::getenv("PICO_DDTREE");
+    if (!env || !env[0]) { cached = 0; return cached; }
+    if (std::strcmp(env, "auto") == 0) { cached = 1; return cached; }
+    int v = std::atoi(env);
+    if (v == 1 || v == 4 || v == 6 || v == 8 || v == 10 || v == 12 || v == 16) cached = v;
+    else cached = 0;
+    return cached;
+}
+
+inline bool ddtree_pairwise() {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    const char* env = std::getenv("PICO_DDTREE_PAIRWISE");
+    cached = (env && env[0]) ? (std::atoi(env) != 0 ? 1 : 0) : 1;
+    return cached != 0;
+}
+
+inline float ddtree_greedy_temp(int tree_N) {
+    static float cached_env = -1.0f;
+    static int   inited     = 0;
+    if (!inited) {
+        const char* env = std::getenv("PICO_DDTREE_TEMP");
+        cached_env = (env && env[0]) ? std::max(0.05f, (float)std::atof(env)) : -1.0f;
+        inited = 1;
+    }
+    if (cached_env > 0.0f) return cached_env;
+    return (tree_N <= 4) ? 0.70f : 1.25f;
+}
+
+inline int pick_ddtree_N(int B, int min_headroom, float mean_al = 4.0f) {
+    const int mode = ddtree_mode();
+    if (mode <= 0) return 0;
+    int want = 0;
+    if (mode == 1) {
+        if (B <= 2)      want = (mean_al < 2.8f) ? 6 : 8;
+        else             want = 4;
+    } else {
+        want = mode;
+    }
+    // Enforce B * N <= kMaxVerifyToks (64) and allowed static-graph sizes {4, 6, 8, 10, 12, 16}
+    int max_n = kMaxVerifyToks / std::max(1, B);
+    want = std::min(want, max_n);
+    if (min_headroom < kDfBlock) {
+        // Need max_depth <= min_headroom; fallback to safe linear/blk=1 near 262K end
+        return 0;
+    }
+    static constexpr int kAllowed[6] = {16, 12, 10, 8, 6, 4};
+    for (int a : kAllowed) {
+        if (a <= want) return a;
+    }
+    return 0;
+}
+
+inline void fill_tree_topology_meta(BatchStepMeta& m, int b, const DfTreePack& tp, int N) {
+    auto walk_back = [&](int node, int steps) -> int8_t {
+        int cur = node;
+        for (int s = 0; s < steps; ++s) {
+            if (cur < 0) cur -= 1;
+            else {
+                int p = (int)tp.parent[cur];
+                cur = (p >= 0) ? p : -1;
+            }
+        }
+        return (int8_t)cur;
+    };
+    uint16_t anc[kMaxTreeNodes] = {};
+    for (int i = 0; i < N; ++i) {
+        m.tree_parent[b][i] = tp.parent[i];
+        m.tree_depth[b][i]  = tp.depth[i];
+        const int p = (int)tp.parent[i];
+        anc[i] = (uint16_t)(((p >= 0) ? anc[p] : 0u) | (1u << i));
+        m.tree_anc_mask[b][i] = anc[i];
+        for (int k = 0; k < 4; ++k) {
+            m.tree_gdn_tap[b][i][k] = walk_back(i, 3 - k);
+            m.tree_ple_tap[b][i][k] = walk_back(i, (3 - k) * 3);
+        }
+    }
+}
+
+// Unified 100% lossless DDTree walk (identical for greedy & target-sampled stochastic!)
+inline void walk_ddtree_accept(const DfTreePack& tp, int N, const int32_t* sampled_ids,
+                               int& out_n_accept, int32_t& out_bonus_tok,
+                               uint8_t out_path[kDfBlock], int32_t out_committed_toks[kDfBlock]) {
+    int cur = 0;
+    int n_acc = 0;
+    out_path[0] = 0;
+    out_committed_toks[0] = tp.tok[0];
+    int32_t bonus = sampled_ids[0];
+    while (n_acc < kDfDrafts) {
+        const int32_t want = sampled_ids[cur];
+        int next_node = -1;
+        for (int j = cur + 1; j < N; ++j) {
+            if ((int)tp.parent[j] == cur && tp.tok[j] == want) {
+                next_node = j;
+                break;
+            }
+        }
+        if (next_node < 0) {
+            bonus = want;
+            break;
+        }
+        cur = next_node;
+        ++n_acc;
+        out_path[n_acc] = (uint8_t)cur;
+        out_committed_toks[n_acc] = tp.tok[cur];
+        bonus = sampled_ids[cur];
+    }
+    out_n_accept  = n_acc;
+    out_bonus_tok = bonus;
+}
+
 // Optional benchmark/debug override via env PICO_BATCH_BLK={1,4,6,8,auto}
 inline int parse_batch_blk_override() {
     static int cached = -1;
@@ -244,6 +371,13 @@ Engine::~Engine() {
         for (int di = 0; di < 3; ++di) {
             if (graph_df2_batch_[s][di])    cudaGraphExecDestroy(graph_df2_batch_[s][di]);
             if (graph_commit_batch_[s][di]) cudaGraphExecDestroy(graph_commit_batch_[s][di]);
+        }
+        for (int ti = 0; ti < 6; ++ti) {
+            if (graph_tree_fwd_l0_[s][ti])       cudaGraphExecDestroy(graph_tree_fwd_l0_[s][ti]);
+            if (graph_tree_fwd_l1_39_[s][ti][0]) cudaGraphExecDestroy(graph_tree_fwd_l1_39_[s][ti][0]);
+            if (graph_tree_fwd_l1_39_[s][ti][1]) cudaGraphExecDestroy(graph_tree_fwd_l1_39_[s][ti][1]);
+            if (graph_tree_df2_[s][ti])          cudaGraphExecDestroy(graph_tree_df2_[s][ti]);
+            if (graph_tree_commit_[s][ti])       cudaGraphExecDestroy(graph_tree_commit_[s][ti]);
         }
     }
     if (h_step_meta_)   cudaFreeHost(h_step_meta_);
@@ -546,18 +680,62 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     ws_token_ids_.alloc((size_t)kMaxChunk * 4);
     ws_argmax_out_.alloc((size_t)kMaxSlots * kDfBlock * 4);
 
-    // GDN verify trace slab (kMaxSlots * 30 layers * 8 tokens)
-    size_t tr_per_layer = align256(kDfBlock * kGdnQKVDim * 2) + align256(kDfBlock * 2048 * 2) +
-                          align256(kDfBlock * 4096 * 2) + align256(kDfBlock * 32 * 4) + align256(kDfBlock * 32 * 4);
-    ws_gdn_traces_.alloc(tr_per_layer * kGdnLayers * kMaxSlots);
-    for (int s = 0; s < kMaxSlots; ++s) {
-        for (int gl = 0; gl < kGdnLayers; ++gl) {
-            uint8_t* p = ws_gdn_traces_.as<uint8_t>() + ((size_t)s * kGdnLayers + gl) * tr_per_layer;
-            gdn_traces_[s][gl].qkv_raw = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kDfBlock * kGdnQKVDim * 2);
-            gdn_traces_[s][gl].k_norm  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kDfBlock * 2048 * 2);
-            gdn_traces_[s][gl].v_val   = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kDfBlock * 4096 * 2);
-            gdn_traces_[s][gl].g_val   = reinterpret_cast<float*>(p);         p += align256(kDfBlock * 32 * 4);
-            gdn_traces_[s][gl].beta    = reinterpret_cast<float*>(p);
+    // GDN verify trace slab: 30 layers x kMaxVerifyToks (64) contiguous rows per field (exact 52.5 MiB, 0 extra VRAM!)
+    //   - Linear / deferred decode: slot s uses rows [s*8 .. s*8+7]
+    //   - DDTree verify: batch lane b uses rows [b*N .. b*N+N-1] (B*N <= 64)
+    const size_t tr_qkv_b = align256((size_t)kMaxVerifyToks * kGdnQKVDim * 2);
+    const size_t tr_kn_b  = align256((size_t)kMaxVerifyToks * 2048 * 2);
+    const size_t tr_vv_b  = align256((size_t)kMaxVerifyToks * 4096 * 2);
+    const size_t tr_g_b   = align256((size_t)kMaxVerifyToks * 32 * 4);
+    const size_t tr_bt_b  = align256((size_t)kMaxVerifyToks * 32 * 4);
+    const size_t tr_per_layer = tr_qkv_b + tr_kn_b + tr_vv_b + tr_g_b + tr_bt_b;
+    ws_gdn_traces_.alloc(tr_per_layer * kGdnLayers);
+    for (int gl = 0; gl < kGdnLayers; ++gl) {
+        uint8_t* p = ws_gdn_traces_.as<uint8_t>() + (size_t)gl * tr_per_layer;
+        GdnVerifyTrace& base_tr = gdn_layer_trace_base_[gl];
+        base_tr.qkv_raw = reinterpret_cast<__nv_bfloat16*>(p); p += tr_qkv_b;
+        base_tr.k_norm  = reinterpret_cast<__nv_bfloat16*>(p); p += tr_kn_b;
+        base_tr.v_val   = reinterpret_cast<__nv_bfloat16*>(p); p += tr_vv_b;
+        base_tr.g_val   = reinterpret_cast<float*>(p);         p += tr_g_b;
+        base_tr.beta    = reinterpret_cast<float*>(p);
+        for (int s = 0; s < kMaxSlots; ++s) {
+            const size_t row0 = (size_t)s * kDfBlock;
+            gdn_traces_[s][gl].qkv_raw = base_tr.qkv_raw + row0 * kGdnQKVDim;
+            gdn_traces_[s][gl].k_norm  = base_tr.k_norm  + row0 * 2048;
+            gdn_traces_[s][gl].v_val   = base_tr.v_val   + row0 * 4096;
+            gdn_traces_[s][gl].g_val   = base_tr.g_val   + row0 * 32;
+            gdn_traces_[s][gl].beta    = base_tr.beta    + row0 * 32;
+        }
+    }
+
+    // Shared QSA tree KV + path-specific Indexer K slab (10 layers x kMaxVerifyToks=64 -> ~1.6 MiB total!)
+    {
+        const size_t kv_elems = (size_t)kMaxVerifyToks * kQsaKVHeads * kQsaHeadDim;
+        const size_t sc_elems = (size_t)kMaxVerifyToks * kQsaKVHeads;
+        size_t per_ql = 0;
+        if (cfg_.kv_dtype == KvDType::FP8) {
+            per_ql += align256(kv_elems * 1) * 2 + align256(sc_elems * 2) * 2;
+        } else {
+            per_ql += align256(kv_elems * 2) * 2;
+        }
+        per_ql += align256((size_t)kMaxVerifyToks * 2 * kIdxHeadDim * 2); // idx_k_comp [64, 2, 128]
+        per_ql += align256((size_t)kMaxVerifyToks * kIdxHeadDim * 2);     // idx_k_raw  [64, 128]
+        ws_qsa_tree_kv_.alloc(per_ql * kQsaLayers);
+        uint8_t* base = ws_qsa_tree_kv_.as<uint8_t>();
+        for (int ql = 0; ql < kQsaLayers; ++ql) {
+            uint8_t* p = base + (size_t)ql * per_ql;
+            QsaTreeKvBuf& tk = qsa_tree_kv_[ql];
+            if (cfg_.kv_dtype == KvDType::FP8) {
+                tk.k_fp8   = p; p += align256(kv_elems);
+                tk.v_fp8   = p; p += align256(kv_elems);
+                tk.k_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+                tk.v_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+            } else {
+                tk.k_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+                tk.v_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+            }
+            tk.idx_k_comp = reinterpret_cast<__nv_bfloat16*>(p); p += align256((size_t)kMaxVerifyToks * 2 * kIdxHeadDim * 2);
+            tk.idx_k_raw  = reinterpret_cast<__nv_bfloat16*>(p);
         }
     }
 
@@ -588,6 +766,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         size_t d_sh  = dadd(kDfMaxB * kDfDrafts * kDfSelRank * 2);
         size_t d_bid = dadd(kDfMaxB * kDfBlock * 4);
         size_t d_do  = dadd(kDfMaxB * kDfDrafts * 4);
+        size_t d_to  = dadd(kDfMaxB * sizeof(DfTreePack));
         size_t d_qr  = dadd(kDfMaxB * kDfDrafts * kDfSelTopK * 4);
         size_t d_uni = dadd(kDfMaxB * kDfDrafts * 4);
         size_t d_so  = dadd(kDfMaxB * kDfBlock * kDfQHeads * kDfSplits * kDfHeadDim * 4);
@@ -616,6 +795,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         df2_ws_.sel_h      = reinterpret_cast<__nv_bfloat16*>(db + d_sh);
         df2_ws_.block_ids  = reinterpret_cast<int32_t*>(db + d_bid);
         df2_ws_.draft_out  = reinterpret_cast<int32_t*>(db + d_do);
+        df2_ws_.tree_out   = reinterpret_cast<DfTreePack*>(db + d_to);
         df2_ws_.q_rows_out = reinterpret_cast<float*>(db + d_qr);
         df2_ws_.uniforms   = reinterpret_cast<float*>(db + d_uni);
         df2_ws_.split_o    = reinterpret_cast<float*>(db + d_so);
@@ -1174,7 +1354,12 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
     CUDA_CHECK(cudaGraphLaunch(gexec, stream_main_));
 }
 
-void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const {
+void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids,
+                                      bool is_tree, int tree_N) const {
+    m.is_tree = is_tree ? 1 : 0;
+    for (int qi = 0; qi < kQsaLayers; ++qi) {
+        m.qsa_tree_kv[qi] = qsa_tree_kv_[qi];
+    }
     for (int b = 0; b < B; ++b) {
         const SlotState& sl = slots_[slot_ids[b]];
         m.rope_delta[b] = sl.mrope_delta;
@@ -1191,7 +1376,17 @@ void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_i
         for (int gi = 0; gi < kGdnLayers; ++gi) {
             m.gdn_S[gi][b]     = sl.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
             m.gdn_conv[gi][b]  = sl.gdn_conv.as<__nv_bfloat16>() + (size_t)gi * 3 * kGdnQKVDim;
-            m.gdn_trace[gi][b] = gdn_traces_[sl.slot_id][gi];
+            if (is_tree && tree_N > 0) {
+                const size_t row0 = (size_t)b * tree_N;
+                const GdnVerifyTrace& base_tr = gdn_layer_trace_base_[gi];
+                m.gdn_trace[gi][b].qkv_raw = base_tr.qkv_raw + row0 * kGdnQKVDim;
+                m.gdn_trace[gi][b].k_norm  = base_tr.k_norm  + row0 * 2048;
+                m.gdn_trace[gi][b].v_val   = base_tr.v_val   + row0 * 4096;
+                m.gdn_trace[gi][b].g_val   = base_tr.g_val   + row0 * 32;
+                m.gdn_trace[gi][b].beta    = base_tr.beta    + row0 * 32;
+            } else {
+                m.gdn_trace[gi][b] = gdn_traces_[sl.slot_id][gi];
+            }
         }
         for (int qi = 0; qi < kQsaLayers; ++qi) {
             m.qsa_cache[qi][b] = sl.qsa_cache[qi];
@@ -1199,7 +1394,7 @@ void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_i
     }
 }
 
-void Engine::forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn) {
+void Engine::forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn, bool is_tree) {
     const int T_tot = B * blk;
     __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
     const BatchStepMeta* dm = d_batch_meta_.as<BatchStepMeta>();
@@ -1228,7 +1423,7 @@ void Engine::forward_target_batch_l0_body(int B, int blk, bool update_state, boo
                            ws_gdn_b_.as<float>(),
                            ws_gdn_outv_.as<__nv_bfloat16>(),
                            fp8_scr, ws_shared_big_.ptr,
-                           B, blk, update_state, stream_main_, defer_gdn);
+                           B, blk, update_state, stream_main_, defer_gdn, is_tree);
 
     hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
                        ws_hyper_.as<__nv_bfloat16>(),
@@ -1258,7 +1453,7 @@ void Engine::forward_target_batch_l0_body(int B, int blk, bool update_state, boo
 }
 
 void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
-                                             bool capture_aux, bool all_greedy, bool defer_gdn) {
+                                             bool capture_aux, bool all_greedy, bool defer_gdn, bool is_tree) {
     const int T_tot = B * blk;
     __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
     const BatchStepMeta* dm = d_batch_meta_.as<BatchStepMeta>();
@@ -1303,7 +1498,7 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
                                    ws_gdn_b_.as<float>(),
                                    ws_gdn_outv_.as<__nv_bfloat16>(),
                                    fp8_scr, ws_shared_big_.ptr,
-                                   B, blk, update_state, stream_main_, defer_gdn);
+                                   B, blk, update_state, stream_main_, defer_gdn, is_tree);
         } else {
             qsa_forward_batch_meta(cublas_main_, lw.qsa, dm, qsa_idx_of(l),
                                    ws_mixed_.as<__nv_bfloat16>(),
@@ -1317,7 +1512,7 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
                                    ws_qsa_topk_.as<int32_t>(),
                                    ws_qsa_split_o_.as<float>(),
                                    ws_qsa_split_ml_.as<float>(),
-                                   fp8_scr, B, blk, !update_state, stream_main_);
+                                   fp8_scr, B, blk, !update_state, stream_main_, is_tree);
         }
 
         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
@@ -1397,6 +1592,9 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
     if (all_greedy) {
         argmax_rows_f32(ws_logits_f32_.as<float>(), ws_argmax_out_.as<int32_t>(),
                         T_tot, kVocab, stream_main_);
+    } else if (is_tree && !update_state && blk > 1) {
+        gpu_sample_tree_rows_batch(ws_logits_f32_.as<float>(), dm, ws_argmax_out_.as<int32_t>(),
+                                   ws_shared_big_.ptr, B, blk, kVocab, stream_main_);
     } else if (!update_state && blk > 1) {
         gpu_spec_verify_sample_batch(ws_logits_f32_.as<float>(), ws_token_ids_.as<int32_t>(),
                                      dm, ws_verify_res_.as<VerifyResult>(), ws_shared_big_.ptr,
@@ -1439,18 +1637,23 @@ void Engine::launch_target_batch_graph(int B, const int* slot_ids, const int32_t
     CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
                                cudaMemcpyHostToDevice, stream_main_));
 
-    cudaGraphExec_t& g0 = graph_fwd_l0_[B - 1][bi][ui];
-    if (!g0) {
-        cudaGraph_t g = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+    const bool no_graph = (std::getenv("PICO_NO_GRAPH") != nullptr && std::atoi(std::getenv("PICO_NO_GRAPH")) != 0);
+    if (no_graph) {
         forward_target_batch_l0_body(B, blk, update_state, do_defer);
-        CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
-        pdl_upgrade_graph(g);
-        CUDA_CHECK(cudaGraphInstantiate(&g0, g, 0));
-        CUDA_CHECK(cudaGraphDestroy(g));
+    } else {
+        cudaGraphExec_t& g0 = graph_fwd_l0_[B - 1][bi][ui];
+        if (!g0) {
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+            forward_target_batch_l0_body(B, blk, update_state, do_defer);
+            CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+            pdl_upgrade_graph(g);
+            CUDA_CHECK(cudaGraphInstantiate(&g0, g, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        CUDA_CHECK(cudaGraphLaunch(g0, stream_main_));
+        cudaStreamQuery(stream_main_); // kick GPU doorbell BEFORE CPU PLE disk/cache lookup!
     }
-    CUDA_CHECK(cudaGraphLaunch(g0, stream_main_));
-    cudaStreamQuery(stream_main_); // kick GPU doorbell BEFORE CPU PLE disk/cache lookup!
 
     // 2) Batched deduplicated LBA-sorted PLE lookup on CPU overlapped concurrently with GPU Layer 0!
     int32_t prev_arr[kMaxSlots][2];
@@ -1464,23 +1667,95 @@ void Engine::launch_target_batch_graph(int B, const int* slot_ids, const int32_t
     CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)T_tot * kPleEmbedDim * 2,
                                cudaMemcpyHostToDevice, stream_main_));
 
-    cudaGraphExec_t& g1 = graph_fwd_l1_39_[B - 1][bi][ui][gi];
-    if (!g1) {
+    if (no_graph) {
         const bool capture_aux = (!update_state && blk > 1) || (update_state && weights_.dflash2.loaded);
-        cudaGraph_t g = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
         forward_target_batch_l1_39_body(B, blk, update_state, capture_aux, all_greedy, do_defer);
-        CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
-        pdl_upgrade_graph(g);
-        CUDA_CHECK(cudaGraphInstantiate(&g1, g, 0));
-        CUDA_CHECK(cudaGraphDestroy(g));
+    } else {
+        cudaGraphExec_t& g1 = graph_fwd_l1_39_[B - 1][bi][ui][gi];
+        if (!g1) {
+            const bool capture_aux = (!update_state && blk > 1) || (update_state && weights_.dflash2.loaded);
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+            forward_target_batch_l1_39_body(B, blk, update_state, capture_aux, all_greedy, do_defer);
+            CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+            pdl_upgrade_graph(g);
+            CUDA_CHECK(cudaGraphInstantiate(&g1, g, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        CUDA_CHECK(cudaGraphLaunch(g1, stream_main_));
     }
-    CUDA_CHECK(cudaGraphLaunch(g1, stream_main_));
     if (blk == 1 && update_state) {
         for (int b = 0; b < B; ++b) {
             if (do_defer) slots_[slot_ids[b]].gdn_pending++;
             else          slots_[slot_ids[b]].gdn_pending = 0;
         }
+    }
+}
+
+void Engine::launch_target_tree_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
+                                            int tree_N, bool all_greedy) {
+    const int T_tot = B * tree_N;
+    const int ti = tree_blk_to_idx(tree_N);
+    const int gi = all_greedy ? 1 : 0;
+
+    for (int b = 0; b < B; ++b) {
+        flush_gdn_deferred(slots_[slot_ids[b]], stream_main_);
+        h_batch_meta_->gdn_pending[b] = 0;
+    }
+
+    int32_t* ids_dec = h_ids_pinned_ + kMaxChunk;
+    std::memcpy(ids_dec, h_tokens_flat, (size_t)T_tot * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, ids_dec, (size_t)T_tot * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_main_));
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
+                               cudaMemcpyHostToDevice, stream_main_));
+
+    const bool no_graph = (std::getenv("PICO_NO_GRAPH") != nullptr && std::atoi(std::getenv("PICO_NO_GRAPH")) != 0);
+    if (no_graph) {
+        forward_target_batch_l0_body(B, tree_N, /*update_state=*/false, /*defer_gdn=*/false, /*is_tree=*/true);
+    } else {
+        cudaGraphExec_t& g0 = graph_tree_fwd_l0_[B - 1][ti];
+        if (!g0) {
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+            forward_target_batch_l0_body(B, tree_N, /*update_state=*/false, /*defer_gdn=*/false, /*is_tree=*/true);
+            CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+            pdl_upgrade_graph(g);
+            CUDA_CHECK(cudaGraphInstantiate(&g0, g, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        CUDA_CHECK(cudaGraphLaunch(g0, stream_main_));
+        cudaStreamQuery(stream_main_); // kick GPU doorbell BEFORE CPU tree PLE lookup!
+    }
+
+    // Tree-aware batched deduplicated PLE lookup overlapped concurrently with GPU Layer 0!
+    int32_t prev_arr[kMaxSlots][2];
+    for (int b = 0; b < B; ++b) {
+        prev_arr[b][0] = slots_[slot_ids[b]].prev_tokens[0];
+        prev_arr[b][1] = slots_[slot_ids[b]].prev_tokens[1];
+    }
+    weights_.ple_disk.lookup_bf16_tree_batch(B, prev_arr, h_tokens_flat,
+                                             h_batch_meta_->tree_parent, tree_N, h_ple_dec_pinned_);
+
+    CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)T_tot * kPleEmbedDim * 2,
+                               cudaMemcpyHostToDevice, stream_main_));
+
+    if (no_graph) {
+        forward_target_batch_l1_39_body(B, tree_N, /*update_state=*/false, /*capture_aux=*/true,
+                                        all_greedy, /*defer_gdn=*/false, /*is_tree=*/true);
+    } else {
+        cudaGraphExec_t& g1 = graph_tree_fwd_l1_39_[B - 1][ti][gi];
+        if (!g1) {
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+            forward_target_batch_l1_39_body(B, tree_N, /*update_state=*/false, /*capture_aux=*/true,
+                                            all_greedy, /*defer_gdn=*/false, /*is_tree=*/true);
+            CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+            pdl_upgrade_graph(g);
+            CUDA_CHECK(cudaGraphInstantiate(&g1, g, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        CUDA_CHECK(cudaGraphLaunch(g1, stream_main_));
     }
 }
 
@@ -1508,16 +1783,72 @@ void Engine::launch_df2_draft_batch_graph(int B, int blk) {
     CUDA_CHECK(cudaGraphLaunch(gdf, stream_main_));
 }
 
+void Engine::launch_df2_tree_batch_graph(int B, int tree_N) {
+    const int ti = tree_blk_to_idx(tree_N);
+    const int df_blk = std::min(kDfBlock, tree_N); // N>=8 -> full 7 draft depths; N=4/6 -> 3/5 depths
+    CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
+                               cudaMemcpyHostToDevice, stream_main_));
+    cudaGraphExec_t& gdf = graph_tree_df2_[B - 1][ti];
+    if (!gdf) {
+        const DenseMat& df_lm = (weights_.dflash2.lm_head_nvfp4.dtype == DenseDType::NVFP4 &&
+                                 weights_.dflash2.lm_head_nvfp4.nvfp4_codes)
+                                    ? weights_.dflash2.lm_head_nvfp4
+                                    : weights_.lm_head;
+        cudaGraph_t g = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
+        dflash2_draft_batch_meta(cublas_main_, weights_.dflash2,
+                                 weights_.embed_tokens, df_lm,
+                                 d_batch_meta_.as<BatchStepMeta>(), df2_ws_,
+                                 ws_fp8_dequant_.as<__nv_bfloat16>(), B, df_blk, stream_main_,
+                                 tree_N, ddtree_pairwise(), ddtree_greedy_temp(tree_N));
+        CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+        pdl_upgrade_graph(g);
+        CUDA_CHECK(cudaGraphInstantiate(&gdf, g, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+    }
+    CUDA_CHECK(cudaGraphLaunch(gdf, stream_main_));
+}
+
 void Engine::commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
-                                             const int* n_commits, int verify_blk, cudaStream_t stream) {
+                                             const int* n_commits, int verify_blk, cudaStream_t stream,
+                                             bool is_tree, const uint8_t commit_paths[][kDfBlock]) {
     if (B <= 0) return;
-    fill_batch_meta_pointers(*h_commit_meta_, B, slot_ids);
+    fill_batch_meta_pointers(*h_commit_meta_, B, slot_ids, is_tree, is_tree ? verify_blk : 0);
     for (int b = 0; b < B; ++b) {
         h_commit_meta_->pos_start[b] = pos_starts[b];
         h_commit_meta_->n_commit[b]  = n_commits[b];
+        if (is_tree && commit_paths) {
+            std::memcpy(h_commit_meta_->commit_path[b], commit_paths[b], kDfBlock);
+        }
     }
     CUDA_CHECK(cudaMemcpyAsync(d_commit_meta_.ptr, h_commit_meta_, sizeof(BatchStepMeta),
                                cudaMemcpyHostToDevice, stream));
+
+    if (is_tree) {
+        const int ti = tree_blk_to_idx(verify_blk);
+        cudaGraphExec_t& gc = graph_tree_commit_[B - 1][ti];
+        if (!gc) {
+            const BatchStepMeta* dm = d_commit_meta_.as<BatchStepMeta>();
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            ple_commit_batch_meta(dm, ws_ple_gnorm_.as<__nv_bfloat16>(), B, verify_blk, stream);
+            for (int gi = 0; gi < kGdnLayers; ++gi) {
+                gdn_commit_batch_meta(dm, gi, B, stream);
+            }
+            for (int l = 0; l < kLayers; ++l) {
+                if (weights_.layers[l].is_qsa) {
+                    qsa_commit_tree_batch_meta(dm, weights_.layers[l].qsa.idx_k_norm,
+                                               qsa_idx_of(l), B, verify_blk, stream);
+                }
+            }
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            pdl_upgrade_graph(g);
+            CUDA_CHECK(cudaGraphInstantiate(&gc, g, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        CUDA_CHECK(cudaGraphLaunch(gc, stream));
+        return;
+    }
 
     const int di = draft_blk_to_idx(verify_blk);
     cudaGraphExec_t& gc = graph_commit_batch_[B - 1][di];
@@ -1897,6 +2228,15 @@ GenerateStats Engine::generate_one(int slot_id,
                                    const SamplingParams& params,
                                    const std::function<bool(int32_t)>& on_token) {
     GenerateStats st;
+    if (std::getenv("PICO_DDTREE_AUDIT") && std::atoi(std::getenv("PICO_DDTREE_AUDIT")) != 0) {
+        static bool audit_ran = false;
+        if (!audit_ran) {
+            audit_ran = true;
+            bool ok = run_ddtree_audit(prompt_ids);
+            fprintf(stderr, "[ddtree-audit] OVERALL: %s\n", ok ? "PASS" : "FAIL");
+            std::_Exit(ok ? 0 : 2);
+        }
+    }
     if (prompt_ids.empty() || slot_id < 0 || slot_id >= cfg_.max_slots) return st;
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int margin = use_df2 ? kDfBlock : 1;
@@ -2069,6 +2409,116 @@ GenerateStats Engine::generate_one(int slot_id,
                 st.finish_reason = "stop";
                 break;
             }
+        }
+    } else if (ddtree_mode() > 0 && slot.seq_len + kDfBlock < cfg_.max_context) {
+        const bool greedy = (params.temperature <= 0.0f);
+        const int k_eff = (params.top_k > 0 && params.top_k <= kMaxSampleTopK) ? params.top_k : kMaxSampleTopK;
+        const int tree_N = pick_ddtree_N(1, cfg_.max_context - 1 - slot.seq_len);
+        DfTreePack h_tp{};
+        int32_t h_sampled[kMaxTreeNodes] = {};
+        uint8_t commit_path[1][kDfBlock] = {};
+        int32_t committed_toks[kDfBlock] = {};
+        bool    commit_pending = false;
+
+        auto kick_tree_draft = [&]() {
+            fill_batch_meta_pointers(*h_batch_meta_, 1, &slot_id, /*is_tree=*/true, tree_N);
+            h_batch_meta_->pos_start[0]    = slot.seq_len;
+            h_batch_meta_->anchor_token[0] = slot.pending_token;
+            h_batch_meta_->temperature[0]  = params.temperature;
+            h_batch_meta_->greedy[0]       = greedy ? 1 : 0;
+            launch_df2_tree_batch_graph(1, tree_N);
+        };
+
+        kick_tree_draft();
+
+        while (st.completion_tokens < params.max_tokens && slot.seq_len + kDfBlock < cfg_.max_context) {
+            CUDA_CHECK(cudaMemcpyAsync(&h_tp, df2_ws_.tree_out, sizeof(DfTreePack),
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            if (commit_pending) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_commit_done_, 0));
+                commit_pending = false;
+            }
+
+            const int pos_verify = slot.seq_len;
+            fill_batch_meta_pointers(*h_batch_meta_, 1, &slot_id, /*is_tree=*/true, tree_N);
+            fill_tree_topology_meta(*h_batch_meta_, 0, h_tp, tree_N);
+            h_batch_meta_->pos_start[0]   = pos_verify;
+            h_batch_meta_->temperature[0] = params.temperature;
+            h_batch_meta_->top_p[0]       = params.top_p;
+            h_batch_meta_->top_k[0]       = k_eff;
+            h_batch_meta_->greedy[0]      = greedy ? 1 : 0;
+            h_batch_meta_->max_top_k      = k_eff;
+            if (!greedy) {
+                for (int k = 0; k < tree_N; ++k) h_batch_meta_->u_res[0][k] = rand_uniform01(rng);
+            }
+
+            launch_target_tree_batch_graph(1, &slot_id, h_tp.tok, tree_N, greedy);
+
+            CUDA_CHECK(cudaMemcpyAsync(h_sampled, ws_argmax_out_.ptr, (size_t)tree_N * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            int n_accept = 0;
+            int32_t bonus_tok = 0;
+            walk_ddtree_accept(h_tp, tree_N, h_sampled, n_accept, bonus_tok, commit_path[0], committed_toks);
+
+            const int n_commit = n_accept + 1;
+            st.verify_steps += 1;
+
+            bool stopped = false;
+            for (int k = 1; k <= n_accept; ++k) {
+                int32_t tok = committed_toks[k];
+                st.completion_tokens += 1;
+                if (is_stop_token(tok, params.stop_token_ids) || (on_token && !on_token(tok))) {
+                    st.finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                if (st.completion_tokens >= params.max_tokens) {
+                    st.finish_reason = "length";
+                    stopped = true;
+                    break;
+                }
+            }
+            if (!stopped) {
+                st.completion_tokens += 1;
+                if (is_stop_token(bonus_tok, params.stop_token_ids) || (on_token && !on_token(bonus_tok))) {
+                    st.finish_reason = "stop";
+                    stopped = true;
+                } else if (st.completion_tokens >= params.max_tokens) {
+                    st.finish_reason = "length";
+                    stopped = true;
+                }
+            }
+
+            update_prev_tokens(slot.prev_tokens, committed_toks, n_commit);
+            slot.seq_len += n_commit;
+            slot.pending_token = bonus_tok;
+
+            if (stopped || slot.seq_len + kDfBlock >= cfg_.max_context) {
+                break;
+            }
+
+            commit_verify_states_batch_meta(1, &slot_id, &pos_verify, &n_commit, tree_N, stream_commit_,
+                                            /*is_tree=*/true, commit_path);
+            CUDA_CHECK(cudaEventRecord(ev_commit_done_, stream_commit_));
+            commit_pending = true;
+
+            DFlash2KvRing* ring_p = &slot.df_ring;
+            int bidx0 = 0;
+            dflash2_materialize_ctx_kv_batch(
+                cublas_main_, weights_.dflash2, &ring_p, df2_ws_,
+                ws_aux_concat_.as<__nv_bfloat16>(),
+                ws_fp8_dequant_.as<__nv_bfloat16>(),
+                1, tree_N, &bidx0, &pos_verify, &n_commit, stream_main_, commit_path);
+
+            kick_tree_draft();
+        }
+
+        if (commit_pending) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
         }
     } else {
         const bool greedy = (params.temperature <= 0.0f);
@@ -2967,11 +3417,16 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
     };
 
     const int desired_blk = choose_blk(decs, /*allow_probe_reset=*/true);
+    int min_hr_all = cfg_.max_context;
+    for (ActiveSession* s : decs) {
+        int hr = cfg_.max_context - 1 - slots_[s->slot_id].seq_len;
+        if (hr < min_hr_all) min_hr_all = hr;
+    }
 
     // ------------------------------------------------------------------------
     // Path A: Pure Batched Decode (blk == 1) — Static Split CUDA Graph + GPU Sampling!
     // ------------------------------------------------------------------------
-    if (desired_blk == 1) {
+    if (desired_blk == 1 && (!use_df2 || ddtree_mode() <= 1 || pick_ddtree_N(B, min_hr_all) < 4)) {
         flush_pending_commits();
         int     slot_ids[kMaxSlots];
         int     pos_starts[kMaxSlots];
@@ -3054,6 +3509,210 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 n_ctx, /*verify_blk=*/1, ctx_bidx, ctx_pos, ctx_ntok, stream_main_);
         }
         return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Path C: Static-CUDA-Graph Batched Pairwise-DDTree Speculative Decode (B*N <= 64, N in {4,6,8,10,12,16})
+    // ------------------------------------------------------------------------
+    {
+        int min_hr = cfg_.max_context;
+        float sum_al_c = 0.0f;
+        for (ActiveSession* s : decs) {
+            int hr = cfg_.max_context - 1 - slots_[s->slot_id].seq_len;
+            if (hr < min_hr) min_hr = hr;
+            sum_al_c += s->ema_al;
+        }
+        const float mean_al_c = sum_al_c / (float)B;
+        const int tree_N = pick_ddtree_N(B, min_hr, mean_al_c);
+        if (tree_N >= 4) {
+            auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int want_N) {
+                const int K = (int)list.size();
+                if (K <= 0 || want_N < 4) return;
+                int d_sids[kMaxSlots];
+                for (int b = 0; b < K; ++b) {
+                    ActiveSession& s = *list[b];
+                    SlotState& slot  = slots_[s.slot_id];
+                    d_sids[b] = s.slot_id;
+                    const bool g = (s.params.temperature <= 0.0f);
+                    h_batch_meta_->pos_start[b]    = slot.seq_len;
+                    h_batch_meta_->anchor_token[b] = slot.pending_token;
+                    h_batch_meta_->temperature[b]  = s.params.temperature;
+                    h_batch_meta_->greedy[b]       = g ? 1 : 0;
+                }
+                fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, want_N);
+                launch_df2_tree_batch_graph(K, want_N);
+
+                DfTreePack tmp_trees[kMaxSlots];
+                CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
+                                           cudaMemcpyDeviceToHost, stream_main_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+                for (int b = 0; b < K; ++b) {
+                    list[b]->h_tree    = tmp_trees[b];
+                    list[b]->has_tree  = true;
+                    list[b]->tree_N    = want_N;
+                    list[b]->has_draft = false;
+                }
+            };
+
+            // Any cached tree with s->tree_N >= tree_N is ALREADY prefix-optimal for its first tree_N nodes!
+            std::vector<ActiveSession*> need_tree;
+            need_tree.reserve(B);
+            for (ActiveSession* s : decs) {
+                if (!s->has_tree || s->tree_N < tree_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
+                    need_tree.push_back(s);
+                }
+            }
+            if (!need_tree.empty()) {
+                run_tree_draft_for(need_tree, tree_N);
+            }
+
+            flush_pending_commits();
+
+            int     slot_ids[kMaxSlots];
+            int     pos_verifys[kMaxSlots];
+            int32_t verify_flat[kMaxVerifyToks];
+            bool    all_greedy = true;
+            int     max_k = 1;
+            for (int b = 0; b < B; ++b) {
+                ActiveSession& s = *decs[b];
+                SlotState& slot  = slots_[s.slot_id];
+                slot_ids[b]    = s.slot_id;
+                pos_verifys[b] = slot.seq_len;
+                std::memcpy(verify_flat + (size_t)b * tree_N, s.h_tree.tok, (size_t)tree_N * sizeof(int32_t));
+
+                const bool g = (s.params.temperature <= 0.0f);
+                const int ke = (s.params.top_k > 0 && s.params.top_k <= kMaxSampleTopK) ? s.params.top_k : kMaxSampleTopK;
+                h_batch_meta_->pos_start[b]   = slot.seq_len;
+                h_batch_meta_->temperature[b] = s.params.temperature;
+                h_batch_meta_->top_p[b]       = s.params.top_p;
+                h_batch_meta_->top_k[b]       = ke;
+                h_batch_meta_->greedy[b]      = g ? 1 : 0;
+                if (!g) {
+                    all_greedy = false;
+                    if (ke > max_k) max_k = ke;
+                    for (int k = 0; k < tree_N; ++k) h_batch_meta_->u_res[b][k] = rand_uniform01(s.rng);
+                }
+            }
+            h_batch_meta_->max_top_k = max_k;
+            fill_batch_meta_pointers(*h_batch_meta_, B, slot_ids, /*is_tree=*/true, tree_N);
+            for (int b = 0; b < B; ++b) {
+                fill_tree_topology_meta(*h_batch_meta_, b, decs[b]->h_tree, tree_N);
+                sync_session_penalties(*decs[b], b);
+            }
+
+            launch_target_tree_batch_graph(B, slot_ids, verify_flat, tree_N, all_greedy);
+
+            int32_t h_sampled_flat[kMaxVerifyToks] = {};
+            CUDA_CHECK(cudaMemcpyAsync(h_sampled_flat, ws_argmax_out_.ptr, (size_t)B * tree_N * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            int     commit_n[kMaxSlots] = {};
+            uint8_t commit_paths[kMaxSlots][kDfBlock] = {};
+            uint8_t act_paths[kMaxSlots][kDfBlock]    = {};
+            std::vector<ActiveSession*> still_active;
+            std::vector<int>            active_bidx;
+            still_active.reserve(B);
+            active_bidx.reserve(B);
+
+            for (int b = 0; b < B; ++b) {
+                ActiveSession& s = *decs[b];
+                SlotState& slot  = slots_[s.slot_id];
+                int n_accept = 0;
+                int32_t bonus_tok = 0;
+                int32_t committed_toks[kDfBlock] = {};
+                walk_ddtree_accept(s.h_tree, tree_N, h_sampled_flat + (size_t)b * tree_N,
+                                   n_accept, bonus_tok, commit_paths[b], committed_toks);
+
+                const int n_commit = n_accept + 1;
+                s.stats.verify_steps += 1;
+                s.has_tree   = false;
+                s.tree_N     = 0;
+                s.has_draft  = false;
+                s.draft_len  = 0;
+                s.blk1_steps = 0;
+                s.ema_al     = 0.7f * s.ema_al + 0.3f * (float)n_commit;
+
+                bool stopped = false;
+                for (int k = 1; k <= n_accept; ++k) {
+                    int32_t tok = committed_toks[k];
+                    s.record_pen_token(tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (!stopped) {
+                    s.record_pen_token(bonus_tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                    } else if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                    }
+                }
+
+                update_prev_tokens(slot.prev_tokens, committed_toks, n_commit);
+                slot.seq_len += n_commit;
+                slot.pending_token = bonus_tok;
+
+                if (stopped || slot.seq_len + 1 >= cfg_.max_context) {
+                    s.phase = ActiveSession::Phase::DONE;
+                    s.stats.decode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - s.t_dec0).count();
+                    commit_n[b] = 0;
+                } else {
+                    commit_n[b] = n_commit;
+                    const int ai = (int)still_active.size();
+                    std::memcpy(act_paths[ai], commit_paths[b], kDfBlock);
+                    still_active.push_back(&s);
+                    active_bidx.push_back(b);
+                }
+            }
+
+            if (!still_active.empty()) {
+                commit_verify_states_batch_meta(B, slot_ids, pos_verifys, commit_n, tree_N, stream_commit_,
+                                                /*is_tree=*/true, commit_paths);
+                CUDA_CHECK(cudaEventRecord(ev_commit_done_, stream_commit_));
+                commit_pending_ = true;
+
+                DFlash2KvRing* ctx_rings[kMaxSlots];
+                int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots];
+                const int n_act = (int)still_active.size();
+                int next_min_hr = cfg_.max_context;
+                for (int i = 0; i < n_act; ++i) {
+                    int b = active_bidx[i];
+                    ctx_rings[i] = &slots_[still_active[i]->slot_id].df_ring;
+                    ctx_bidx[i]  = b;
+                    ctx_pos[i]   = pos_verifys[b];
+                    ctx_ntok[i]  = commit_n[b];
+                    int hr = cfg_.max_context - 1 - slots_[still_active[i]->slot_id].seq_len;
+                    if (hr < next_min_hr) next_min_hr = hr;
+                }
+                dflash2_materialize_ctx_kv_batch(
+                    cublas_main_, weights_.dflash2, ctx_rings, df2_ws_,
+                    ws_aux_concat_.as<__nv_bfloat16>(),
+                    ws_fp8_dequant_.as<__nv_bfloat16>(),
+                    n_act, tree_N, ctx_bidx, ctx_pos, ctx_ntok, stream_main_, act_paths);
+
+                float next_sum_al = 0.0f;
+                for (ActiveSession* s : still_active) next_sum_al += s->ema_al;
+                const int next_N = pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
+                if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active, false) > 1)) {
+                    run_tree_draft_for(still_active, next_N);
+                }
+            }
+            return;
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3563,6 +4222,117 @@ bool Engine::run_kernel_selftests() {
             }
             fprintf(stderr, "  [PASS] gdn_wy8_f32_v8 (T=%d) exact vs serial (out_err=%g)!\n", T, max_o);
         }
+        // Test 4c: Exact Incidence-Algebra Tree Conv1D + Tree WY-16 (N=16 branching tree) vs serial per-path GDN!
+        {
+            constexpr int N = 16;
+            // Non-trivial 16-node branching tree spanning depths 0..5 with multiple forks at depths 0, 1, 2, 3!
+            DfTreePack tp{};
+            static constexpr int8_t  kPar[N] = {-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 9, 10, 13};
+            static constexpr uint8_t kDep[N] = { 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4,  4,  5};
+            for (int i = 0; i < N; ++i) { tp.parent[i] = kPar[i]; tp.depth[i] = kDep[i]; tp.tok[i] = 100 + i; }
+
+            uint64_t rng = 987654321ull;
+            std::vector<__nv_bfloat16> h_qkv_raw((size_t)N * kGdnQKVDim);
+            std::vector<__nv_bfloat16> h_conv_w((size_t)kGdnQKVDim * 4);
+            std::vector<__nv_bfloat16> h_conv_st((size_t)3 * kGdnQKVDim);
+            std::vector<float> h_g((size_t)N * kGdnVHeads), h_b((size_t)N * kGdnVHeads);
+            std::vector<float> h_S0((size_t)kGdnVHeads * 128 * 128);
+            for (size_t i = 0; i < h_S0.size(); ++i) h_S0[i] = (rand_uniform01(rng) - 0.5f) * 0.1f;
+            for (size_t i = 0; i < h_qkv_raw.size(); ++i) h_qkv_raw[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+            for (size_t i = 0; i < h_conv_w.size(); ++i) h_conv_w[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 0.5f);
+            for (size_t i = 0; i < h_conv_st.size(); ++i) h_conv_st[i] = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 1.5f);
+            for (size_t i = 0; i < h_g.size(); ++i) {
+                h_g[i] = -0.02f - 0.15f * rand_uniform01(rng);
+                h_b[i] = 0.05f + 0.5f * rand_uniform01(rng);
+            }
+
+            GpuBuf d_qkv_raw, d_qkv_act, d_cw, d_cst, d_g, d_b, d_S, d_O_tree, d_meta;
+            d_qkv_raw.alloc(h_qkv_raw.size() * 2); d_qkv_act.alloc(h_qkv_raw.size() * 2);
+            d_cw.alloc(h_conv_w.size() * 2); d_cst.alloc(h_conv_st.size() * 2);
+            d_g.alloc(h_g.size() * 4); d_b.alloc(h_b.size() * 4);
+            d_S.alloc(h_S0.size() * 4); d_O_tree.alloc((size_t)N * kGdnVDim * 2);
+            d_meta.alloc(sizeof(BatchStepMeta));
+            CUDA_CHECK(cudaMemcpy(d_qkv_raw.ptr, h_qkv_raw.data(), d_qkv_raw.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_cw.ptr,      h_conv_w.data(),  d_cw.bytes,      cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_cst.ptr,     h_conv_st.data(), d_cst.bytes,     cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_g.ptr,       h_g.data(),       d_g.bytes,       cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_b.ptr,       h_b.data(),       d_b.bytes,       cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_S.ptr,       h_S0.data(),      d_S.bytes,       cudaMemcpyHostToDevice));
+
+            BatchStepMeta hm{};
+            hm.is_tree = 1;
+            hm.gdn_S[0][0]    = d_S.as<float>();
+            hm.gdn_conv[0][0] = d_cst.as<__nv_bfloat16>();
+            fill_tree_topology_meta(hm, 0, tp, N);
+            CUDA_CHECK(cudaMemcpy(d_meta.ptr, &hm, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+
+            gdn_test_wy16_tree(d_qkv_raw.as<__nv_bfloat16>(), d_cw.as<__nv_bfloat16>(),
+                               d_g.as<float>(), d_b.as<float>(), d_meta.as<BatchStepMeta>(),
+                               d_qkv_act.as<__nv_bfloat16>(), d_O_tree.as<__nv_bfloat16>(), d_scratch.ptr, N, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> o_tree((size_t)N * kGdnVDim);
+            CUDA_CHECK(cudaMemcpy(o_tree.data(), d_O_tree.ptr, d_O_tree.bytes, cudaMemcpyDeviceToHost));
+
+            // Compare EVERY node's tree output against independent serial linear execution along its root-to-node path!
+            float max_err = 0.0f;
+            static constexpr int kLeaves[] = {7, 8, 11, 12, 14, 15};
+            for (int leaf : kLeaves) {
+                std::vector<int> path;
+                for (int cur = leaf; cur >= 0; cur = (int)kPar[cur]) path.push_back(cur);
+                std::reverse(path.begin(), path.end());
+                const int P = (int)path.size();
+                std::vector<__nv_bfloat16> p_raw((size_t)P * kGdnQKVDim), p_act((size_t)P * kGdnQKVDim);
+                std::vector<float> p_g((size_t)P * kGdnVHeads), p_b((size_t)P * kGdnVHeads);
+                for (int k = 0; k < P; ++k) {
+                    const int nd = path[k];
+                    std::memcpy(p_raw.data() + (size_t)k * kGdnQKVDim, h_qkv_raw.data() + (size_t)nd * kGdnQKVDim, kGdnQKVDim * 2);
+                    std::memcpy(p_g.data()   + (size_t)k * kGdnVHeads, h_g.data()       + (size_t)nd * kGdnVHeads, kGdnVHeads * 4);
+                    std::memcpy(p_b.data()   + (size_t)k * kGdnVHeads, h_b.data()       + (size_t)nd * kGdnVHeads, kGdnVHeads * 4);
+                }
+                // Compute exact CPU conv1d+SiLU for this linear path
+                for (int ch = 0; ch < kGdnQKVDim; ++ch) {
+                    float w0 = __bfloat162float(h_conv_w[(size_t)ch * 4 + 0]);
+                    float w1 = __bfloat162float(h_conv_w[(size_t)ch * 4 + 1]);
+                    float w2 = __bfloat162float(h_conv_w[(size_t)ch * 4 + 2]);
+                    float w3 = __bfloat162float(h_conv_w[(size_t)ch * 4 + 3]);
+                    float s0 = __bfloat162float(h_conv_st[0 * kGdnQKVDim + ch]);
+                    float s1 = __bfloat162float(h_conv_st[1 * kGdnQKVDim + ch]);
+                    float s2 = __bfloat162float(h_conv_st[2 * kGdnQKVDim + ch]);
+                    for (int k = 0; k < P; ++k) {
+                        float x = __bfloat162float(p_raw[(size_t)k * kGdnQKVDim + ch]);
+                        float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+                        float y = acc / (1.0f + std::exp(-acc));
+                        p_act[(size_t)k * kGdnQKVDim + ch] = __float2bfloat16(y);
+                        s0 = s1; s1 = s2; s2 = x;
+                    }
+                }
+                GpuBuf dp_act, dp_g, dp_b, dp_oref, dp_owy;
+                dp_act.alloc(p_act.size() * 2); dp_g.alloc(p_g.size() * 4); dp_b.alloc(p_b.size() * 4);
+                dp_oref.alloc((size_t)P * kGdnVDim * 2); dp_owy.alloc((size_t)P * kGdnVDim * 2);
+                CUDA_CHECK(cudaMemcpy(dp_act.ptr, p_act.data(), dp_act.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dp_g.ptr,   p_g.data(),   dp_g.bytes,   cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dp_b.ptr,   p_b.data(),   dp_b.bytes,   cudaMemcpyHostToDevice));
+                gdn_test_wy8(d_S.as<float>(), dp_act.as<__nv_bfloat16>(), dp_g.as<float>(), dp_b.as<float>(),
+                             dp_oref.as<__nv_bfloat16>(), dp_owy.as<__nv_bfloat16>(), d_scratch.ptr, P, 0);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> o_ref((size_t)P * kGdnVDim);
+                CUDA_CHECK(cudaMemcpy(o_ref.data(), dp_oref.ptr, dp_oref.bytes, cudaMemcpyDeviceToHost));
+                for (int k = 0; k < P; ++k) {
+                    const int nd = path[k];
+                    for (int d = 0; d < kGdnVDim; ++d) {
+                        max_err = std::max(max_err, std::fabs(
+                            __bfloat162float(o_ref[(size_t)k * kGdnVDim + d]) -
+                            __bfloat162float(o_tree[(size_t)nd * kGdnVDim + d])));
+                    }
+                }
+            }
+            if (max_err > 5e-3f) {
+                fprintf(stderr, "FAIL gdn_wy16_tree (N=%d branching): max_out_err=%g\n", N, max_err);
+                cublasDestroy(cb);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] gdn_wy16_tree (N=%d branching, 6 leaf paths) exact vs serial (out_err=%g)!\n", N, max_err);
+        }
         cublasDestroy(cb);
     }
 
@@ -3700,6 +4470,294 @@ bool Engine::run_kernel_selftests() {
                     return false;
                 }
                 fprintf(stderr, "  [PASS] qsa_small_sharedkv (%s, pos0=%d) exact vs FP32 ref (max_err=%g)!\n", sc.tag, sc.pos0, me);
+            }
+
+            // 5d) DDTree QSA full pipeline (prep + idx_score + topk + union + split1/split2) vs baseline linear smallt_batch!
+            {
+                constexpr int blk = 8, max_ctx = 2600;
+                uint64_t rng_t = 31415926ull;
+                std::vector<__nv_bfloat16> h_qg((size_t)blk * kQsaQGateDim), h_ki((size_t)blk * kQsaKVDim),
+                                           h_vi((size_t)blk * kQsaKVDim), h_iqk((size_t)blk * kIdxProjDim);
+                std::vector<__nv_bfloat16> h_wn256(256), h_wn128(128);
+                std::vector<__nv_bfloat16> h_ikc((size_t)(max_ctx / 4) * 128), h_ikt((size_t)4 * 128);
+                std::vector<uint8_t> h_kfp((size_t)max_ctx * 2 * 256), h_vfp((size_t)max_ctx * 2 * 256);
+                std::vector<__half>  h_ksc((size_t)max_ctx * 2), h_vsc((size_t)max_ctx * 2);
+                for (auto& v : h_qg)    v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                for (auto& v : h_ki)    v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                for (auto& v : h_vi)    v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                for (auto& v : h_iqk)   v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                for (auto& v : h_wn256) v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 0.2f);
+                for (auto& v : h_wn128) v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 0.2f);
+                for (auto& v : h_ikc)   v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 1.5f);
+                for (auto& v : h_ikt)   v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 1.5f);
+                for (size_t i = 0; i < h_kfp.size(); ++i) { h_kfp[i] = fp8_c[splitmix64_next(rng_t) % 5]; h_vfp[i] = fp8_c[splitmix64_next(rng_t) % 5]; }
+                for (size_t i = 0; i < h_ksc.size(); ++i) { h_ksc[i] = __float2half(0.25f + 0.1f * (i % 5)); h_vsc[i] = __float2half(0.5f); }
+
+                GpuBuf d_qgt, d_kit, d_vit, d_iqkt, d_wn256, d_wn128;
+                GpuBuf d_kfp1, d_vfp1, d_ksc1, d_vsc1, d_ikc1, d_ikt1, d_ikvr1;
+                GpuBuf d_kfp2, d_vfp2, d_ksc2, d_vsc2, d_ikc2, d_ikt2;
+                GpuBuf d_tk_kfp, d_tk_vfp, d_tk_ksc, d_tk_vsc, d_tk_ikc, d_tk_ikr;
+                GpuBuf d_tkl, d_tkt, d_ol, d_ot, d_ml, d_mt;
+                d_qgt.alloc(h_qg.size()*2); d_kit.alloc(h_ki.size()*2); d_vit.alloc(h_vi.size()*2); d_iqkt.alloc(h_iqk.size()*2);
+                d_wn256.alloc(256*2); d_wn128.alloc(128*2);
+                d_kfp1.alloc(h_kfp.size()); d_vfp1.alloc(h_vfp.size()); d_ksc1.alloc(h_ksc.size()*2); d_vsc1.alloc(h_vsc.size()*2);
+                d_ikc1.alloc(h_ikc.size()*2); d_ikt1.alloc(h_ikt.size()*2); d_ikvr1.alloc(blk*128*2);
+                d_kfp2.alloc(h_kfp.size()); d_vfp2.alloc(h_vfp.size()); d_ksc2.alloc(h_ksc.size()*2); d_vsc2.alloc(h_vsc.size()*2);
+                d_ikc2.alloc(h_ikc.size()*2); d_ikt2.alloc(h_ikt.size()*2);
+                d_tk_kfp.alloc(16*2*256); d_tk_vfp.alloc(16*2*256); d_tk_ksc.alloc(16*2*2); d_tk_vsc.alloc(16*2*2);
+                d_tk_ikc.alloc(16*2*128*2); d_tk_ikr.alloc(16*128*2);
+                d_tkl.alloc(blk*kIdxTopBlocks*4); d_tkt.alloc(blk*kIdxTopBlocks*4);
+                d_ol.alloc(blk*kQsaQDim*2); d_ot.alloc(blk*kQsaQDim*2);
+                d_ml.alloc(sizeof(BatchStepMeta)); d_mt.alloc(sizeof(BatchStepMeta));
+                CUDA_CHECK(cudaMemcpy(d_qgt.ptr, h_qg.data(), d_qgt.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_kit.ptr, h_ki.data(), d_kit.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_vit.ptr, h_vi.data(), d_vit.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_iqkt.ptr, h_iqk.data(), d_iqkt.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_wn256.ptr, h_wn256.data(), d_wn256.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_wn128.ptr, h_wn128.data(), d_wn128.bytes, cudaMemcpyHostToDevice));
+
+                DfTreePack tp8{};
+                for (int i = 0; i < blk; ++i) { tp8.parent[i] = (int8_t)(i - 1); tp8.depth[i] = (uint8_t)i; }
+
+                for (int p0 : {37, 2049, 2500, 2501}) {
+                    CUDA_CHECK(cudaMemcpy(d_kfp1.ptr, h_kfp.data(), d_kfp1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vfp1.ptr, h_vfp.data(), d_vfp1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ksc1.ptr, h_ksc.data(), d_ksc1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vsc1.ptr, h_vsc.data(), d_vsc1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ikc1.ptr, h_ikc.data(), d_ikc1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ikt1.ptr, h_ikt.data(), d_ikt1.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_kfp2.ptr, h_kfp.data(), d_kfp2.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vfp2.ptr, h_vfp.data(), d_vfp2.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ksc2.ptr, h_ksc.data(), d_ksc2.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vsc2.ptr, h_vsc.data(), d_vsc2.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ikc2.ptr, h_ikc.data(), d_ikc2.bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ikt2.ptr, h_ikt.data(), d_ikt2.bytes, cudaMemcpyHostToDevice));
+
+                    BatchStepMeta hml{}, hmt{};
+                    hml.pos_start[0] = p0; hml.is_tree = 0;
+                    hml.qsa_cache[0][0].kv_dtype = KvDType::FP8; hml.qsa_cache[0][0].max_ctx = max_ctx;
+                    hml.qsa_cache[0][0].k_fp8 = d_kfp1.as<uint8_t>(); hml.qsa_cache[0][0].v_fp8 = d_vfp1.as<uint8_t>();
+                    hml.qsa_cache[0][0].k_scale = d_ksc1.as<__half>(); hml.qsa_cache[0][0].v_scale = d_vsc1.as<__half>();
+                    hml.qsa_cache[0][0].idx_k_comp = d_ikc1.as<__nv_bfloat16>();
+                    hml.qsa_cache[0][0].idx_k_tail = d_ikt1.as<__nv_bfloat16>();
+                    hml.qsa_cache[0][0].idx_k_verify_raw = d_ikvr1.as<__nv_bfloat16>();
+
+                    hmt.pos_start[0] = p0; hmt.is_tree = 1;
+                    fill_tree_topology_meta(hmt, 0, tp8, blk);
+                    hmt.qsa_cache[0][0].kv_dtype = KvDType::FP8; hmt.qsa_cache[0][0].max_ctx = max_ctx;
+                    hmt.qsa_cache[0][0].k_fp8 = d_kfp2.as<uint8_t>(); hmt.qsa_cache[0][0].v_fp8 = d_vfp2.as<uint8_t>();
+                    hmt.qsa_cache[0][0].k_scale = d_ksc2.as<__half>(); hmt.qsa_cache[0][0].v_scale = d_vsc2.as<__half>();
+                    hmt.qsa_cache[0][0].idx_k_comp = d_ikc2.as<__nv_bfloat16>();
+                    hmt.qsa_cache[0][0].idx_k_tail = d_ikt2.as<__nv_bfloat16>();
+                    hmt.qsa_tree_kv[0].k_fp8 = d_tk_kfp.as<uint8_t>(); hmt.qsa_tree_kv[0].v_fp8 = d_tk_vfp.as<uint8_t>();
+                    hmt.qsa_tree_kv[0].k_scale = d_tk_ksc.as<__half>(); hmt.qsa_tree_kv[0].v_scale = d_tk_vsc.as<__half>();
+                    hmt.qsa_tree_kv[0].idx_k_comp = d_tk_ikc.as<__nv_bfloat16>();
+                    hmt.qsa_tree_kv[0].idx_k_raw  = d_tk_ikr.as<__nv_bfloat16>();
+                    CUDA_CHECK(cudaMemcpy(d_ml.ptr, &hml, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_mt.ptr, &hmt, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+
+                    qsa_test_tree_vs_linear_compare(
+                        d_qgt.as<__nv_bfloat16>(), d_kit.as<__nv_bfloat16>(), d_vit.as<__nv_bfloat16>(), d_iqkt.as<__nv_bfloat16>(),
+                        d_wn256.as<__nv_bfloat16>(), d_wn256.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(),
+                        d_ml.as<BatchStepMeta>(), d_mt.as<BatchStepMeta>(), d_scratch.ptr,
+                        d_tkl.as<int32_t>(), d_tkt.as<int32_t>(), d_so.as<float>(), d_sml.as<float>(),
+                        d_ol.as<__nv_bfloat16>(), d_ot.as<__nv_bfloat16>(), blk, 0);
+
+                    std::vector<__nv_bfloat16> hl(blk*kQsaQDim), ht(blk*kQsaQDim);
+                    std::vector<int32_t> tkl(blk*kIdxTopBlocks), tkt(blk*kIdxTopBlocks);
+                    CUDA_CHECK(cudaMemcpy(hl.data(), d_ol.ptr, d_ol.bytes, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(ht.data(), d_ot.ptr, d_ot.bytes, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(tkl.data(), d_tkl.ptr, d_tkl.bytes, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(tkt.data(), d_tkt.ptr, d_tkt.bytes, cudaMemcpyDeviceToHost));
+                    float max_e = 0.0f;
+                    int tk_diff = 0;
+                    for (int t = 0; t < blk; ++t) {
+                        float et = 0.0f;
+                        for (int d = 0; d < kQsaQDim; ++d)
+                            et = std::max(et, std::fabs(__bfloat162float(hl[(size_t)t*kQsaQDim+d]) - __bfloat162float(ht[(size_t)t*kQsaQDim+d])));
+                        max_e = std::max(max_e, et);
+                        int td = 0;
+                        if (((p0 + t + 1) >> 2) > kIdxTopBlocks) {
+                            std::vector<int32_t> a(tkl.begin()+t*512, tkl.begin()+(t+1)*512);
+                            std::vector<int32_t> b(tkt.begin()+t*512, tkt.begin()+(t+1)*512);
+                            std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+                            for (int i = 0; i < 512; ++i) if (a[i] != b[i]) ++td;
+                            tk_diff += td;
+                        }
+                        if (et > 1e-2f || td > 0) {
+                            fprintf(stderr, "    [qsa_tree_diag pos0=%d t=%d] max_err=%g topk_diff=%d/512\n", p0, t, et, td);
+                        }
+                    }
+                    if (max_e > 1.5e-2f) {
+                        fprintf(stderr, "FAIL qsa_tree_vs_linear (pos0=%d): max_err=%g tk_diff=%d\n", p0, max_e, tk_diff);
+                        cublasDestroy(cb);
+                        return false;
+                    }
+                    fprintf(stderr, "  [PASS] qsa_tree_vs_linear (pos0=%4d, blk=8) exact (max_err=%g, tk_diff=%d)!\n", p0, max_e, tk_diff);
+                }
+
+                // 5e) N=16 Branching Tree (qblk=0 AND qblk=1, nodes 0..15!) + qsa_commit_tree_batch_meta exactness (dense & sparse)!
+                {
+                    constexpr int N16 = 16;
+                    static constexpr int8_t  kP16[N16] = {-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 9, 10, 13};
+                    static constexpr uint8_t kD16[N16] = { 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4,  4,  5};
+                    static constexpr int kLeaves16[] = {7, 8, 11, 12, 14, 15};
+                    DfTreePack tp16{};
+                    for (int i = 0; i < N16; ++i) { tp16.parent[i] = kP16[i]; tp16.depth[i] = kD16[i]; }
+
+                    std::vector<__nv_bfloat16> h_qg16((size_t)N16 * kQsaQGateDim), h_ki16((size_t)N16 * kQsaKVDim),
+                                               h_vi16((size_t)N16 * kQsaKVDim), h_iqk16((size_t)N16 * kIdxProjDim);
+                    for (auto& v : h_qg16)  v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                    for (auto& v : h_ki16)  v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                    for (auto& v : h_vi16)  v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+                    for (auto& v : h_iqk16) v = __float2bfloat16((rand_uniform01(rng_t) - 0.5f) * 2.0f);
+
+                    GpuBuf d_qg16, d_ki16, d_vi16, d_iqk16, d_tk16, d_so16, d_sml16, d_ot16;
+                    d_qg16.alloc(h_qg16.size()*2); d_ki16.alloc(h_ki16.size()*2);
+                    d_vi16.alloc(h_vi16.size()*2); d_iqk16.alloc(h_iqk16.size()*2);
+                    d_tk16.alloc(N16*kIdxTopBlocks*4);
+                    d_so16.alloc((size_t)N16 * kQsaQHeads * kQsaSplits * kQsaHeadDim * 4);
+                    d_sml16.alloc((size_t)N16 * kQsaQHeads * kQsaSplits * 2 * 4);
+                    d_ot16.alloc((size_t)N16 * kQsaQDim * 2);
+                    CUDA_CHECK(cudaMemcpy(d_qg16.ptr,  h_qg16.data(),  d_qg16.bytes,  cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ki16.ptr,  h_ki16.data(),  d_ki16.bytes,  cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vi16.ptr,  h_vi16.data(),  d_vi16.bytes,  cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_iqk16.ptr, h_iqk16.data(), d_iqk16.bytes, cudaMemcpyHostToDevice));
+
+                    for (int p0 : {37, 2501}) {
+                        CUDA_CHECK(cudaMemcpy(d_kfp2.ptr, h_kfp.data(), d_kfp2.bytes, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_vfp2.ptr, h_vfp.data(), d_vfp2.bytes, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_ksc2.ptr, h_ksc.data(), d_ksc2.bytes, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_vsc2.ptr, h_vsc.data(), d_vsc2.bytes, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_ikc2.ptr, h_ikc.data(), d_ikc2.bytes, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_ikt2.ptr, h_ikt.data(), d_ikt2.bytes, cudaMemcpyHostToDevice));
+
+                        BatchStepMeta hmt{};
+                        hmt.pos_start[0] = p0; hmt.is_tree = 1;
+                        fill_tree_topology_meta(hmt, 0, tp16, N16);
+                        hmt.qsa_cache[0][0].kv_dtype = KvDType::FP8; hmt.qsa_cache[0][0].max_ctx = max_ctx;
+                        hmt.qsa_cache[0][0].k_fp8 = d_kfp2.as<uint8_t>(); hmt.qsa_cache[0][0].v_fp8 = d_vfp2.as<uint8_t>();
+                        hmt.qsa_cache[0][0].k_scale = d_ksc2.as<__half>(); hmt.qsa_cache[0][0].v_scale = d_vsc2.as<__half>();
+                        hmt.qsa_cache[0][0].idx_k_comp = d_ikc2.as<__nv_bfloat16>();
+                        hmt.qsa_cache[0][0].idx_k_tail = d_ikt2.as<__nv_bfloat16>();
+                        hmt.qsa_tree_kv[0].k_fp8 = d_tk_kfp.as<uint8_t>(); hmt.qsa_tree_kv[0].v_fp8 = d_tk_vfp.as<uint8_t>();
+                        hmt.qsa_tree_kv[0].k_scale = d_tk_ksc.as<__half>(); hmt.qsa_tree_kv[0].v_scale = d_tk_vsc.as<__half>();
+                        hmt.qsa_tree_kv[0].idx_k_comp = d_tk_ikc.as<__nv_bfloat16>();
+                        hmt.qsa_tree_kv[0].idx_k_raw  = d_tk_ikr.as<__nv_bfloat16>();
+                        CUDA_CHECK(cudaMemcpy(d_mt.ptr, &hmt, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+
+                        qsa_test_tree_only_run(
+                            d_qg16.as<__nv_bfloat16>(), d_ki16.as<__nv_bfloat16>(), d_vi16.as<__nv_bfloat16>(), d_iqk16.as<__nv_bfloat16>(),
+                            d_wn256.as<__nv_bfloat16>(), d_wn256.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(),
+                            d_mt.as<BatchStepMeta>(), d_scratch.ptr, d_tk16.as<int32_t>(),
+                            d_so16.as<float>(), d_sml16.as<float>(), d_ot16.as<__nv_bfloat16>(), N16, 0);
+
+                        std::vector<__nv_bfloat16> h_ot16((size_t)N16 * kQsaQDim);
+                        CUDA_CHECK(cudaMemcpy(h_ot16.data(), d_ot16.ptr, d_ot16.bytes, cudaMemcpyDeviceToHost));
+
+                        // Compare EVERY leaf path (all 16 nodes!) against independent linear execution along that path!
+                        float max_b16 = 0.0f;
+                        for (int leaf : kLeaves16) {
+                            std::vector<int> path;
+                            for (int cur = leaf; cur >= 0; cur = (int)kP16[cur]) path.push_back(cur);
+                            std::reverse(path.begin(), path.end());
+                            const int P = (int)path.size();
+                            std::vector<__nv_bfloat16> pqg((size_t)P*kQsaQGateDim), pki((size_t)P*kQsaKVDim),
+                                                       pvi((size_t)P*kQsaKVDim), piqk((size_t)P*kIdxProjDim);
+                            for (int k = 0; k < P; ++k) {
+                                const int nd = path[k];
+                                std::memcpy(pqg.data()  + (size_t)k*kQsaQGateDim, h_qg16.data()  + (size_t)nd*kQsaQGateDim, kQsaQGateDim*2);
+                                std::memcpy(pki.data()  + (size_t)k*kQsaKVDim,    h_ki16.data()  + (size_t)nd*kQsaKVDim,    kQsaKVDim*2);
+                                std::memcpy(pvi.data()  + (size_t)k*kQsaKVDim,    h_vi16.data()  + (size_t)nd*kQsaKVDim,    kQsaKVDim*2);
+                                std::memcpy(piqk.data() + (size_t)k*kIdxProjDim,  h_iqk16.data() + (size_t)nd*kIdxProjDim,  kIdxProjDim*2);
+                            }
+                            CUDA_CHECK(cudaMemcpy(d_kfp1.ptr, h_kfp.data(), d_kfp1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_vfp1.ptr, h_vfp.data(), d_vfp1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_ksc1.ptr, h_ksc.data(), d_ksc1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_vsc1.ptr, h_vsc.data(), d_vsc1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_ikc1.ptr, h_ikc.data(), d_ikc1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_ikt1.ptr, h_ikt.data(), d_ikt1.bytes, cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_qgt.ptr,  pqg.data(),  pqg.size()*2,  cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_kit.ptr,  pki.data(),  pki.size()*2,  cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_vit.ptr,  pvi.data(),  pvi.size()*2,  cudaMemcpyHostToDevice));
+                            CUDA_CHECK(cudaMemcpy(d_iqkt.ptr, piqk.data(), piqk.size()*2, cudaMemcpyHostToDevice));
+                            BatchStepMeta hml{};
+                            hml.pos_start[0] = p0; hml.is_tree = 0;
+                            hml.qsa_cache[0][0].kv_dtype = KvDType::FP8; hml.qsa_cache[0][0].max_ctx = max_ctx;
+                            hml.qsa_cache[0][0].k_fp8 = d_kfp1.as<uint8_t>(); hml.qsa_cache[0][0].v_fp8 = d_vfp1.as<uint8_t>();
+                            hml.qsa_cache[0][0].k_scale = d_ksc1.as<__half>(); hml.qsa_cache[0][0].v_scale = d_vsc1.as<__half>();
+                            hml.qsa_cache[0][0].idx_k_comp = d_ikc1.as<__nv_bfloat16>();
+                            hml.qsa_cache[0][0].idx_k_tail = d_ikt1.as<__nv_bfloat16>();
+                            hml.qsa_cache[0][0].idx_k_verify_raw = d_ikvr1.as<__nv_bfloat16>();
+                            CUDA_CHECK(cudaMemcpy(d_ml.ptr, &hml, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+
+                            qsa_test_linear_only_run(
+                                d_qgt.as<__nv_bfloat16>(), d_kit.as<__nv_bfloat16>(), d_vit.as<__nv_bfloat16>(), d_iqkt.as<__nv_bfloat16>(),
+                                d_wn256.as<__nv_bfloat16>(), d_wn256.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(), d_wn128.as<__nv_bfloat16>(),
+                                d_ml.as<BatchStepMeta>(), d_scratch.ptr,
+                                d_tkl.as<int32_t>(), d_so.as<float>(), d_sml.as<float>(),
+                                d_ol.as<__nv_bfloat16>(), P, 0);
+                            std::vector<__nv_bfloat16> hl_p((size_t)P * kQsaQDim);
+                            CUDA_CHECK(cudaMemcpy(hl_p.data(), d_ol.ptr, hl_p.size()*2, cudaMemcpyDeviceToHost));
+                            for (int k = 0; k < P; ++k) {
+                                const int nd = path[k];
+                                for (int d = 0; d < kQsaQDim; ++d) {
+                                    max_b16 = std::max(max_b16, std::fabs(
+                                        __bfloat162float(hl_p[(size_t)k*kQsaQDim + d]) -
+                                        __bfloat162float(h_ot16[(size_t)nd*kQsaQDim + d])));
+                                }
+                            }
+                            // For leaf 15 (path len 6), also verify qsa_commit_tree_batch_meta == linear cache + commit_tail BIT-EXACT!
+                            if (leaf == 15) {
+                                hmt.n_commit[0] = P;
+                                for (int k = 0; k < P; ++k) hmt.commit_path[0][k] = (uint8_t)path[k];
+                                CUDA_CHECK(cudaMemcpy(d_mt.ptr, &hmt, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+                                qsa_commit_tree_batch_meta(d_mt.as<BatchStepMeta>(), d_wn128.as<__nv_bfloat16>(), 0, 1, N16, 0);
+                                hml.n_commit[0] = P;
+                                CUDA_CHECK(cudaMemcpy(d_ml.ptr, &hml, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+                                qsa_commit_tail_batch_meta(d_ml.as<BatchStepMeta>(), 0, 1, 0);
+                                CUDA_CHECK(cudaDeviceSynchronize());
+                                std::vector<uint8_t> k1(h_kfp.size()), k2(h_kfp.size()), v1(h_vfp.size()), v2(h_vfp.size());
+                                std::vector<__nv_bfloat16> c1(h_ikc.size()), c2(h_ikc.size()), t1(h_ikt.size()), t2(h_ikt.size());
+                                CUDA_CHECK(cudaMemcpy(k1.data(), d_kfp1.ptr, k1.size(), cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(k2.data(), d_kfp2.ptr, k2.size(), cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(v1.data(), d_vfp1.ptr, v1.size(), cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(v2.data(), d_vfp2.ptr, v2.size(), cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(c1.data(), d_ikc1.ptr, c1.size()*2, cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(c2.data(), d_ikc2.ptr, c2.size()*2, cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(t1.data(), d_ikt1.ptr, t1.size()*2, cudaMemcpyDeviceToHost));
+                                CUDA_CHECK(cudaMemcpy(t2.data(), d_ikt2.ptr, t2.size()*2, cudaMemcpyDeviceToHost));
+                                int bad = 0;
+                                for (int k = 0; k < P; ++k) {
+                                    for (int j = 0; j < 2*256; ++j) {
+                                        size_t off = (size_t)(p0 + k) * 512 + j;
+                                        if (k1[off] != k2[off] || v1[off] != v2[off]) ++bad;
+                                    }
+                                }
+                                const int g_end = (p0 + P) >> 2;
+                                for (int g = (p0 >> 2); g < g_end; ++g) {
+                                    for (int j = 0; j < 128; ++j) {
+                                        if (c1[(size_t)g*128+j] != c2[(size_t)g*128+j]) ++bad;
+                                    }
+                                }
+                                const int tl = (p0 + P) & 3;
+                                for (int i = 0; i < tl * 128; ++i) if (t1[i] != t2[i]) ++bad;
+                                if (bad > 0) {
+                                    fprintf(stderr, "FAIL qsa_commit_tree (pos0=%d): %d byte/bf16 mismatches!\n", p0, bad);
+                                    cublasDestroy(cb);
+                                    return false;
+                                }
+                            }
+                        }
+                        if (max_b16 > 1.5e-2f) {
+                            fprintf(stderr, "FAIL qsa_tree_branch16 (pos0=%d, qblk=0..1): max_err=%g\n", p0, max_b16);
+                            cublasDestroy(cb);
+                            return false;
+                        }
+                        fprintf(stderr, "  [PASS] qsa_tree_branch16 + commit (pos0=%4d, N=16, 6 leaves, qblk=0..1) exact (max_err=%g, commit=0-bit-diff)!\n",
+                                p0, max_b16);
+                    }
+                }
             }
         }
 
@@ -5966,6 +7024,314 @@ bool Engine::run_prefix_cache_selftest() {
 
     clear_all_prefix_caches();
     return true;
+}
+
+bool Engine::run_ddtree_audit(const std::vector<int32_t>& prompt_ids) {
+    fprintf(stderr, "\n[ddtree-audit] Auditing DDTree verify + commit exactness on prompt len=%zu (max_slots=%d, dense=%s)...\n",
+            prompt_ids.size(), cfg_.max_slots, cfg_.dense_dtype == DenseDType::FP8 ? "fp8" : "bf16");
+    constexpr int N_FULL = 16;
+    static constexpr int8_t  kPar[N_FULL] = {-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 9, 10, 13};
+    static constexpr uint8_t kDep[N_FULL] = { 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4,  4,  5};
+
+    auto prefill_slot = [&](int sid) -> int32_t {
+        SlotState& sl = slots_[sid];
+        sl.reset(stream_main_);
+        const int L = (int)prompt_ids.size();
+        for (int off = 0; off < L; ) {
+            int ch = std::min((off == 0) ? 2048 : kMaxChunk, L - off);
+            bool last = (off + ch == L);
+            forward_target(sl, prompt_ids.data() + off, ch, off, true, false, last, true);
+            update_prev_tokens(sl.prev_tokens, prompt_ids.data() + off, ch);
+            off += ch;
+        }
+        sl.seq_len = L;
+        std::vector<float> lg(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(lg.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        int32_t best = 0;
+        for (int i = 1; i < kVocab; ++i) if (lg[i] > lg[best]) best = i;
+        sl.pending_token = best;
+        return best;
+    };
+
+    auto logit_diff_info = [&](const float* ref, const float* got, float& max_d, int32_t& ref_am, int32_t& got_am, float& ref_gap) {
+        max_d = 0.0f;
+        ref_am = 0; got_am = 0;
+        float r1 = -1e30f, r2 = -1e30f, g1 = -1e30f;
+        for (int i = 0; i < kVocab; ++i) {
+            float d = std::fabs(ref[i] - got[i]);
+            if (d > max_d) max_d = d;
+            if (ref[i] > r1) { r2 = r1; r1 = ref[i]; ref_am = i; }
+            else if (ref[i] > r2) { r2 = ref[i]; }
+            if (got[i] > g1) { g1 = got[i]; got_am = i; }
+        }
+        ref_gap = r1 - r2;
+    };
+
+    const int32_t first_tok = prefill_slot(0);
+    DfTreePack tp{};
+    tp.tok[0] = first_tok;
+    for (int i = 0; i < N_FULL; ++i) {
+        tp.parent[i] = kPar[i];
+        tp.depth[i]  = kDep[i];
+        if (i > 0) tp.tok[i] = 500 + i * 37;
+    }
+
+    // 1) Compute exact serial T=1 reference logits for EVERY node 0..15 AND post-commit next token!
+    std::vector<std::vector<float>> ref_logits(N_FULL);
+    std::vector<float> ref_post_commit;
+    static constexpr int kLeaves[] = {7, 8, 11, 12, 14, 15};
+    const int32_t post_tok = 999;
+    for (int leaf : kLeaves) {
+        std::vector<int> path;
+        for (int cur = leaf; cur >= 0; cur = (int)kPar[cur]) path.push_back(cur);
+        std::reverse(path.begin(), path.end());
+        prefill_slot(0);
+        SlotState& sl = slots_[0];
+        for (int nd : path) {
+            int32_t t = tp.tok[nd];
+            forward_target(sl, &t, 1, sl.seq_len, /*update_state=*/true, false, /*compute_logits=*/true, true);
+            update_prev_tokens(sl.prev_tokens, &t, 1);
+            sl.seq_len += 1;
+            if (ref_logits[nd].empty()) {
+                ref_logits[nd].resize(kVocab);
+                CUDA_CHECK(cudaMemcpyAsync(ref_logits[nd].data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                           cudaMemcpyDeviceToHost, stream_main_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            }
+        }
+        if (leaf == 15) {
+            forward_target(sl, &post_tok, 1, sl.seq_len, true, false, true, true);
+            ref_post_commit.resize(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(ref_post_commit.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        }
+    }
+
+    bool all_ok = true;
+    // 1b) Control A: Compare BASELINE LINEAR (blk=6, is_tree=false) vs SERIAL T=1 AND vs TREE LINEAR (tree_N=6, parent=i-1)!
+    {
+        static constexpr int kPath6[6] = {0, 1, 4, 9, 13, 15};
+        int32_t lin_toks[6];
+        DfTreePack tp_lin{};
+        for (int k = 0; k < 6; ++k) {
+            lin_toks[k] = tp.tok[kPath6[k]];
+            tp_lin.tok[k]    = lin_toks[k];
+            tp_lin.parent[k] = (int8_t)(k - 1);
+            tp_lin.depth[k]  = (uint8_t)k;
+        }
+        int sid0 = 0;
+
+        // Baseline linear verify (blk=6) + commit + post-commit T=1
+        prefill_slot(0);
+        const int pos0 = slots_[0].seq_len;
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, false, 0);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0] = 1;
+        h_batch_meta_->max_top_k = 1;
+        launch_target_batch_graph(1, &sid0, lin_toks, 6, /*update_state=*/false, true);
+        std::vector<float> base_lin((size_t)6 * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(base_lin.data(), ws_logits_f32_.ptr, base_lin.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        int nc = 6;
+        commit_verify_states_batch_meta(1, &sid0, &pos0, &nc, 6, stream_commit_, false, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+        update_prev_tokens(slots_[0].prev_tokens, lin_toks, nc);
+        slots_[0].seq_len += nc;
+        forward_target(slots_[0], &post_tok, 1, slots_[0].seq_len, true, false, true, true);
+        std::vector<float> base_post(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(base_post.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+        // Tree linear verify (tree_N=6, linear chain) + commit + post-commit T=1
+        prefill_slot(0);
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, true, 6);
+        fill_tree_topology_meta(*h_batch_meta_, 0, tp_lin, 6);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0] = 1;
+        h_batch_meta_->max_top_k = 1;
+        launch_target_tree_batch_graph(1, &sid0, tp_lin.tok, 6, true);
+        std::vector<float> tree_lin((size_t)6 * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(tree_lin.data(), ws_logits_f32_.ptr, tree_lin.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        uint8_t cpath_lin[1][kDfBlock] = {{0, 1, 2, 3, 4, 5, 0, 0}};
+        commit_verify_states_batch_meta(1, &sid0, &pos0, &nc, 6, stream_commit_, true, cpath_lin);
+        CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+        update_prev_tokens(slots_[0].prev_tokens, lin_toks, nc);
+        slots_[0].seq_len += nc;
+        forward_target(slots_[0], &post_tok, 1, slots_[0].seq_len, true, false, true, true);
+        std::vector<float> tree_post(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(tree_post.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+        fprintf(stderr, "  [CONTROL] BASELINE_LINEAR_6 vs SERIAL_T1  |  TREE_LINEAR_6 vs BASELINE_LINEAR_6:\n");
+        for (int k = 0; k < 6; ++k) {
+            float d_bt = 0, g1 = 0, d_tb = 0, g2 = 0; int32_t a1=0,a2=0,a3=0,a4=0;
+            logit_diff_info(ref_logits[kPath6[k]].data(), base_lin.data() + (size_t)k * kVocab, d_bt, a1, a2, g1);
+            logit_diff_info(base_lin.data() + (size_t)k * kVocab, tree_lin.data() + (size_t)k * kVocab, d_tb, a3, a4, g2);
+            fprintf(stderr, "    step %d (node %2d): base_vs_T1=%.5f (am %d vs %d) | TREE_vs_BASE=%.5f (am %d vs %d)\n",
+                    k, kPath6[k], d_bt, a1, a2, d_tb, a3, a4);
+        }
+        float dp_bt = 0, dp_tb = 0, g1 = 0, g2 = 0; int32_t a1=0,a2=0,a3=0,a4=0;
+        logit_diff_info(ref_post_commit.data(), base_post.data(), dp_bt, a1, a2, g1);
+        logit_diff_info(base_post.data(), tree_post.data(), dp_tb, a3, a4, g2);
+        fprintf(stderr, "    POST-COMMIT:      base_vs_T1=%.5f (am %d vs %d) | TREE_vs_BASE=%.5f (am %d vs %d)\n",
+                dp_bt, a1, a2, dp_tb, a3, a4);
+
+        // Control B: Compare BASELINE_LINEAR_8 (is_tree=false, blk=8) on tp.tok[0..7] vs TREE_BRANCH_8 on node 0!
+        // AND compare TREE_BRANCH_8 vs TREE_LINEAR_6 layer-by-layer (nodes 0, 1, 4) to find EXACT diverging layer!
+        prefill_slot(0);
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, false, 0);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0] = 1;
+        h_batch_meta_->max_top_k = 1;
+        launch_target_batch_graph(1, &sid0, tp.tok, 8, /*update_state=*/false, true);
+        std::vector<float> base8_n0(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(base8_n0.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        float d_b8_t1 = 0, d_b8_b6 = 0, g3 = 0, g4 = 0; int32_t b1=0,b2=0,b3=0,b4=0;
+        logit_diff_info(ref_logits[0].data(), base8_n0.data(), d_b8_t1, b1, b2, g3);
+        logit_diff_info(base_lin.data(), base8_n0.data(), d_b8_b6, b3, b4, g4);
+        fprintf(stderr, "  [CONTROL B] BASELINE_LINEAR_8(node 0) vs SERIAL_T1=%.5f (am %d vs %d) | vs BASELINE_LINEAR_6=%.5f\n",
+                d_b8_t1, b1, b2, d_b8_b6);
+
+        // Control C: Compare TREE_BRANCH_8 (node 0) vs BASELINE_LINEAR_8 (node 0) directly!
+        prefill_slot(0);
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, true, 8);
+        fill_tree_topology_meta(*h_batch_meta_, 0, tp, 8);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0] = 1;
+        h_batch_meta_->max_top_k = 1;
+        launch_target_tree_batch_graph(1, &sid0, tp.tok, 8, true);
+        std::vector<float> tr8_n0(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(tr8_n0.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        float d_t8_b8 = 0, g5 = 0; int32_t c1=0,c2=0;
+        logit_diff_info(base8_n0.data(), tr8_n0.data(), d_t8_b8, c1, c2, g5);
+        fprintf(stderr, "  [CONTROL C] TREE_BRANCH_8(node 0) vs BASELINE_LINEAR_8(node 0) = %.5f (am %d vs %d)\n",
+                d_t8_b8, c1, c2);
+
+        // Control D: Compare TREE_LINEAR_8 (parent=i-1, tok=tp.tok[0..7]) vs BASELINE_LINEAR_8 on ALL 8 nodes
+        // ON THE EXACT SAME PREFILLED SLOT (run read-only TREE_LINEAR_8 FIRST, then BASELINE_LINEAR_8 without re-prefill!)
+        DfTreePack tp_lin8{};
+        for (int k = 0; k < 8; ++k) { tp_lin8.tok[k] = tp.tok[k]; tp_lin8.parent[k] = (int8_t)(k - 1); tp_lin8.depth[k] = (uint8_t)k; }
+        prefill_slot(0);
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, true, 8);
+        fill_tree_topology_meta(*h_batch_meta_, 0, tp_lin8, 8);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f; h_batch_meta_->greedy[0] = 1; h_batch_meta_->max_top_k = 1;
+        launch_target_tree_batch_graph(1, &sid0, tp_lin8.tok, 8, true);
+        std::vector<float> trlin8_all((size_t)8 * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(trlin8_all.data(), ws_logits_f32_.ptr, trlin8_all.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        // Now run BASELINE_LINEAR_8 on the EXACT same untouched slot 0!
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, false, 0);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f; h_batch_meta_->greedy[0] = 1; h_batch_meta_->max_top_k = 1;
+        launch_target_batch_graph(1, &sid0, tp.tok, 8, false, true);
+        std::vector<float> base8_all((size_t)8 * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(base8_all.data(), ws_logits_f32_.ptr, base8_all.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        fprintf(stderr, "  [CONTROL D] TREE_LINEAR_8 vs BASELINE_LINEAR_8 (SAME slot, ZERO re-prefill, identical M=8):\n");
+        for (int k = 0; k < 8; ++k) {
+            float dk = 0, gk = 0; int32_t x1=0, x2=0;
+            logit_diff_info(base8_all.data() + (size_t)k * kVocab, trlin8_all.data() + (size_t)k * kVocab, dk, x1, x2, gk);
+            fprintf(stderr, "    k=%d: max_d=%.5f (am %d vs %d)\n", k, dk, x1, x2);
+        }
+    }
+
+    // 2) Audit B=1 for tree_N in {8, 10, 12, 16} (verify + commit!)
+    for (int tree_N : {8, 10, 12, 16}) {
+        prefill_slot(0);
+        int sid0 = 0;
+        const int pos0 = slots_[0].seq_len;
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, true, tree_N);
+        fill_tree_topology_meta(*h_batch_meta_, 0, tp, tree_N);
+        h_batch_meta_->pos_start[0] = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0] = 1;
+        h_batch_meta_->max_top_k = 1;
+        launch_target_tree_batch_graph(1, &sid0, tp.tok, tree_N, true);
+        std::vector<float> got_all((size_t)tree_N * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(got_all.data(), ws_logits_f32_.ptr, got_all.size() * 4,
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+        float worst_d = 0.0f;
+        int worst_node = -1;
+        fprintf(stderr, "  [B=1 N=%2d] per-node max_logit_diff vs serial T=1:\n", tree_N);
+        for (int i = 0; i < tree_N; ++i) {
+            float md = 0, gap = 0; int32_t ram = 0, gam = 0;
+            logit_diff_info(ref_logits[i].data(), got_all.data() + (size_t)i * kVocab, md, ram, gam, gap);
+            if (md > worst_d) { worst_d = md; worst_node = i; }
+            if (md > 0.5f || ram != gam) {
+                fprintf(stderr, "    node %2d (d=%d p=%2d): max_d=%.4f ref=%d got=%d (top2_gap=%.4f)\n",
+                        i, (int)kDep[i], (int)kPar[i], md, ram, gam, gap);
+            }
+        }
+        fprintf(stderr, "  [B=1 N=%2d] VERIFY worst_max_d=%.4f (node %d)\n", tree_N, worst_d, worst_node);
+        if (worst_d > 1.0f) all_ok = false;
+
+        if (tree_N == 16) {
+            // Test commit along path 0 -> 1 -> 4 -> 9 -> 13 -> 15 (6 tokens!)
+            uint8_t cpath[1][kDfBlock] = {{0, 1, 4, 9, 13, 15, 0, 0}};
+            int32_t ctoks[6] = {tp.tok[0], tp.tok[1], tp.tok[4], tp.tok[9], tp.tok[13], tp.tok[15]};
+            int nc = 6;
+            commit_verify_states_batch_meta(1, &sid0, &pos0, &nc, tree_N, stream_commit_, true, cpath);
+            CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+            update_prev_tokens(slots_[0].prev_tokens, ctoks, nc);
+            slots_[0].seq_len += nc;
+            forward_target(slots_[0], &post_tok, 1, slots_[0].seq_len, true, false, true, true);
+            std::vector<float> got_post(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(got_post.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            float md = 0, gap = 0; int32_t ram = 0, gam = 0;
+            logit_diff_info(ref_post_commit.data(), got_post.data(), md, ram, gam, gap);
+            fprintf(stderr, "  [B=1 N=16] POST-COMMIT (6-tok path 0-1-4-9-13-15): max_d=%.4f ref=%d got=%d (gap=%.4f)\n",
+                    md, ram, gam, gap);
+            if (md > 1.0f) all_ok = false;
+        }
+    }
+
+    // 3) Audit B=4 if max_slots >= 4 (N=8 and N=16)
+    if (cfg_.max_slots >= 4) {
+        int sids[4] = {0, 1, 2, 3};
+        for (int tree_N : {8, 10, 12, 16}) {
+            for (int b = 0; b < 4; ++b) prefill_slot(b);
+            int32_t vflat[kMaxVerifyToks];
+            for (int b = 0; b < 4; ++b) {
+                std::memcpy(vflat + b * tree_N, tp.tok, (size_t)tree_N * 4);
+                h_batch_meta_->pos_start[b] = slots_[b].seq_len;
+                h_batch_meta_->temperature[b] = 0.0f;
+                h_batch_meta_->greedy[b] = 1;
+            }
+            h_batch_meta_->max_top_k = 1;
+            fill_batch_meta_pointers(*h_batch_meta_, 4, sids, true, tree_N);
+            for (int b = 0; b < 4; ++b) fill_tree_topology_meta(*h_batch_meta_, b, tp, tree_N);
+            launch_target_tree_batch_graph(4, sids, vflat, tree_N, true);
+            std::vector<float> got_all((size_t)4 * tree_N * kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(got_all.data(), ws_logits_f32_.ptr, got_all.size() * 4,
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            for (int b = 0; b < 4; ++b) {
+                float wd = 0; int wn = -1;
+                for (int i = 0; i < tree_N; ++i) {
+                    float md = 0, gap = 0; int32_t ram = 0, gam = 0;
+                    logit_diff_info(ref_logits[i].data(), got_all.data() + ((size_t)b * tree_N + i) * kVocab, md, ram, gam, gap);
+                    if (md > wd) { wd = md; wn = i; }
+                }
+                fprintf(stderr, "  [B=4 N=%2d slot=%d] VERIFY worst_max_d=%.4f (node %d)\n", tree_N, b, wd, wn);
+                if (wd > 1.0f) all_ok = false;
+            }
+        }
+    }
+    return all_ok;
 }
 
 } // namespace pico

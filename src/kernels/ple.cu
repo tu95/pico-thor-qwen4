@@ -417,8 +417,13 @@ __global__ void k_ple_dilated_conv_add_batch(const __nv_bfloat16* __restrict__ g
         return bf16_to_f32(gn_b[(size_t)idx * kHCDim + ch]);
     };
 
+    const bool use_tree = (meta->is_tree != 0);
     for (int t = 0; t < blk; ++t) {
-        float acc = w0 * get_in(t - 9) + w1 * get_in(t - 6) + w2 * get_in(t - 3) + w3 * get_in(t);
+        const int i0 = use_tree ? (int)meta->tree_ple_tap[b][t][0] : (t - 9);
+        const int i1 = use_tree ? (int)meta->tree_ple_tap[b][t][1] : (t - 6);
+        const int i2 = use_tree ? (int)meta->tree_ple_tap[b][t][2] : (t - 3);
+        const int i3 = use_tree ? (int)meta->tree_ple_tap[b][t][3] : t;
+        float acc = w0 * get_in(i0) + w1 * get_in(i1) + w2 * get_in(i2) + w3 * get_in(i3);
         float c_out = silu_f32(acc);
         size_t off = (size_t)t * kHCDim + ch;
         hy_b[off] = f32_to_bf16(bf16_to_f32(hy_b[off]) + bf16_to_f32(g_b[off]) + c_out);
@@ -439,16 +444,23 @@ __global__ void k_ple_commit_state_batch(const BatchStepMeta* __restrict__ meta,
 
     __nv_bfloat16* conv_state = meta->ple_conv[b];
     const __nv_bfloat16* new_normed = gated_normed_base + (size_t)b * stride_blk * kHCDim;
+    const bool use_tree = (fixed_n == 0) && (meta->is_tree != 0);
 
     __nv_bfloat16 tmp[kPleStateLen];
     if (n_accept >= kPleStateLen) {
         int base = n_accept - kPleStateLen;
 #pragma unroll
-        for (int i = 0; i < kPleStateLen; ++i) tmp[i] = new_normed[(size_t)(base + i) * kHCDim + ch];
+        for (int i = 0; i < kPleStateLen; ++i) {
+            int src_t = use_tree ? (int)meta->commit_path[b][base + i] : (base + i);
+            tmp[i] = new_normed[(size_t)src_t * kHCDim + ch];
+        }
     } else {
         int keep = kPleStateLen - n_accept;
         for (int i = 0; i < keep; ++i) tmp[i] = conv_state[(size_t)(i + n_accept) * kHCDim + ch];
-        for (int i = 0; i < n_accept; ++i) tmp[keep + i] = new_normed[(size_t)i * kHCDim + ch];
+        for (int i = 0; i < n_accept; ++i) {
+            int src_t = use_tree ? (int)meta->commit_path[b][i] : i;
+            tmp[keep + i] = new_normed[(size_t)src_t * kHCDim + ch];
+        }
     }
 #pragma unroll
     for (int i = 0; i < kPleStateLen; ++i) conv_state[(size_t)i * kHCDim + ch] = tmp[i];

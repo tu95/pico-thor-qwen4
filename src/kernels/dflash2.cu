@@ -1045,6 +1045,162 @@ __global__ void k_df_selector_walk_batch(const __nv_bfloat16* __restrict__ pred_
     }
 }
 
+// Parallel B-CTA Best-First Pairwise-DDTree Builder (Grid = B, Block = 512 = 16 warps, ~2.6 KiB SMEM!)
+// Combines DDTree's optimal prefix-closed best-first search with DFlash2's trained rank-256 pairwise
+// CandidateSelector (or pure factorized marginals when use_pairwise == false) in < 15 us on GPU!
+__global__ void k_df_ddtree_build_batch(const __nv_bfloat16* __restrict__ pred_cb,
+                                        const __nv_bfloat16* __restrict__ succ_cb,
+                                        const __nv_bfloat16* __restrict__ sel_h,
+                                        const int32_t* __restrict__ cand_ids,
+                                        const float* __restrict__ unary_vals,
+                                        const BatchStepMeta* __restrict__ meta,
+                                        DfTreePack* __restrict__ tree_out,
+                                        int n_drafts,
+                                        int tree_N,
+                                        bool use_pairwise,
+                                        float greedy_tree_temp) {
+    const int b    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5; // 0..15 -> candidate index
+    const int lane = threadIdx.x & 31;
+    const bool greedy = (meta->greedy[b] != 0) || (meta->temperature[b] <= 0.0f);
+    const size_t p_off = (size_t)b * n_drafts;
+
+    const __nv_bfloat16* my_sel_h = sel_h      + p_off * kDfSelRank;
+    const int32_t*       my_cand  = cand_ids   + p_off * kDfSelTopK;
+    const float*         my_unary = unary_vals + p_off * kDfSelTopK;
+
+    __shared__ float    sm_ah[kDfSelRank];
+    __shared__ float    sm_scores[kDfSelTopK];
+    __shared__ float    sm_child_logp[kMaxTreeNodes][kDfSelTopK];
+    __shared__ uint8_t  sm_child_cidx[kMaxTreeNodes][kDfSelTopK];
+    __shared__ uint8_t  sm_next_r[kMaxTreeNodes];
+    __shared__ int32_t  sm_tok[kMaxTreeNodes];
+    __shared__ int8_t   sm_parent[kMaxTreeNodes];
+    __shared__ uint8_t  sm_depth[kMaxTreeNodes];
+    __shared__ float    sm_logp[kMaxTreeNodes];
+    __shared__ int32_t  sm_expand_tok;
+    __shared__ int      sm_expand_e;
+    __shared__ int      sm_expand_u;
+
+    if (threadIdx.x == 0) {
+        sm_tok[0]     = meta->anchor_token[b];
+        sm_parent[0]  = -1;
+        sm_depth[0]   = 0;
+        sm_logp[0]    = 0.0f;
+        sm_next_r[0]  = 0;
+        sm_expand_u   = 0;
+        sm_expand_e   = (tree_N > 1 && n_drafts > 0) ? 0 : -1;
+        sm_expand_tok = sm_tok[0];
+    }
+    __syncthreads();
+
+    for (int m = 0; m < tree_N; ++m) {
+        if (m > 0) {
+            if (threadIdx.x == 0) {
+                int best_u = 0;
+                float best_sc = -FLT_MAX;
+                for (int u = 0; u < m; ++u) {
+                    const int d_u = (int)sm_depth[u];
+                    const int r_u = (int)sm_next_r[u];
+                    if (d_u < n_drafts && r_u < kDfSelTopK) {
+                        const float sc = sm_logp[u] + sm_child_logp[u][r_u];
+                        if (sc > best_sc) {
+                            best_sc = sc;
+                            best_u  = u;
+                        }
+                    }
+                }
+                const int r_u   = (int)sm_next_r[best_u];
+                const int d_new = (int)sm_depth[best_u] + 1;
+                const int cidx  = (int)sm_child_cidx[best_u][r_u];
+                const int32_t tok_new = my_cand[(d_new - 1) * kDfSelTopK + cidx];
+                sm_tok[m]         = tok_new;
+                sm_parent[m]      = (int8_t)best_u;
+                sm_depth[m]       = (uint8_t)d_new;
+                sm_logp[m]        = best_sc;
+                sm_next_r[best_u] = (uint8_t)(r_u + 1);
+                sm_next_r[m]      = 0;
+                sm_expand_u       = m;
+                sm_expand_e       = (m + 1 < tree_N && d_new < n_drafts) ? d_new : -1;
+                sm_expand_tok     = tok_new;
+            }
+            __syncthreads();
+        }
+
+        const int e = sm_expand_e;
+        if (e >= 0) {
+            if (use_pairwise) {
+                const int32_t pred = sm_expand_tok;
+                if (threadIdx.x < kDfSelRank) {
+                    const int r = threadIdx.x;
+                    sm_ah[r] = bf16_to_f32(__ldg(pred_cb + (size_t)pred * kDfSelRank + r))
+                             * bf16_to_f32(my_sel_h[(size_t)e * kDfSelRank + r]);
+                }
+                __syncthreads();
+
+                const int32_t cid = my_cand[e * kDfSelTopK + wid];
+                const __nv_bfloat16* b_row = succ_cb + (size_t)cid * kDfSelRank;
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = lane * 8 + i;
+                    dot = fmaf(sm_ah[r], bf16_to_f32(__ldg(b_row + r)), dot);
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) sm_scores[wid] = my_unary[e * kDfSelTopK + wid] + dot;
+            } else {
+                if (lane == 0) sm_scores[wid] = my_unary[e * kDfSelTopK + wid];
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                const int u = sm_expand_u;
+                const float T_eff = fmaxf(greedy ? greedy_tree_temp : meta->temperature[b], 0.05f);
+                const float inv_t = 1.0f / T_eff;
+                float mx = sm_scores[0];
+                for (int c = 1; c < kDfSelTopK; ++c) mx = fmaxf(mx, sm_scores[c]);
+                float sum_e = 0.0f;
+                float scaled[kDfSelTopK];
+                for (int c = 0; c < kDfSelTopK; ++c) {
+                    scaled[c] = (sm_scores[c] - mx) * inv_t;
+                    sum_e += expf(scaled[c]);
+                }
+                const float lse = logf(fmaxf(sum_e, 1e-30f));
+                float   lp[kDfSelTopK];
+                uint8_t ci[kDfSelTopK];
+                for (int c = 0; c < kDfSelTopK; ++c) {
+                    lp[c] = scaled[c] - lse;
+                    ci[c] = (uint8_t)c;
+                }
+                // Descending insertion sort over 16 candidates
+                for (int i = 1; i < kDfSelTopK; ++i) {
+                    const float   kv = lp[i];
+                    const uint8_t ki = ci[i];
+                    int j = i - 1;
+                    while (j >= 0 && lp[j] < kv) {
+                        lp[j + 1] = lp[j];
+                        ci[j + 1] = ci[j];
+                        --j;
+                    }
+                    lp[j + 1] = kv;
+                    ci[j + 1] = ki;
+                }
+                for (int c = 0; c < kDfSelTopK; ++c) {
+                    sm_child_logp[u][c] = lp[c];
+                    sm_child_cidx[u][c] = ci[c];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (threadIdx.x < tree_N) {
+        tree_out[b].tok[threadIdx.x]    = sm_tok[threadIdx.x];
+        tree_out[b].parent[threadIdx.x] = sm_parent[threadIdx.x];
+        tree_out[b].depth[threadIdx.x]  = sm_depth[threadIdx.x];
+    }
+}
+
 } // namespace
 
 void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
@@ -1088,9 +1244,10 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       const int* h_bidx,
                                       const int* h_pos_starts,
                                       const int* h_n_toks,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream,
+                                      const uint8_t h_commit_paths[][kDfBlock]) {
     if (!df.loaded || B <= 0) return;
-    if (B == 1) {
+    if (B == 1 && !h_commit_paths) {
         dflash2_materialize_ctx_kv(
             cublas, df, *rings[0], ws,
             aux_concat_base + (size_t)h_bidx[0] * verify_blk * kDfNumTaps * kHidden,
@@ -1099,18 +1256,29 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
     }
 
     constexpr size_t kAuxRowElems = (size_t)kDfNumTaps * kHidden; // 10240 BF16
-    __nv_bfloat16* packed_aux = aux_concat_base + (size_t)kMaxSlots * kDfBlock * kAuxRowElems;
+    __nv_bfloat16* packed_aux = aux_concat_base + (size_t)kMaxVerifyToks * kAuxRowElems;
     int off_tok[kMaxSlots] = {};
     int total_tok = 0;
     for (int i = 0; i < B; ++i) {
         off_tok[i] = total_tok;
         const int n = h_n_toks[i];
         if (n > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                packed_aux + (size_t)total_tok * kAuxRowElems,
-                aux_concat_base + (size_t)h_bidx[i] * verify_blk * kAuxRowElems,
-                (size_t)n * kAuxRowElems * sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, stream));
+            if (h_commit_paths) {
+                for (int k = 0; k < n; ++k) {
+                    const int src_row = h_bidx[i] * verify_blk + (int)h_commit_paths[i][k];
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        packed_aux + (size_t)(total_tok + k) * kAuxRowElems,
+                        aux_concat_base + (size_t)src_row * kAuxRowElems,
+                        kAuxRowElems * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    packed_aux + (size_t)total_tok * kAuxRowElems,
+                    aux_concat_base + (size_t)h_bidx[i] * verify_blk * kAuxRowElems,
+                    (size_t)n * kAuxRowElems * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
             total_tok += n;
         }
     }
@@ -1351,7 +1519,10 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
                               DFlash2Workspace& ws,
                               __nv_bfloat16* fp8_scratch,
                               int B, int blk,
-                              cudaStream_t stream) {
+                              cudaStream_t stream,
+                              int tree_N,
+                              bool tree_pairwise,
+                              float greedy_tree_temp) {
     if (!df.loaded || B <= 0 || blk < 2 || blk > kDfBlock) return;
     const int n_drafts = blk - 1;
     const int T_tot = B * blk;
@@ -1408,10 +1579,17 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
                   P_tot, kVocab, kDfSelTopK, stream);
 
     bf16_linear(cublas, df.sel_hidden_proj, ws.proj_out, ws.sel_h, P_tot, kDfSelRank, kHidden, stream, false);
-    // Single parallel B-CTA launch for all B slots' CandidateSelector walks!
-    k_df_selector_walk_batch<<<B, 512, 0, stream>>>(
-        df.sel_pred_cb, df.sel_succ_cb, ws.sel_h, ws.cand_ids, ws.unary_vals,
-        d_meta, ws.draft_out, n_drafts);
+    if (tree_N >= 2 && tree_N <= kMaxTreeNodes) {
+        // Best-First Pairwise-DDTree (or Pure-Marginal DDTree) over all B slots in parallel!
+        k_df_ddtree_build_batch<<<B, 512, 0, stream>>>(
+            df.sel_pred_cb, df.sel_succ_cb, ws.sel_h, ws.cand_ids, ws.unary_vals,
+            d_meta, ws.tree_out, n_drafts, tree_N, tree_pairwise, greedy_tree_temp);
+    } else {
+        // Single parallel B-CTA launch for all B slots' linear CandidateSelector walks!
+        k_df_selector_walk_batch<<<B, 512, 0, stream>>>(
+            df.sel_pred_cb, df.sel_succ_cb, ws.sel_h, ws.cand_ids, ws.unary_vals,
+            d_meta, ws.draft_out, n_drafts);
+    }
 }
 
 void dflash2_test_attn_compare(const __nv_bfloat16* q_buf,

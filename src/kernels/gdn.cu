@@ -1294,9 +1294,11 @@ __global__ void k_gdn_wy8_apply_f32_v8(const float* __restrict__ S_state,   // [
     float4* dst_W = reinterpret_cast<float4*>(&sm_W[0][0]);
     float4* dst_Q = reinterpret_cast<float4*>(&sm_Q[0][0]);
     dst_W[tx]       = src_W[tx];
-    dst_W[tx + 128] = src_W[tx + 128];
     dst_Q[tx]       = src_Q[tx];
-    dst_Q[tx + 128] = src_Q[tx + 128];
+    if (T > 4) {
+        dst_W[tx + 128] = src_W[tx + 128];
+        dst_Q[tx + 128] = src_Q[tx + 128];
+    }
     if (tx < 64) {
         (&sm_Attn[0][0])[tx] = buf_Attn[(size_t)hv * 64 + tx];
     }
@@ -10001,6 +10003,27 @@ __global__ void k_gdn_conv1d_silu_batch(const __nv_bfloat16* __restrict__ qkv_ra
     const float2 w23 = __bfloat1622float2(wp[1]);
     const float w0 = w01.x, w1 = w01.y, w2 = w23.x, w3 = w23.y;
 
+    const bool use_tree = (!update_state && meta->is_tree != 0);
+    if (use_tree) {
+        auto get_raw = [&](int idx) -> float {
+            if (idx < 0) return bf16_to_f32(conv_state[(size_t)(3 + idx) * kGdnQKVDim + ch]);
+            return bf16_to_f32(qkv_raw[qkv_off + (size_t)idx * kGdnQKVDim + ch]);
+        };
+        for (int t = 0; t < blk; ++t) {
+            const __nv_bfloat16 raw_b = qkv_raw[qkv_off + (size_t)t * kGdnQKVDim + ch];
+            if (save_tr) tr.qkv_raw[(size_t)t * kGdnQKVDim + ch] = raw_b;
+            const float v0 = get_raw((int)meta->tree_gdn_tap[b][t][0]);
+            const float v1 = get_raw((int)meta->tree_gdn_tap[b][t][1]);
+            const float v2 = get_raw((int)meta->tree_gdn_tap[b][t][2]);
+            const float v3 = bf16_to_f32(raw_b);
+            const float acc = fmaf(w0, v0, fmaf(w1, v1, fmaf(w2, v2, w3 * v3)));
+            const __nv_bfloat16 y = f32_to_bf16(silu_f32(acc));
+            qkv_out[qkv_off + (size_t)t * kGdnQKVDim + ch] = y;
+            if (save_tr && ch >= 4096) tr.v_val[(size_t)t * 4096 + (ch - 4096)] = y;
+        }
+        return;
+    }
+
     float s0 = bf16_to_f32(conv_state[0 * kGdnQKVDim + ch]);
     float s1 = bf16_to_f32(conv_state[1 * kGdnQKVDim + ch]);
     float s2 = bf16_to_f32(conv_state[2 * kGdnQKVDim + ch]);
@@ -10054,6 +10077,7 @@ __global__ void k_gdn_wy8_prep_fast_batch(const __nv_bfloat16* __restrict__ qkv_
 
     __shared__ float sm_q[8][128], sm_k[8][128], sm_v[8][128];
     __shared__ float sm_gcum[8], sm_beta[8], sm_eq[8];
+    __shared__ uint16_t sm_anc[8];
     __shared__ float sm_KK[8][8], sm_QK[8][8], sm_A[8][8], sm_T[8][8];
 
     if (wid < blk) {
@@ -10094,33 +10118,57 @@ __global__ void k_gdn_wy8_prep_fast_batch(const __nv_bfloat16* __restrict__ qkv_
         *reinterpret_cast<float4*>(&sm_v[wid][d0]) = zf;
     }
     if (tx == 0) {
+        const bool use_tree = (meta->is_tree != 0);
         float acc = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float gv = (i < blk) ? __ldg(g_b + (size_t)i * kGdnVHeads + hv) : 0.0f;
-            float bv = (i < blk) ? __ldg(bt_b + (size_t)i * kGdnVHeads + hv) : 0.0f;
-            acc += gv;
-            sm_gcum[i] = acc;
-            sm_eq[i]   = expf(acc);
-            sm_beta[i] = bv;
+            if (i < blk) {
+                const float gv = __ldg(g_b + (size_t)i * kGdnVHeads + hv);
+                const float bv = __ldg(bt_b + (size_t)i * kGdnVHeads + hv);
+                if (use_tree) {
+                    const int p = (int)meta->tree_parent[b][i];
+                    const float gc = ((p >= 0) ? sm_gcum[p] : 0.0f) + gv;
+                    sm_gcum[i] = gc;
+                    sm_eq[i]   = expf(gc);
+                    sm_anc[i]  = meta->tree_anc_mask[b][i];
+                } else {
+                    acc += gv;
+                    sm_gcum[i] = acc;
+                    sm_eq[i]   = expf(acc);
+                    sm_anc[i]  = (uint16_t)((1u << (i + 1)) - 1u);
+                }
+                sm_beta[i] = bv;
+            } else {
+                sm_gcum[i] = 0.0f;
+                sm_eq[i]   = 0.0f;
+                sm_beta[i] = 0.0f;
+                sm_anc[i]  = 0u;
+            }
         }
     }
     __syncthreads();
 
+    const uint16_t my_anc = sm_anc[wid];
     const float4 qi = *reinterpret_cast<const float4*>(&sm_q[wid][d0]);
     const float4 ki = *reinterpret_cast<const float4*>(&sm_k[wid][d0]);
-    for (int j = 0; j <= wid; ++j) {
-        const float4 kj = *reinterpret_cast<const float4*>(&sm_k[j][d0]);
-        float kk = warp_reduce_sum(fmaf(ki.x, kj.x, fmaf(ki.y, kj.y, fmaf(ki.z, kj.z, ki.w * kj.w))));
-        float qk = warp_reduce_sum(fmaf(qi.x, kj.x, fmaf(qi.y, kj.y, fmaf(qi.z, kj.z, qi.w * kj.w))));
-        if (lane == 0) { sm_KK[wid][j] = kk; sm_QK[wid][j] = qk; }
+    if (wid < blk) {
+        for (int j = 0; j <= wid; ++j) {
+            if ((my_anc & (uint16_t)(1u << j)) == 0u) {
+                if (lane == 0) { sm_KK[wid][j] = 0.0f; sm_QK[wid][j] = 0.0f; }
+                continue;
+            }
+            const float4 kj = *reinterpret_cast<const float4*>(&sm_k[j][d0]);
+            float kk = warp_reduce_sum(fmaf(ki.x, kj.x, fmaf(ki.y, kj.y, fmaf(ki.z, kj.z, ki.w * kj.w))));
+            float qk = warp_reduce_sum(fmaf(qi.x, kj.x, fmaf(qi.y, kj.y, fmaf(qi.z, kj.z, qi.w * kj.w))));
+            if (lane == 0) { sm_KK[wid][j] = kk; sm_QK[wid][j] = qk; }
+        }
     }
     __syncthreads();
 
     if (tx < 64) {
         const int i = tx >> 3, j = tx & 7;
         float attn = 0.0f, a = 0.0f;
-        if (i >= j && i < blk && j < blk) {
+        if (i >= j && i < blk && j < blk && ((sm_anc[i] & (uint16_t)(1u << j)) != 0u)) {
             const float dec = expf(sm_gcum[i] - sm_gcum[j]);
             attn = sm_QK[i][j] * dec;
             if (i > j) a = sm_KK[i][j] * dec * sm_beta[i];
@@ -10200,9 +10248,11 @@ __global__ void k_gdn_wy8_apply_f32_v8_batch(const BatchStepMeta* __restrict__ m
     float4* dst_W = reinterpret_cast<float4*>(&sm_W[0][0]);
     float4* dst_Q = reinterpret_cast<float4*>(&sm_Q[0][0]);
     dst_W[tx]       = src_W[tx];
-    dst_W[tx + 128] = src_W[tx + 128];
     dst_Q[tx]       = src_Q[tx];
-    dst_Q[tx + 128] = src_Q[tx + 128];
+    if (blk > 4) {
+        dst_W[tx + 128] = src_W[tx + 128];
+        dst_Q[tx + 128] = src_Q[tx + 128];
+    }
     if (tx < 64) (&sm_Attn[0][0])[tx] = buf_Attn[(size_t)hv * 64 + tx];
     __syncthreads();
 
@@ -10257,6 +10307,274 @@ __global__ void k_gdn_wy8_apply_f32_v8_batch(const BatchStepMeta* __restrict__ m
     }
 }
 
+// ============================================================================
+// Exact Incidence-Algebra Tree WY-16 GDN Verify (N in 2..16, SINGLE 2 MiB S_state read!)
+//   Because the ancestor partial order on a tree forms a transitive poset, (I + A)^{-1}
+//   is strictly supported on ancestors and matches serial path recurrence 0-ULP on EVERY branch!
+// ============================================================================
+constexpr size_t kWy16SlotFloats = 65536ull * 3 + 8192ull; // 204,800 floats = 800 KiB/slot
+
+// 2D-grid batched Tree WY-16 Prep (Grid = (32, B), Block = 512 = 16 warps, ~28.3 KiB SMEM)
+__global__ void k_gdn_wy16_prep_tree_batch(const __nv_bfloat16* __restrict__ qkv_act,
+                                           const float* __restrict__ g_buf,
+                                           const float* __restrict__ beta_buf,
+                                           const BatchStepMeta* __restrict__ meta,
+                                           int gi,
+                                           float* __restrict__ wy16_base,
+                                           int blk) {
+    const int hv   = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int hk   = hv >> 1;
+    const int tx   = threadIdx.x; // 0..511
+    const int wid  = tx >> 5;     // 0..15 -> tree node!
+    const int lane = tx & 31;
+    const int d0   = lane * 4;
+
+    const __nv_bfloat16* qkv_b  = qkv_act  + (size_t)b * blk * kGdnQKVDim;
+    const float*         g_b    = g_buf    + (size_t)b * blk * kGdnVHeads;
+    const float*         bt_b   = beta_buf + (size_t)b * blk * kGdnVHeads;
+    __nv_bfloat16* trace_k_norm = meta->gdn_trace[gi][b].k_norm;
+
+    float* sbase     = wy16_base + (size_t)b * kWy16SlotFloats;
+    float* buf_W     = sbase;
+    float* buf_Q_dec = buf_W     + 65536;
+    float* buf_U     = buf_Q_dec + 65536;
+    float* buf_Attn  = buf_U     + 65536;
+
+    __shared__ float sm_q[16][128], sm_k[16][128], sm_v[16][128];
+    __shared__ float sm_gcum[16], sm_beta[16], sm_eq[16];
+    __shared__ uint16_t sm_anc[16];
+    __shared__ float sm_KK[16][16], sm_QK[16][16], sm_A[16][16], sm_T[16][16];
+
+    if (wid < blk) {
+        const __nv_bfloat16* row = qkv_b + (size_t)wid * kGdnQKVDim;
+        const uint2 qu = __ldg(reinterpret_cast<const uint2*>(row + hk * 128) + lane);
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(row + 2048 + hk * 128) + lane);
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(row + 4096 + hv * 128) + lane);
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qu);
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
+        float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+        float2 v0 = __bfloat1622float2(vp[0]), v1 = __bfloat1622float2(vp[1]);
+
+        float sq = warp_reduce_sum(fmaf(q0.x, q0.x, fmaf(q0.y, q0.y, fmaf(q1.x, q1.x, q1.y * q1.y))));
+        float sk = warp_reduce_sum(fmaf(k0.x, k0.x, fmaf(k0.y, k0.y, fmaf(k1.x, k1.x, k1.y * k1.y))));
+        const float inv_q = rsqrtf(sq + kRmsEps) * 0.08838834764831845f;
+        const float inv_k = rsqrtf(sk + kRmsEps);
+
+        const __nv_bfloat162 qb0 = __floats2bfloat162_rn(q0.x * inv_q, q0.y * inv_q);
+        const __nv_bfloat162 qb1 = __floats2bfloat162_rn(q1.x * inv_q, q1.y * inv_q);
+        const __nv_bfloat162 kb0 = __floats2bfloat162_rn(k0.x * inv_k, k0.y * inv_k);
+        const __nv_bfloat162 kb1 = __floats2bfloat162_rn(k1.x * inv_k, k1.y * inv_k);
+        if (trace_k_norm && ((hv & 1) == 0)) {
+            __nv_bfloat16* kt = trace_k_norm + (size_t)wid * 2048 + (size_t)hk * 128;
+            reinterpret_cast<uint2*>(kt)[lane] = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&kb0), *reinterpret_cast<const uint32_t*>(&kb1));
+        }
+        q0 = __bfloat1622float2(qb0); q1 = __bfloat1622float2(qb1);
+        k0 = __bfloat1622float2(kb0); k1 = __bfloat1622float2(kb1);
+        *reinterpret_cast<float4*>(&sm_q[wid][d0]) = make_float4(q0.x, q0.y, q1.x, q1.y);
+        *reinterpret_cast<float4*>(&sm_k[wid][d0]) = make_float4(k0.x, k0.y, k1.x, k1.y);
+        *reinterpret_cast<float4*>(&sm_v[wid][d0]) = make_float4(v0.x, v0.y, v1.x, v1.y);
+    } else {
+        const float4 zf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(&sm_q[wid][d0]) = zf;
+        *reinterpret_cast<float4*>(&sm_k[wid][d0]) = zf;
+        *reinterpret_cast<float4*>(&sm_v[wid][d0]) = zf;
+    }
+
+    if (tx == 0) {
+        const bool use_tree = (meta->is_tree != 0);
+        for (int i = 0; i < 16; ++i) {
+            if (i < blk) {
+                const float gv = __ldg(g_b + (size_t)i * kGdnVHeads + hv);
+                const float bv = __ldg(bt_b + (size_t)i * kGdnVHeads + hv);
+                const int p    = use_tree ? (int)meta->tree_parent[b][i] : (i - 1);
+                const float gc = ((p >= 0) ? sm_gcum[p] : 0.0f) + gv;
+                sm_gcum[i] = gc;
+                sm_eq[i]   = expf(gc);
+                sm_beta[i] = bv;
+                sm_anc[i]  = use_tree ? meta->tree_anc_mask[b][i] : (uint16_t)((1u << (i + 1)) - 1u);
+            } else {
+                sm_gcum[i] = 0.0f;
+                sm_eq[i]   = 0.0f;
+                sm_beta[i] = 0.0f;
+                sm_anc[i]  = 0u;
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint16_t my_anc = sm_anc[wid];
+    const float4 qi = *reinterpret_cast<const float4*>(&sm_q[wid][d0]);
+    const float4 ki = *reinterpret_cast<const float4*>(&sm_k[wid][d0]);
+    if (wid < blk) {
+        for (int j = 0; j <= wid; ++j) {
+            if ((my_anc & (uint16_t)(1u << j)) == 0u) {
+                if (lane == 0) { sm_KK[wid][j] = 0.0f; sm_QK[wid][j] = 0.0f; }
+                continue;
+            }
+            const float4 kj = *reinterpret_cast<const float4*>(&sm_k[j][d0]);
+            float kk = warp_reduce_sum(fmaf(ki.x, kj.x, fmaf(ki.y, kj.y, fmaf(ki.z, kj.z, ki.w * kj.w))));
+            float qk = warp_reduce_sum(fmaf(qi.x, kj.x, fmaf(qi.y, kj.y, fmaf(qi.z, kj.z, qi.w * kj.w))));
+            if (lane == 0) { sm_KK[wid][j] = kk; sm_QK[wid][j] = qk; }
+        }
+    }
+    __syncthreads();
+
+    if (tx < 256) {
+        const int i = tx >> 4, j = tx & 15;
+        float attn = 0.0f, a = 0.0f;
+        if (i < blk && j < blk && ((sm_anc[i] & (uint16_t)(1u << j)) != 0u)) {
+            const float dec = expf(sm_gcum[i] - sm_gcum[j]);
+            attn = sm_QK[i][j] * dec;
+            if (i > j) a = sm_KK[i][j] * dec * sm_beta[i];
+        }
+        sm_A[i][j] = a;
+        sm_T[i][j] = (i == j) ? 1.0f : 0.0f;
+        buf_Attn[(size_t)hv * 256 + tx] = attn;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < 16) {
+        for (int i = 1; i < blk; ++i) {
+            if (lane < i) {
+                const uint16_t ai = sm_anc[i];
+                if ((ai & (uint16_t)(1u << lane)) != 0u) {
+                    float s = -sm_A[i][lane];
+                    for (int m = lane + 1; m < i; ++m) {
+                        if ((ai & (uint16_t)(1u << m)) != 0u) {
+                            s = fmaf(-sm_A[i][m], sm_T[m][lane], s);
+                        }
+                    }
+                    sm_T[i][lane] = s;
+                } else {
+                    sm_T[i][lane] = 0.0f;
+                }
+            }
+            __syncwarp(0xFFFFu);
+        }
+    }
+    __syncthreads();
+
+    const float eq_i = (wid < blk) ? sm_eq[wid] : 0.0f;
+    float4 qd = make_float4(qi.x * eq_i, qi.y * eq_i, qi.z * eq_i, qi.w * eq_i);
+    float4 wv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 uv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (wid < blk) {
+        for (int j = 0; j <= wid; ++j) {
+            if ((my_anc & (uint16_t)(1u << j)) == 0u) continue;
+            const float t_ij = sm_T[wid][j];
+            const float cb   = t_ij * sm_beta[j];
+            const float cbq  = cb * sm_eq[j];
+            const float4 kj  = *reinterpret_cast<const float4*>(&sm_k[j][d0]);
+            const float4 vj  = *reinterpret_cast<const float4*>(&sm_v[j][d0]);
+            wv.x = fmaf(cbq, kj.x, wv.x); wv.y = fmaf(cbq, kj.y, wv.y);
+            wv.z = fmaf(cbq, kj.z, wv.z); wv.w = fmaf(cbq, kj.w, wv.w);
+            uv.x = fmaf(cb,  vj.x, uv.x); uv.y = fmaf(cb,  vj.y, uv.y);
+            uv.z = fmaf(cb,  vj.z, uv.z); uv.w = fmaf(cb,  vj.w, uv.w);
+        }
+    }
+    const size_t row_f4 = ((size_t)hv * 16 + wid) * 32 + lane;
+    reinterpret_cast<float4*>(buf_Q_dec)[row_f4] = qd;
+    reinterpret_cast<float4*>(buf_W)[row_f4]     = wv;
+    reinterpret_cast<float4*>(buf_U)[row_f4]     = uv;
+}
+
+// 3D-grid batched Tree WY-16 Apply 256-bit v8.u32 (Grid = (32, 8, B), Block = 128, 17 KiB SMEM!)
+// Half-warp hl=0..15 natively holds ALL N<=16 tree nodes with ZERO extra S_state reads!
+__global__ void k_gdn_wy16_apply_f32_v8_tree_batch(const BatchStepMeta* __restrict__ meta,
+                                                   int gi,
+                                                   const float* __restrict__ wy16_base,
+                                                   __nv_bfloat16* __restrict__ out_v,
+                                                   int blk) {
+    const int hv      = blockIdx.x;
+    const int dv_tile = blockIdx.y;
+    const int b       = blockIdx.z;
+    const int tx      = threadIdx.x;
+    const int wid     = tx >> 5;
+    const int lane    = tx & 31;
+    const int hw      = lane >> 4;
+    const int hl      = lane & 15; // 0..15 -> covers all N <= 16 tree nodes!
+    const int dv0     = dv_tile * 16 + wid * 4 + hw * 2;
+    const int dv1     = dv0 + 1;
+    const int dk_base = hl * 8;
+    const uint32_t hw_mask = hw ? 0xFFFF0000u : 0x0000FFFFu;
+
+    const float* S_state   = meta->gdn_S[gi][b];
+    const float* sbase     = wy16_base + (size_t)b * kWy16SlotFloats;
+    const float* buf_W     = sbase;
+    const float* buf_Q_dec = buf_W     + 65536;
+    const float* buf_U     = buf_Q_dec + 65536;
+    const float* buf_Attn  = buf_U     + 65536;
+    __nv_bfloat16* out_b   = out_v     + (size_t)b * blk * kGdnVDim;
+
+    __shared__ float sm_W[16][128], sm_Q[16][128], sm_Attn[16][16];
+    const float4* src_W = reinterpret_cast<const float4*>(buf_W     + (size_t)hv * (16 * 128));
+    const float4* src_Q = reinterpret_cast<const float4*>(buf_Q_dec + (size_t)hv * (16 * 128));
+    float4* dst_W = reinterpret_cast<float4*>(&sm_W[0][0]);
+    float4* dst_Q = reinterpret_cast<float4*>(&sm_Q[0][0]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        dst_W[tx + k * 128] = src_W[tx + k * 128];
+        dst_Q[tx + k * 128] = src_Q[tx + k * 128];
+    }
+    (&sm_Attn[0][0])[tx]       = buf_Attn[(size_t)hv * 256 + tx];
+    (&sm_Attn[0][0])[tx + 128] = buf_Attn[(size_t)hv * 256 + tx + 128];
+    __syncthreads();
+
+    uint32_t raw0[8], raw1[8];
+    ld_v8_u32_coherent(S_state + ((size_t)hv * 128 + dv0) * 128 + dk_base, raw0);
+    ld_v8_u32_coherent(S_state + ((size_t)hv * 128 + dv1) * 128 + dk_base, raw1);
+    const float* s0 = reinterpret_cast<const float*>(raw0);
+    const float* s1 = reinterpret_cast<const float*>(raw1);
+
+    float my_ws0 = 0.0f, my_qs0 = 0.0f, my_ws1 = 0.0f, my_qs1 = 0.0f;
+    for (int t = 0; t < blk; ++t) {
+        const float4 w0 = *reinterpret_cast<const float4*>(&sm_W[t][dk_base + 0]);
+        const float4 w1 = *reinterpret_cast<const float4*>(&sm_W[t][dk_base + 4]);
+        const float4 q0 = *reinterpret_cast<const float4*>(&sm_Q[t][dk_base + 0]);
+        const float4 q1 = *reinterpret_cast<const float4*>(&sm_Q[t][dk_base + 4]);
+        float wd0 = fmaf(s0[0], w0.x, fmaf(s0[1], w0.y, fmaf(s0[2], w0.z, fmaf(s0[3], w0.w,
+                    fmaf(s0[4], w1.x, fmaf(s0[5], w1.y, fmaf(s0[6], w1.z, s0[7] * w1.w)))))));
+        float qd0 = fmaf(s0[0], q0.x, fmaf(s0[1], q0.y, fmaf(s0[2], q0.z, fmaf(s0[3], q0.w,
+                    fmaf(s0[4], q1.x, fmaf(s0[5], q1.y, fmaf(s0[6], q1.z, s0[7] * q1.w)))))));
+        float wd1 = fmaf(s1[0], w0.x, fmaf(s1[1], w0.y, fmaf(s1[2], w0.z, fmaf(s1[3], w0.w,
+                    fmaf(s1[4], w1.x, fmaf(s1[5], w1.y, fmaf(s1[6], w1.z, s1[7] * w1.w)))))));
+        float qd1 = fmaf(s1[0], q0.x, fmaf(s1[1], q0.y, fmaf(s1[2], q0.z, fmaf(s1[3], q0.w,
+                    fmaf(s1[4], q1.x, fmaf(s1[5], q1.y, fmaf(s1[6], q1.z, s1[7] * q1.w)))))));
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            wd0 += __shfl_xor_sync(hw_mask, wd0, off, 16);
+            qd0 += __shfl_xor_sync(hw_mask, qd0, off, 16);
+            wd1 += __shfl_xor_sync(hw_mask, wd1, off, 16);
+            qd1 += __shfl_xor_sync(hw_mask, qd1, off, 16);
+        }
+        if (hl == t) { my_ws0 = wd0; my_qs0 = qd0; my_ws1 = wd1; my_qs1 = qd1; }
+    }
+
+    const float u0  = (hl < blk) ? buf_U[((size_t)hv * 16 + hl) * 128 + dv0] : 0.0f;
+    const float u1  = (hl < blk) ? buf_U[((size_t)hv * 16 + hl) * 128 + dv1] : 0.0f;
+    const float vn0 = (hl < blk) ? (u0 - my_ws0) : 0.0f;
+    const float vn1 = (hl < blk) ? (u1 - my_ws1) : 0.0f;
+    float o0 = my_qs0, o1 = my_qs1;
+    for (int j = 0; j < blk; ++j) {
+        const float vj0 = __shfl_sync(hw_mask, vn0, j, 16);
+        const float vj1 = __shfl_sync(hw_mask, vn1, j, 16);
+        if (hl < blk) {
+            const float a = sm_Attn[hl][j];
+            o0 = fmaf(a, vj0, o0);
+            o1 = fmaf(a, vj1, o1);
+        }
+    }
+    if (hl < blk) {
+        __nv_bfloat16* dst = out_b + ((size_t)hl * kGdnVHeads + hv) * 128;
+        dst[dv0] = f32_to_bf16(o0);
+        dst[dv1] = f32_to_bf16(o1);
+    }
+}
+
 // 2D-grid batched conv_state commit (Grid = (kGdnQKVDim/256, B), Block = 256)
 __global__ void k_gdn_commit_conv_state_batch(const BatchStepMeta* __restrict__ meta, int gi) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -10267,20 +10585,22 @@ __global__ void k_gdn_commit_conv_state_batch(const BatchStepMeta* __restrict__ 
 
     __nv_bfloat16* conv_state = meta->gdn_conv[gi][b];
     const __nv_bfloat16* qkv_raw = meta->gdn_trace[gi][b].qkv_raw;
+    const bool use_tree = (meta->is_tree != 0);
+    auto idx_of = [&](int k) -> int { return use_tree ? (int)meta->commit_path[b][k] : k; };
     __nv_bfloat16 tmp[3];
     if (n_accept >= 3) {
         int base = n_accept - 3;
-        tmp[0] = qkv_raw[(size_t)(base + 0) * kGdnQKVDim + ch];
-        tmp[1] = qkv_raw[(size_t)(base + 1) * kGdnQKVDim + ch];
-        tmp[2] = qkv_raw[(size_t)(base + 2) * kGdnQKVDim + ch];
+        tmp[0] = qkv_raw[(size_t)idx_of(base + 0) * kGdnQKVDim + ch];
+        tmp[1] = qkv_raw[(size_t)idx_of(base + 1) * kGdnQKVDim + ch];
+        tmp[2] = qkv_raw[(size_t)idx_of(base + 2) * kGdnQKVDim + ch];
     } else if (n_accept == 2) {
         tmp[0] = conv_state[2 * kGdnQKVDim + ch];
-        tmp[1] = qkv_raw[0 * kGdnQKVDim + ch];
-        tmp[2] = qkv_raw[1 * kGdnQKVDim + ch];
+        tmp[1] = qkv_raw[(size_t)idx_of(0) * kGdnQKVDim + ch];
+        tmp[2] = qkv_raw[(size_t)idx_of(1) * kGdnQKVDim + ch];
     } else {
         tmp[0] = conv_state[1 * kGdnQKVDim + ch];
         tmp[1] = conv_state[2 * kGdnQKVDim + ch];
-        tmp[2] = qkv_raw[0 * kGdnQKVDim + ch];
+        tmp[2] = qkv_raw[(size_t)idx_of(0) * kGdnQKVDim + ch];
     }
     conv_state[0 * kGdnQKVDim + ch] = tmp[0];
     conv_state[1 * kGdnQKVDim + ch] = tmp[1];
@@ -10308,17 +10628,21 @@ __global__ void k_gdn_commit_s_v8_batch(const BatchStepMeta* __restrict__ meta, 
     float* S_state = meta->gdn_S[gi][b];
     const GdnVerifyTrace tr = meta->gdn_trace[gi][b];
 
+    const bool use_tree = (meta->is_tree != 0);
     __shared__ float sm_k[8][128], sm_v[8][16], sm_decay[8], sm_beta[8];
     for (int t = 0; t < n_accept; ++t) {
-        sm_k[t][tx] = bf16_to_f32(__ldg(tr.k_norm + (size_t)t * 2048 + hk * 128 + tx));
+        const int src_t = use_tree ? (int)meta->commit_path[b][t] : t;
+        sm_k[t][tx] = bf16_to_f32(__ldg(tr.k_norm + (size_t)src_t * 2048 + hk * 128 + tx));
     }
     if (tx < n_accept * 16) {
         const int t = tx >> 4, j = tx & 15;
-        sm_v[t][j] = bf16_to_f32(__ldg(tr.v_val + (size_t)t * 4096 + hv * 128 + dv_tile * 16 + j));
+        const int src_t = use_tree ? (int)meta->commit_path[b][t] : t;
+        sm_v[t][j] = bf16_to_f32(__ldg(tr.v_val + (size_t)src_t * 4096 + hv * 128 + dv_tile * 16 + j));
     }
     if (tx < n_accept) {
-        sm_decay[tx] = expf(__ldg(tr.g_val + (size_t)tx * kGdnVHeads + hv));
-        sm_beta[tx]  = __ldg(tr.beta + (size_t)tx * kGdnVHeads + hv);
+        const int src_t = use_tree ? (int)meta->commit_path[b][tx] : tx;
+        sm_decay[tx] = expf(__ldg(tr.g_val + (size_t)src_t * kGdnVHeads + hv));
+        sm_beta[tx]  = __ldg(tr.beta + (size_t)src_t * kGdnVHeads + hv);
     }
     __syncthreads();
 
@@ -11436,7 +11760,8 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
                             int B, int blk,
                             bool update_state,
                             cudaStream_t stream,
-                            bool defer_write) {
+                            bool defer_write,
+                            bool is_tree) {
     const int T_tot = B * blk;
     if (T_tot <= 0) return;
     gdn_register_pdl();
@@ -11525,7 +11850,13 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
             scratch_qkv_raw, w.conv1d, d_meta, gdn_layer_idx, scratch_qkv_act,
             scratch_a, scratch_b, blk, update_state);
         void* wy8_ws = wy8_scratch ? wy8_scratch : static_cast<void*>(fp8_scratch);
-        if (!update_state && blk >= 2 && blk <= 8 && wy8_ws != nullptr) {
+        if (!update_state && blk > 8 && blk <= kMaxTreeNodes && wy8_ws != nullptr) {
+            float* wy16_base = static_cast<float*>(wy8_ws);
+            k_gdn_wy16_prep_tree_batch<<<dim3(kGdnVHeads, B), 512, 0, stream>>>(
+                scratch_qkv_act, scratch_a, scratch_b, d_meta, gdn_layer_idx, wy16_base, blk);
+            k_gdn_wy16_apply_f32_v8_tree_batch<<<dim3(kGdnVHeads, 8, B), 128, 0, stream>>>(
+                d_meta, gdn_layer_idx, wy16_base, scratch_out_v, blk);
+        } else if (!update_state && blk >= 2 && blk <= 8 && wy8_ws != nullptr) {
             float* wy8_base = static_cast<float*>(wy8_ws);
             k_gdn_wy8_prep_fast_batch<<<dim3(kGdnVHeads, B), 256, 0, stream>>>(
                 scratch_qkv_act, scratch_a, scratch_b, d_meta, gdn_layer_idx, wy8_base, blk);
@@ -11659,6 +11990,25 @@ void gdn_test_wy8(const float* S_state,
     k_gdn_l2norm_qk<<<dim3(T, kGdnKHeads * 2), 32, 0, stream>>>(qkv_act_inout, nullptr, T);
     k_gdn_recurrence<false, true><<<dim3(kGdnVHeads, 4), 128, 0, stream>>>(
         const_cast<float*>(S_state), qkv_act_inout, nullptr, nullptr, g_buf, beta_buf, out_ref, T);
+}
+
+void gdn_test_wy16_tree(const __nv_bfloat16* qkv_raw,
+                        const __nv_bfloat16* conv_w,
+                        const float* g_buf,
+                        const float* beta_buf,
+                        const BatchStepMeta* d_meta,
+                        __nv_bfloat16* qkv_act_tmp,
+                        __nv_bfloat16* out_tree,
+                        void* scratch_1m,
+                        int N,
+                        cudaStream_t stream) {
+    k_gdn_conv1d_silu_batch<<<dim3((kGdnQKVDim + 255) / 256, 1), 256, 0, stream>>>(
+        qkv_raw, conv_w, d_meta, 0, qkv_act_tmp, g_buf, beta_buf, N, /*update_state=*/false);
+    float* wy16_base = static_cast<float*>(scratch_1m);
+    k_gdn_wy16_prep_tree_batch<<<dim3(kGdnVHeads, 1), 512, 0, stream>>>(
+        qkv_act_tmp, g_buf, beta_buf, d_meta, 0, wy16_base, N);
+    k_gdn_wy16_apply_f32_v8_tree_batch<<<dim3(kGdnVHeads, 8, 1), 128, 0, stream>>>(
+        d_meta, 0, wy16_base, out_tree, N);
 }
 
 } // namespace pico

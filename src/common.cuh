@@ -126,6 +126,8 @@ constexpr int   kMaxImagesPerReq    = 32;
 
 // Runtime limits
 constexpr int kMaxSlots             = 8;
+constexpr int kMaxTreeNodes         = 16; // DDTree compact tree budget up to 16 nodes (root + up to 15 drafts, depth <= 7)
+constexpr int kMaxVerifyToks        = kMaxSlots * kDfBlock; // 64 (B*N <= 64 -> 0 extra logit/GDN-trace VRAM!)
 constexpr int kMaxChunk             = 20480;
 constexpr size_t kFp8ScratchBytes   = 368ull << 20;  // 368 MiB covers X_fp8 + odd-T Y_tmp (360 MiB peak) & QSA merged KVIQK (201 MiB) up to T=20480
 constexpr size_t kSharedBigBytes    = 960ull << 20;  // 960 MiB shared across MoE Mode 9 (810.5 MiB default / 938 MiB K_lg=1), PLE (721 MiB), GDN WY & QSA
@@ -161,6 +163,18 @@ struct QsaLayerCache {
     __nv_bfloat16* idx_k_comp = nullptr;       // [max_ctx/4, 128] BF16
     __nv_bfloat16* idx_k_tail = nullptr;       // [4, 128] BF16
     __nv_bfloat16* idx_k_verify_raw = nullptr; // [8, 128] BF16
+};
+
+// Shared per-layer temporary KV + path-specific Indexer K storage for DDTree verify (B * N <= 64 -> ~1.6 MiB total!)
+struct QsaTreeKvBuf {
+    uint8_t*       k_fp8      = nullptr; // [kMaxVerifyToks, 2, 256]
+    uint8_t*       v_fp8      = nullptr; // [kMaxVerifyToks, 2, 256]
+    __half*        k_scale    = nullptr; // [kMaxVerifyToks, 2]
+    __half*        v_scale    = nullptr; // [kMaxVerifyToks, 2]
+    __nv_bfloat16* k_bf16     = nullptr; // [kMaxVerifyToks, 2, 256]
+    __nv_bfloat16* v_bf16     = nullptr; // [kMaxVerifyToks, 2, 256]
+    __nv_bfloat16* idx_k_comp = nullptr; // [kMaxVerifyToks, 2, 128] (up to 2 newly-completed groups along node path!)
+    __nv_bfloat16* idx_k_raw  = nullptr; // [kMaxVerifyToks, 128]    (raw uncompacted idx K for accepted-path commit!)
 };
 
 // Per-request sliding-window BF16 KV ring cache for DFlash2 (5 layers, window=2048, ring_cap=2064)
@@ -211,8 +225,18 @@ struct BatchStepMeta {
 
     // Uniform random draws [0, 1) uploaded once per step (zero host RNG stall inside GPU verify!)
     float   u_acc[kMaxSlots][kDfBlock];
-    float   u_res[kMaxSlots][kDfBlock];
+    float   u_res[kMaxSlots][kMaxTreeNodes];
     float   df_u[kMaxSlots][kDfDrafts];
+
+    // DDTree compact tree topology & accepted-path commit metadata (0-ULP exact tree verify!)
+    uint8_t  is_tree;
+    int8_t   tree_parent[kMaxSlots][kMaxTreeNodes];      // -1 for root 0, 0..i-1 for i >= 1
+    uint8_t  tree_depth[kMaxSlots][kMaxTreeNodes];       // 0 for root 0, 1..7 for draft nodes
+    uint16_t tree_anc_mask[kMaxSlots][kMaxTreeNodes];    // bit j set iff j is ancestor of i or j == i
+    int8_t   tree_gdn_tap[kMaxSlots][kMaxTreeNodes][4];  // k=0..3 -> -3..-1 conv_state, 0..N-1 node idx
+    int8_t   tree_ple_tap[kMaxSlots][kMaxTreeNodes][4];  // k=0..3 -> -9..-1 conv_state, 0..N-1 node idx
+    uint8_t  commit_path[kMaxSlots][kDfBlock];           // accepted path node indices [0..n_commit-1]
+    QsaTreeKvBuf qsa_tree_kv[kQsaLayers];
 
     // Per-slot persistent state pointers (indexed by batch lane b in 0..B-1)
     float*         gdn_S[kGdnLayers][kMaxSlots];

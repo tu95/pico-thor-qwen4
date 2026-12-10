@@ -19364,6 +19364,831 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta, 
     for (int i = 0; i < new_tail; ++i) cache.idx_k_tail[(size_t)i * 128 + d] = tmp[i];
 }
 
+// ============================================================================
+// DDTree Exact 0-ULP Tree Verification & Commit Kernels for QSA (N in 2..16, B*N <= 64)
+//   - Sibling nodes at identical tree_depth write into shared QsaTreeKvBuf (never clobbering cache!)
+//   - Path-specific newly-completed compressed indexer groups (<= 2 per node) are scored per-branch!
+//   - Winning accepted path commit copies K/V into cache & updates idx_k_comp + idx_k_tail bit-exactly!
+// ============================================================================
+constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65536ull; // 4 MiB/slot (max_ctx=262144)
+constexpr size_t kQsaTreeUnionSlotBytes  = 65536ull; // 32K blocks + 16K u16 masks + cnt + 16B tree_grp_sel
+constexpr int    kTreeUnionHash          = 16384;    // 2x headroom for worst-case 16*512=8192 unique blocks!
+constexpr int    kTreeUnionMask          = kTreeUnionHash - 1;
+
+__global__ void k_qsa_prep_tree_batch(__nv_bfloat16* q_gate,
+                                      const __nv_bfloat16* k_in,
+                                      const __nv_bfloat16* v_in,
+                                      __nv_bfloat16* iqk,
+                                      const __nv_bfloat16* __restrict__ w_qnorm,
+                                      const __nv_bfloat16* __restrict__ w_knorm,
+                                      const __nv_bfloat16* __restrict__ w_iqnorm,
+                                      const __nv_bfloat16* __restrict__ w_iknorm,
+                                      const BatchStepMeta* meta,
+                                      int qi, int blk) {
+    const int b      = blockIdx.y;
+    const int bid    = blockIdx.x;
+    const int d      = threadIdx.x;
+    const int lane   = d & 31, wid = d >> 5;
+    const int pos0   = meta->pos_start[b];
+    const int rdelta = meta->rope_delta[b];
+    const QsaLayerCache cache = meta->qsa_cache[qi][b];
+    const QsaTreeKvBuf  tkv   = meta->qsa_tree_kv[qi];
+
+    __nv_bfloat16* qg_b       = q_gate + (size_t)b * blk * kQsaQGateDim;
+    const __nv_bfloat16* k_b  = k_in   + (size_t)b * blk * kQsaKVDim;
+    const __nv_bfloat16* v_b  = v_in   + (size_t)b * blk * kQsaKVDim;
+    __nv_bfloat16* iqk_b      = iqk    + (size_t)b * blk * kIdxProjDim;
+
+    // 1) bid in [0 .. blk-1]: save raw idx K + compute 0..2 path-specific newly-completed compressed groups for node t!
+    if (bid < blk) {
+        const int t = bid;
+        const int d_t = (int)meta->tree_depth[b][t];
+        const int pos_t = pos0 + d_t;
+        const int g_node = b * blk + t;
+
+        if (d < 128) {
+            tkv.idx_k_raw[(size_t)g_node * 128 + d] = iqk_b[(size_t)t * kIdxProjDim + 512 + d];
+        }
+
+        const int n_past_g = pos0 >> 2;
+        const int n_node_g = (pos_t + 1) >> 2;
+        if (n_node_g <= n_past_g) return;
+
+        __shared__ int sm_path[kDfBlock];
+        __shared__ float sm_mean[128], sm_red[4];
+        if (d == 0) {
+            int cur = t;
+            for (int k = d_t; k >= 0; --k) {
+                sm_path[k] = cur;
+                cur = (int)meta->tree_parent[b][cur];
+            }
+        }
+        __syncthreads();
+
+        const int old_tail = pos0 & 3;
+        const int tail_base_pos = pos0 - old_tail;
+        const float wn = (d < 128) ? (1.0f + bf16_to_f32(__ldg(w_iknorm + d))) : 0.0f;
+
+        for (int dg = 0; dg < n_node_g - n_past_g && dg < 2; ++dg) {
+            const int g = n_past_g + dg;
+            const int g_pos = g << 2;
+            float m = 0.0f;
+            if (d < 128) {
+                float sum4 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int p = g_pos + j;
+                    __nv_bfloat16 raw_v;
+                    if (p < pos0) {
+                        raw_v = cache.idx_k_tail[(size_t)(p - tail_base_pos) * 128 + d];
+                    } else {
+                        const int node_idx = sm_path[p - pos0];
+                        raw_v = iqk_b[(size_t)node_idx * kIdxProjDim + 512 + d];
+                    }
+                    sum4 += bf16_to_f32(raw_v);
+                }
+                m = bf16_to_f32(f32_to_bf16(0.25f * sum4));
+                float ss = warp_reduce_sum(m * m);
+                if (lane == 0) sm_red[wid] = ss;
+            }
+            __syncthreads();
+            if (wid == 0) {
+                float s = warp_reduce_sum((lane < 4) ? sm_red[lane] : 0.0f);
+                if (lane == 0) sm_red[0] = rsqrtf(s / 128.0f + kRmsEps);
+            }
+            __syncthreads();
+            if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
+            __syncthreads();
+            __nv_bfloat16* dst = tkv.idx_k_comp + ((size_t)g_node * 2 + dg) * 128;
+            if (d < 32) {
+                float x0 = sm_mean[d], x1 = sm_mean[d + 32];
+                apply_rope64_pair(x0, x1, g_pos + rdelta, d);
+                dst[d] = f32_to_bf16(x0); dst[d + 32] = f32_to_bf16(x1);
+            } else if (d >= 64 && d < 128) {
+                dst[d] = f32_to_bf16(sm_mean[d]);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const int b1 = bid - blk;
+    const int n_q  = blk * kQsaQHeads;
+    const int n_kv = blk * kQsaKVHeads;
+    if (b1 < n_q) {
+        const int t = b1 / kQsaQHeads, h = b1 % kQsaQHeads;
+        const int pos = pos0 + (int)meta->tree_depth[b][t];
+        __nv_bfloat16* q = qg_b + ((size_t)t * kQsaQHeads + h) * 512;
+        float v = bf16_to_f32(q[d]);
+        __shared__ float sm_q[256], sm_red[8];
+        float ss = warp_reduce_sum(v * v);
+        if (lane == 0) sm_red[wid] = ss;
+        __syncthreads();
+        if (wid == 0) {
+            float s = warp_reduce_sum((lane < 8) ? sm_red[lane] : 0.0f);
+            if (lane == 0) sm_red[0] = rsqrtf(s / 256.0f + kRmsEps);
+        }
+        __syncthreads();
+        float normed = v * sm_red[0] * (1.0f + bf16_to_f32(__ldg(w_qnorm + d)));
+        sm_q[d] = normed;
+        __syncthreads();
+        if (d < 32) {
+            float x0 = sm_q[d], x1 = sm_q[d + 32];
+            apply_rope64_pair(x0, x1, pos + rdelta, d);
+            q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
+        } else if (d >= 64) {
+            q[d] = f32_to_bf16(normed);
+        }
+        return;
+    }
+
+    const int b2 = b1 - n_q;
+    if (b2 < n_kv) {
+        const int t = b2 / kQsaKVHeads, h = b2 % kQsaKVHeads;
+        const int pos = pos0 + (int)meta->tree_depth[b][t];
+        const int g_node = b * blk + t;
+        const __nv_bfloat16* rk = k_b + ((size_t)t * kQsaKVHeads + h) * 256;
+        const __nv_bfloat16* rv = v_b + ((size_t)t * kQsaKVHeads + h) * 256;
+        float kv = bf16_to_f32(rk[d]), vv = bf16_to_f32(rv[d]);
+        __shared__ float sm_k[256], sm_red[8];
+        float ss = warp_reduce_sum(kv * kv);
+        if (lane == 0) sm_red[wid] = ss;
+        __syncthreads();
+        if (wid == 0) {
+            float s = warp_reduce_sum((lane < 8) ? sm_red[lane] : 0.0f);
+            if (lane == 0) sm_red[0] = rsqrtf(s / 256.0f + kRmsEps);
+        }
+        __syncthreads();
+        sm_k[d] = kv * sm_red[0] * (1.0f + bf16_to_f32(__ldg(w_knorm + d)));
+        __syncthreads();
+        if (d < 32) {
+            float x0 = sm_k[d], x1 = sm_k[d + 32];
+            apply_rope64_pair(x0, x1, pos + rdelta, d);
+            sm_k[d] = x0; sm_k[d + 32] = x1;
+        }
+        __syncthreads();
+        float k_final = sm_k[d];
+        const size_t slot_off = ((size_t)g_node * kQsaKVHeads + h) * 256 + d;
+        if (cache.kv_dtype == KvDType::BF16) {
+            tkv.k_bf16[slot_off] = f32_to_bf16(k_final);
+            tkv.v_bf16[slot_off] = f32_to_bf16(vv);
+        } else {
+            float mk = warp_reduce_max(fabsf(k_final)), mv = warp_reduce_max(fabsf(vv));
+            __shared__ float sm_mk[8], sm_mv[8];
+            if (lane == 0) { sm_mk[wid] = mk; sm_mv[wid] = mv; }
+            __syncthreads();
+            if (wid == 0) {
+                float ak = warp_reduce_max((lane < 8) ? sm_mk[lane] : 0.0f);
+                float av = warp_reduce_max((lane < 8) ? sm_mv[lane] : 0.0f);
+                if (lane == 0) {
+                    float sk = (ak > 1e-12f) ? (ak / 448.0f) : 1.0f;
+                    float sv = (av > 1e-12f) ? (av / 448.0f) : 1.0f;
+                    sm_mk[0] = sk; sm_mv[0] = sv;
+                    tkv.k_scale[(size_t)g_node * kQsaKVHeads + h] = __float2half(sk);
+                    tkv.v_scale[(size_t)g_node * kQsaKVHeads + h] = __float2half(sv);
+                }
+            }
+            __syncthreads();
+            tkv.k_fp8[slot_off] = f32_to_fp8_e4m3(k_final / sm_mk[0]);
+            tkv.v_fp8[slot_off] = f32_to_fp8_e4m3(vv      / sm_mv[0]);
+        }
+        return;
+    }
+
+    const int b3 = b2 - n_kv;
+    const int t = b3 / kIdxQHeads, h = b3 % kIdxQHeads;
+    const int pos = pos0 + (int)meta->tree_depth[b][t];
+    __nv_bfloat16* q = iqk_b + (size_t)t * kIdxProjDim + (size_t)h * 128;
+    __shared__ float sm[128], sm_red[4];
+    float v = 0.0f;
+    if (d < 128) {
+        v = bf16_to_f32(q[d]);
+        float ss = warp_reduce_sum(v * v);
+        if (lane == 0) sm_red[wid] = ss;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float s = warp_reduce_sum((lane < 4) ? sm_red[lane] : 0.0f);
+        if (lane == 0) sm_red[0] = rsqrtf(s / 128.0f + kRmsEps);
+    }
+    __syncthreads();
+    float normed = (d < 128) ? (v * sm_red[0] * (1.0f + bf16_to_f32(__ldg(w_iqnorm + d)))) : 0.0f;
+    if (d < 128) sm[d] = normed;
+    __syncthreads();
+    if (d < 32) {
+        float x0 = sm[d], x1 = sm[d + 32];
+        apply_rope64_pair(x0, x1, pos + rdelta, d);
+        q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
+    } else if (d >= 64 && d < 128) {
+        q[d] = f32_to_bf16(normed);
+    }
+}
+
+__global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__ iqk,
+                                               const BatchStepMeta* __restrict__ meta,
+                                               int qi,
+                                               float* __restrict__ scores_base,
+                                               int blk) {
+    const int b = blockIdx.y;
+    const int pos0 = meta->pos_start[b];
+    const int n_past_g = pos0 >> 2;
+    const int max_g    = (pos0 + kDfBlock) >> 2;
+    if (max_g <= kIdxTopBlocks) return;
+
+    const __nv_bfloat16* iqk_b      = iqk + (size_t)b * blk * kIdxProjDim;
+    const __nv_bfloat16* idx_k_comp = meta->qsa_cache[qi][b].idx_k_comp;
+    const QsaTreeKvBuf   tkv        = meta->qsa_tree_kv[qi];
+    float* scores_buf = scores_base + (size_t)b * kQsaTreeScoreSlotFloats;
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tid  = lane & 3;
+    const int g_stride = gridDim.x * 4 * 16;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const float inv_sqrt128 = 0.08838834764831845f;
+
+    const uint4* Qp[8];
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) {
+        const int tok = mt * 2 + (gid >> 2);
+        const int hd  = gid & 3;
+        Qp[mt] = (tok < blk) ? reinterpret_cast<const uint4*>(iqk_b + (size_t)tok * kIdxProjDim + (size_t)hd * 128) : nullptr;
+    }
+
+    for (int g0 = (blockIdx.x * 4 + wid) * 16; g0 < n_past_g; g0 += g_stride) {
+        const int row0 = g0 + gid, row1 = row0 + 8;
+        const uint4* K0 = (row0 < n_past_g) ? reinterpret_cast<const uint4*>(idx_k_comp + (size_t)row0 * 128) : nullptr;
+        const uint4* K1 = (row1 < n_past_g) ? reinterpret_cast<const uint4*>(idx_k_comp + (size_t)row1 * 128) : nullptr;
+
+        float d[8][4] = {};
+#pragma unroll
+        for (int ku = 0; ku < 16; ku += 4) {
+            const uint4 k0 = K0 ? __ldg(K0 + ku + tid) : z4;
+            const uint4 k1 = K1 ? __ldg(K1 + ku + tid) : z4;
+            uint32_t a0[4] = {k0.x, k1.x, k0.y, k1.y};
+            uint32_t a1[4] = {k0.z, k1.z, k0.w, k1.w};
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt) {
+                if (mt * 2 < blk) {
+                    const uint4 qv = Qp[mt] ? __ldg(Qp[mt] + ku + tid) : z4;
+                    mma_bf16_m16n8k16(d[mt], a0, qv.x, qv.y);
+                    mma_bf16_m16n8k16(d[mt], a1, qv.z, qv.w);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < 8; ++mt) {
+            if (mt * 2 < blk) {
+                float r0 = fmaxf(d[mt][0], 0.0f) + fmaxf(d[mt][1], 0.0f);
+                float r1 = fmaxf(d[mt][2], 0.0f) + fmaxf(d[mt][3], 0.0f);
+                r0 += __shfl_xor_sync(0xFFFFFFFFu, r0, 1);
+                r1 += __shfl_xor_sync(0xFFFFFFFFu, r1, 1);
+                if ((tid & 1) == 0) {
+                    const int tok = mt * 2 + (tid >> 1);
+                    if (tok < blk) {
+                        if (row0 < n_past_g) scores_buf[(size_t)tok * max_g + row0] = r0 * inv_sqrt128;
+                        if (row1 < n_past_g) scores_buf[(size_t)tok * max_g + row1] = r1 * inv_sqrt128;
+                    }
+                }
+            }
+        }
+    }
+
+    // Block 0 scores the 0..2 path-specific newly-completed groups g in [n_past_g .. max_g - 1]
+    if (blockIdx.x == 0 && max_g > n_past_g) {
+        __shared__ float sm_hsum[4];
+        for (int t = 0; t < blk; ++t) {
+            const int n_node_g = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
+            for (int dg = 0; dg < n_node_g - n_past_g && dg < 2; ++dg) {
+                const __nv_bfloat16* qp = iqk_b + (size_t)t * kIdxProjDim + (size_t)wid * 128 + lane * 4;
+                const __nv_bfloat16* kp = tkv.idx_k_comp + ((size_t)(b * blk + t) * 2 + dg) * 128 + lane * 4;
+                const uint2 qu = __ldg(reinterpret_cast<const uint2*>(qp));
+                const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kp));
+                const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qu);
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&ku);
+                float2 qf0 = __bfloat1622float2(q2[0]), qf1 = __bfloat1622float2(q2[1]);
+                float2 kf0 = __bfloat1622float2(k2[0]), kf1 = __bfloat1622float2(k2[1]);
+                float dot = fmaf(qf0.x, kf0.x, fmaf(qf0.y, kf0.y, fmaf(qf1.x, kf1.x, qf1.y * kf1.y)));
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) sm_hsum[wid] = fmaxf(dot, 0.0f);
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    scores_buf[(size_t)t * max_g + n_past_g + dg] =
+                        (sm_hsum[0] + sm_hsum[1] + sm_hsum[2] + sm_hsum[3]) * inv_sqrt128;
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+__global__ void k_qsa_idx_topk_tree_batch_v2(const float* scores_base,
+                                             int32_t* topk_out,
+                                             const BatchStepMeta* meta,
+                                             int blk) {
+    const int t = blockIdx.x;
+    const int b = blockIdx.y;
+    const int pos0 = meta->pos_start[b];
+    const int max_g    = (pos0 + kDfBlock) >> 2;
+    const int n_groups = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
+    if (n_groups <= kIdxTopBlocks) return;
+    const float* scores_buf = scores_base + (size_t)b * kQsaTreeScoreSlotFloats;
+    const uint32_t* my_bits = reinterpret_cast<const uint32_t*>(scores_buf + (size_t)t * max_g);
+    int32_t* my_topk = topk_out + ((size_t)b * blk + t) * kIdxTopBlocks;
+    qsa_idx_topk_smallt_v2_body(my_bits, my_topk, n_groups);
+}
+
+__global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_groups,
+                                             uint8_t* __restrict__ union_base,
+                                             const BatchStepMeta* __restrict__ meta,
+                                             int blk) {
+    const int b = blockIdx.x;
+    const int pos0 = meta->pos_start[b];
+    const int n_past_g = pos0 >> 2;
+    const int max_g    = (pos0 + kDfBlock) >> 2;
+
+    uint8_t*  ub           = union_base + (size_t)b * kQsaTreeUnionSlotBytes;
+    int32_t*  union_blocks = reinterpret_cast<int32_t*>(ub);
+    uint16_t* union_masks  = reinterpret_cast<uint16_t*>(ub + 32768);
+    int32_t*  union_cnt    = reinterpret_cast<int32_t*>(ub + 49152);
+    uint8_t*  tree_grp_sel = ub + 49168;
+
+    if (max_g <= kIdxTopBlocks) {
+        if (threadIdx.x == 0) *union_cnt = 0;
+        if (threadIdx.x < blk) tree_grp_sel[threadIdx.x] = 0x7u;
+        return;
+    }
+
+    extern __shared__ uint32_t sm_u32[];
+    int32_t*  sm_keys  = reinterpret_cast<int32_t*>(sm_u32);
+    uint32_t* sm_masks = sm_u32 + kTreeUnionHash;
+    __shared__ int32_t  sm_cnt;
+    __shared__ uint32_t sm_grp_sel[kMaxTreeNodes];
+
+    for (int s = threadIdx.x; s < kTreeUnionHash; s += 512) { sm_keys[s] = -1; sm_masks[s] = 0u; }
+    if (threadIdx.x == 0) sm_cnt = 0;
+    if (threadIdx.x < kMaxTreeNodes) {
+        if (threadIdx.x < blk) {
+            const int n_comp_t = (pos0 + (int)meta->tree_depth[b][threadIdx.x] + 1) >> 2;
+            uint32_t sel = 0u;
+            if (n_comp_t <= kIdxTopBlocks) {
+                sel = 0x7u;
+            } else {
+                // Any group g >= n_comp_t is the incomplete tail for node t -> ALWAYS attended!
+                for (int dg = 0; dg < 3; ++dg) {
+                    if (n_past_g + dg >= n_comp_t) sel |= (1u << dg);
+                }
+            }
+            sm_grp_sel[threadIdx.x] = sel;
+        } else {
+            sm_grp_sel[threadIdx.x] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const int32_t* topk_b = topk_groups + (size_t)b * blk * kIdxTopBlocks;
+    const int k = threadIdx.x; // 0..511
+    for (int t = 0; t < blk; ++t) {
+        const int n_comp_t = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
+        int32_t blki = -1;
+        if (n_comp_t <= kIdxTopBlocks) { if (k < n_comp_t) blki = k; }
+        else                           { blki = __ldg(topk_b + (size_t)t * kIdxTopBlocks + k); }
+        if (blki >= 0) {
+            if (blki < n_past_g) {
+                const uint32_t bit = 1u << t;
+                uint32_t slot = ((uint32_t)blki * 2654435761u) & kTreeUnionMask;
+                for (int probe = 0; probe < kTreeUnionHash; ++probe) {
+                    int32_t prev = atomicCAS(&sm_keys[slot], -1, blki);
+                    if (prev == -1 || prev == blki) { atomicOr(&sm_masks[slot], bit); break; }
+                    slot = (slot + 1u) & kTreeUnionMask;
+                }
+            } else {
+                const int dg = blki - n_past_g;
+                if (dg >= 0 && dg < 3) atomicOr(&sm_grp_sel[t], 1u << dg);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < blk) tree_grp_sel[threadIdx.x] = (uint8_t)sm_grp_sel[threadIdx.x];
+
+    uint32_t* tmp_packed = reinterpret_cast<uint32_t*>(union_blocks);
+    for (int s = threadIdx.x; s < kTreeUnionHash; s += 512) {
+        int32_t key = sm_keys[s];
+        if (key != -1) {
+            int p = atomicAdd(&sm_cnt, 1);
+            tmp_packed[p] = ((uint32_t)key << 14) | (uint32_t)s;
+        }
+    }
+    __syncthreads();
+
+    const int U = sm_cnt;
+    if (U > 0) {
+        int N = 1;
+        while (N < U) N <<= 1;
+        uint32_t* sm_sort = sm_u32; // fits N <= 16384 in [0..16383], disjoint from sm_masks [16384..32767]!
+        for (int i = threadIdx.x; i < N; i += 512) sm_sort[i] = (i < U) ? tmp_packed[i] : 0xFFFFFFFFu;
+        __syncthreads();
+        if (N > 1) bitonic_sort_u32_512(sm_sort, N);
+        for (int i = threadIdx.x; i < U; i += 512) {
+            uint32_t packed = sm_sort[i];
+            union_blocks[i] = (int32_t)(packed >> 14);
+            union_masks[i]  = (uint16_t)(sm_masks[packed & kTreeUnionMask] & 0xFFFFu);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *union_cnt = U;
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_qsa_attn_tree_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
+                             const BatchStepMeta* __restrict__ meta,
+                             int qi,
+                             const uint8_t* __restrict__ union_base,
+                             float* __restrict__ split_o,
+                             float* __restrict__ split_ml,
+                             int blk) {
+    constexpr int kTile = 32;
+    constexpr int kKS   = 264;
+    constexpr int kVtS  = 34;
+    const int sp   = blockIdx.x;
+    const int kvh  = blockIdx.y % kQsaKVHeads;
+    const int qblk = blockIdx.y / kQsaKVHeads; // 0 (tokens 0..7) or 1 (tokens 8..blk-1)
+    const int b    = blockIdx.z;
+    const int t_base = qblk * 8;
+    const int q_cnt  = min(8, blk - t_base);
+    if (q_cnt <= 0) return;
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tid  = lane & 3;
+    const int t_me = t_base + wid;
+
+    const int pos0     = meta->pos_start[b];
+    const int n_past_g = pos0 >> 2;
+    const int past_tail_base = n_past_g << 2;
+    const int n_past_tail    = pos0 - past_tail_base; // 0..3
+
+    const QsaLayerCache cache = meta->qsa_cache[qi][b];
+    const QsaTreeKvBuf  tkv   = meta->qsa_tree_kv[qi];
+    QsaLayerCache tkv_view{};
+    tkv_view.kv_dtype = cache.kv_dtype;
+    tkv_view.k_fp8    = tkv.k_fp8;
+    tkv_view.v_fp8    = tkv.v_fp8;
+    tkv_view.k_scale  = tkv.k_scale;
+    tkv_view.v_scale  = tkv.v_scale;
+    tkv_view.k_bf16   = tkv.k_bf16;
+    tkv_view.v_bf16   = tkv.v_bf16;
+
+    const __nv_bfloat16* qg_b = q_gate + (size_t)b * blk * kQsaQGateDim;
+    const uint8_t* ub = union_base + (size_t)b * kQsaTreeUnionSlotBytes;
+    const int32_t*  union_blocks = reinterpret_cast<const int32_t*>(ub);
+    const uint16_t* union_masks  = reinterpret_cast<const uint16_t*>(ub + 32768);
+    const int32_t*  union_cnt    = reinterpret_cast<const int32_t*>(ub + 49152);
+    const uint8_t*  tree_grp_sel = ub + 49168;
+    float* split_o_b  = split_o  + (size_t)b * blk * kQsaQHeads * kQsaSplits * 256;
+    float* split_ml_b = split_ml + (size_t)b * blk * kQsaQHeads * kQsaSplits * 2;
+
+    const int U         = *union_cnt;
+    const bool is_dense = (U == 0);
+    const int u4        = U << 2;
+    const int n_kv      = is_dense ? (pos0 + blk) : (u4 + n_past_tail + blk);
+
+    const int chunk = (n_kv + kQsaSplits - 1) / kQsaSplits;
+    const int i_beg = sp * chunk;
+    const int i_end = min(n_kv, i_beg + chunk);
+
+    if (i_beg >= i_end) {
+        if (wid < q_cnt && lane < 8) {
+            const int th = t_me * kQsaQHeads + kvh * 8 + lane;
+            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 0] = -FLT_MAX;
+            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    extern __shared__ __half sm_dyn[];
+    __half* sm_q  = sm_dyn;
+    __half* sm_k  = sm_q  + 8 * 8 * kKS;
+    __half* sm_vt = sm_k  + kTile * kKS;
+    __half* sm_p  = sm_vt + 256 * kVtS;
+    __shared__ uint8_t sm_mask[kTile];
+    __shared__ uint16_t sm_q_anc[8];
+    __shared__ uint8_t  sm_q_sel[8];
+    __shared__ uint8_t  sm_node_dg[kMaxTreeNodes];
+
+    if (threadIdx.x < 8) {
+        sm_q_anc[threadIdx.x] = (threadIdx.x < q_cnt) ? meta->tree_anc_mask[b][t_base + threadIdx.x] : 0u;
+        sm_q_sel[threadIdx.x] = (threadIdx.x < q_cnt) ? tree_grp_sel[t_base + threadIdx.x] : 0u;
+    }
+    if (threadIdx.x < blk) {
+        sm_node_dg[threadIdx.x] = (uint8_t)(((pos0 + (int)meta->tree_depth[b][threadIdx.x]) >> 2) - n_past_g);
+    }
+    for (int idx = threadIdx.x; idx < q_cnt * 8 * 128; idx += 256) {
+        int wt = idx >> 10, q = (idx >> 7) & 7, d2 = (idx & 127) * 2, qh = kvh * 8 + q;
+        const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(qg_b + ((size_t)(t_base + wt) * kQsaQHeads + qh) * 512 + d2);
+        float2 qf = __bfloat1622float2(q2);
+        qf.x = fminf(fmaxf(qf.x * 0.0625f, -65000.0f), 65000.0f);
+        qf.y = fminf(fmaxf(qf.y * 0.0625f, -65000.0f), 65000.0f);
+        *reinterpret_cast<__half2*>(sm_q + ((wt * 8 + q) * kKS) + d2) = __float22half2_rn(qf);
+    }
+    __syncthreads();
+
+    float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.0f, l1 = 0.0f;
+    float acc[16][4];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[r][j] = 0.0f;
+    }
+
+    const int b_ld = threadIdx.x >> 4;
+    const int c_u4 = threadIdx.x & 15;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const __half z_h = __float2half(0.0f);
+    const __half* my_q = sm_q + wid * (8 * kKS);
+    __half*       my_p = sm_p + wid * (8 * kVtS);
+    const uint8_t t_bit = (uint8_t)(1u << wid);
+    const uint8_t full_q_mask = (uint8_t)((1u << q_cnt) - 1u);
+
+    for (int i0 = i_beg; i0 < i_end; i0 += kTile) {
+        const int nb = min(kTile, i_end - i0);
+#pragma unroll
+        for (int b0 = 0; b0 < kTile; b0 += 16) {
+            const int bb = b0 + b_ld;
+            if (bb < nb) {
+                const int i = i0 + bb;
+                bool from_tree = false;
+                int kv_pos = 0;
+                uint8_t mask = 0u;
+                if (is_dense) {
+                    if (i < pos0) {
+                        kv_pos = i;
+                        mask = full_q_mask;
+                    } else {
+                        const int j = i - pos0;
+                        from_tree = true;
+                        kv_pos = b * blk + j;
+                        const uint16_t jbit = (uint16_t)(1u << j);
+                        uint8_t mm = 0u;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w) {
+                            if (w < q_cnt && (sm_q_anc[w] & jbit) != 0u) mm |= (uint8_t)(1u << w);
+                        }
+                        mask = mm;
+                    }
+                } else if (i < u4) {
+                    const int gblk = __ldg(union_blocks + (i >> 2));
+                    kv_pos = (gblk << 2) + (i & 3);
+                    mask   = (uint8_t)((__ldg(union_masks + (i >> 2)) >> t_base) & 0xFFu);
+                } else if (i < u4 + n_past_tail) {
+                    kv_pos = past_tail_base + (i - u4);
+                    uint8_t mm = 0u;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        if (w < q_cnt && (sm_q_sel[w] & 1u) != 0u) mm |= (uint8_t)(1u << w);
+                    }
+                    mask = mm;
+                } else {
+                    const int j = i - (u4 + n_past_tail);
+                    from_tree = true;
+                    kv_pos = b * blk + j;
+                    const uint16_t jbit = (uint16_t)(1u << j);
+                    const uint8_t  dg_bit = (uint8_t)(1u << sm_node_dg[j]);
+                    uint8_t mm = 0u;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        if (w < q_cnt && (sm_q_anc[w] & jbit) != 0u && (sm_q_sel[w] & dg_bit) != 0u) {
+                            mm |= (uint8_t)(1u << w);
+                        }
+                    }
+                    mask = mm;
+                }
+                if (c_u4 == 0) sm_mask[bb] = mask;
+                if (from_tree) {
+                    qsa_load_kv16_to_smem<kVtS>(tkv_view, kv_pos, kvh, bb, c_u4, sm_k + bb * kKS, sm_vt);
+                } else {
+                    qsa_load_kv16_to_smem<kVtS>(cache, kv_pos, kvh, bb, c_u4, sm_k + bb * kKS, sm_vt);
+                }
+            } else {
+                if (c_u4 == 0) sm_mask[bb] = 0u;
+                reinterpret_cast<uint4*>(sm_k + bb * kKS + c_u4 * 16)[0] = z4;
+                reinterpret_cast<uint4*>(sm_k + bb * kKS + c_u4 * 16)[1] = z4;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) sm_vt[(c_u4 * 16 + j) * kVtS + bb] = z_h;
+            }
+        }
+        __syncthreads();
+
+        if (wid < q_cnt) {
+            const bool ok0 = (gid < nb) && ((sm_mask[gid] & t_bit) != 0u);
+            const bool ok1 = ((gid + 8) < nb) && ((sm_mask[gid + 8] & t_bit) != 0u);
+            const bool ok2 = ((gid + 16) < nb) && ((sm_mask[gid + 16] & t_bit) != 0u);
+            const bool ok3 = ((gid + 24) < nb) && ((sm_mask[gid + 24] & t_bit) != 0u);
+            if (__ballot_sync(0xFFFFFFFFu, ok0 || ok1 || ok2 || ok3) != 0u) {
+                float s0[4] = {0,0,0,0}, s1[4] = {0,0,0,0};
+#pragma unroll
+                for (int ki = 0; ki < 16; ++ki) {
+                    const int c0 = ki * 16 + tid * 2, c8 = c0 + 8;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(my_q + gid * kKS + c0);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(my_q + gid * kKS + c8);
+                    uint32_t a[4] = {
+                        *reinterpret_cast<const uint32_t*>(sm_k + gid * kKS + c0),
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 8) * kKS + c0),
+                        *reinterpret_cast<const uint32_t*>(sm_k + gid * kKS + c8),
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 8) * kKS + c8)
+                    };
+                    mma_f16_m16n8k16(s0, a, b0, b1);
+                    uint32_t a2[4] = {
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 16) * kKS + c0),
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 24) * kKS + c0),
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 16) * kKS + c8),
+                        *reinterpret_cast<const uint32_t*>(sm_k + (gid + 24) * kKS + c8)
+                    };
+                    mma_f16_m16n8k16(s1, a2, b0, b1);
+                }
+                if (!ok0) { s0[0] = -FLT_MAX; s0[1] = -FLT_MAX; }
+                if (!ok1) { s0[2] = -FLT_MAX; s0[3] = -FLT_MAX; }
+                if (!ok2) { s1[0] = -FLT_MAX; s1[1] = -FLT_MAX; }
+                if (!ok3) { s1[2] = -FLT_MAX; s1[3] = -FLT_MAX; }
+
+                float tm0 = fmaxf(fmaxf(s0[0], s0[2]), fmaxf(s1[0], s1[2]));
+                float tm1 = fmaxf(fmaxf(s0[1], s0[3]), fmaxf(s1[1], s1[3]));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 16));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 8));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 4));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 16));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 8));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 4));
+
+                const float new_m0 = fmaxf(m0, tm0), new_m1 = fmaxf(m1, tm1);
+                const float al0 = (m0 == -FLT_MAX) ? 0.0f : __expf(m0 - new_m0);
+                const float al1 = (m1 == -FLT_MAX) ? 0.0f : __expf(m1 - new_m1);
+
+                const float p00 = (ok0 && new_m0 != -FLT_MAX) ? __expf(s0[0] - new_m0) : 0.0f;
+                const float p01 = (ok0 && new_m1 != -FLT_MAX) ? __expf(s0[1] - new_m1) : 0.0f;
+                const float p02 = (ok1 && new_m0 != -FLT_MAX) ? __expf(s0[2] - new_m0) : 0.0f;
+                const float p03 = (ok1 && new_m1 != -FLT_MAX) ? __expf(s0[3] - new_m1) : 0.0f;
+                const float p10 = (ok2 && new_m0 != -FLT_MAX) ? __expf(s1[0] - new_m0) : 0.0f;
+                const float p11 = (ok2 && new_m1 != -FLT_MAX) ? __expf(s1[1] - new_m1) : 0.0f;
+                const float p12 = (ok3 && new_m0 != -FLT_MAX) ? __expf(s1[2] - new_m0) : 0.0f;
+                const float p13 = (ok3 && new_m1 != -FLT_MAX) ? __expf(s1[3] - new_m1) : 0.0f;
+
+                float tl0 = (p00 + p02) + (p10 + p12);
+                float tl1 = (p01 + p03) + (p11 + p13);
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 16);
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 8);
+                tl0 += __shfl_xor_sync(0xFFFFFFFFu, tl0, 4);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 16);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 8);
+                tl1 += __shfl_xor_sync(0xFFFFFFFFu, tl1, 4);
+
+                l0 = fmaf(l0, al0, tl0); m0 = new_m0;
+                l1 = fmaf(l1, al1, tl1); m1 = new_m1;
+
+                my_p[(tid * 2 + 0) * kVtS + gid     ] = __float2half_rn(p00);
+                my_p[(tid * 2 + 1) * kVtS + gid     ] = __float2half_rn(p01);
+                my_p[(tid * 2 + 0) * kVtS + gid + 8 ] = __float2half_rn(p02);
+                my_p[(tid * 2 + 1) * kVtS + gid + 8 ] = __float2half_rn(p03);
+                my_p[(tid * 2 + 0) * kVtS + gid + 16] = __float2half_rn(p10);
+                my_p[(tid * 2 + 1) * kVtS + gid + 16] = __float2half_rn(p11);
+                my_p[(tid * 2 + 0) * kVtS + gid + 24] = __float2half_rn(p12);
+                my_p[(tid * 2 + 1) * kVtS + gid + 24] = __float2half_rn(p13);
+                __syncwarp(0xFFFFFFFFu);
+
+#pragma unroll
+                for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                    acc[dv_t][0] *= al0; acc[dv_t][1] *= al1; acc[dv_t][2] *= al0; acc[dv_t][3] *= al1;
+                }
+#pragma unroll
+                for (int kb = 0; kb < kTile; kb += 16) {
+                    const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(my_p + gid * kVtS + kb + tid * 2 + 0);
+                    const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(my_p + gid * kVtS + kb + tid * 2 + 8);
+#pragma unroll
+                    for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                        const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                        uint32_t va[4] = {
+                            *reinterpret_cast<const uint32_t*>(sm_vt + dv0 * kVtS + kb + tid * 2 + 0),
+                            *reinterpret_cast<const uint32_t*>(sm_vt + dv1 * kVtS + kb + tid * 2 + 0),
+                            *reinterpret_cast<const uint32_t*>(sm_vt + dv0 * kVtS + kb + tid * 2 + 8),
+                            *reinterpret_cast<const uint32_t*>(sm_vt + dv1 * kVtS + kb + tid * 2 + 8)
+                        };
+                        mma_f16_m16n8k16(acc[dv_t], va, pb0, pb1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wid < q_cnt) {
+        const int th0 = t_me * kQsaQHeads + kvh * 8 + tid * 2 + 0, th1 = th0 + 1;
+        float* so0 = split_o_b + ((size_t)th0 * kQsaSplits + sp) * 256;
+        float* so1 = split_o_b + ((size_t)th1 * kQsaSplits + sp) * 256;
+#pragma unroll
+        for (int dv_t = 0; dv_t < 16; ++dv_t) {
+            const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+            so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
+            so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
+        }
+        if (gid == 0) {
+            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 0] = m0;
+            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 1] = l0;
+            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 0] = m1;
+            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 1] = l1;
+        }
+    }
+}
+
+// DDTree QSA Commit (Grid = B, Block = 256): copies accepted path KV into cache & updates idx_k_comp + idx_k_tail!
+__global__ void k_qsa_commit_tree_batch(const BatchStepMeta* __restrict__ meta,
+                                        const __nv_bfloat16* __restrict__ w_iknorm,
+                                        int qi, int verify_blk) {
+    const int b        = blockIdx.x;
+    const int d        = threadIdx.x; // 0..255
+    const int lane     = d & 31, wid = d >> 5;
+    const int pos0     = meta->pos_start[b];
+    const int rdelta   = meta->rope_delta[b];
+    const int n_accept = meta->n_commit[b];
+    if (n_accept <= 0) return;
+
+    const QsaLayerCache cache = meta->qsa_cache[qi][b];
+    const QsaTreeKvBuf  tkv   = meta->qsa_tree_kv[qi];
+
+    // 1) Copy winning accepted path's K/V from tkv into committed cache[pos0 .. pos0 + n_accept - 1]
+    for (int k = 0; k < n_accept; ++k) {
+        const int src_node = b * verify_blk + (int)meta->commit_path[b][k];
+        const int dst_pos  = pos0 + k;
+        for (int h = 0; h < kQsaKVHeads; ++h) {
+            const size_t src_off = ((size_t)src_node * kQsaKVHeads + h) * 256 + d;
+            const size_t dst_off = ((size_t)dst_pos  * kQsaKVHeads + h) * 256 + d;
+            if (cache.kv_dtype == KvDType::BF16) {
+                cache.k_bf16[dst_off] = tkv.k_bf16[src_off];
+                cache.v_bf16[dst_off] = tkv.v_bf16[src_off];
+            } else {
+                cache.k_fp8[dst_off] = tkv.k_fp8[src_off];
+                cache.v_fp8[dst_off] = tkv.v_fp8[src_off];
+                if (d == 0) {
+                    cache.k_scale[(size_t)dst_pos * kQsaKVHeads + h] = tkv.k_scale[(size_t)src_node * kQsaKVHeads + h];
+                    cache.v_scale[(size_t)dst_pos * kQsaKVHeads + h] = tkv.v_scale[(size_t)src_node * kQsaKVHeads + h];
+                }
+            }
+        }
+    }
+
+    // 2) Update idx_k_comp (for any group completed along accepted path) & idx_k_tail (EXACT 0-ULP!)
+    __shared__ float sm_tail[4][128], sm_mean[128], sm_red[4];
+    int tail_len = pos0 & 3;
+    if (d < 128) {
+        for (int i = 0; i < tail_len; ++i) sm_tail[i][d] = bf16_to_f32(cache.idx_k_tail[(size_t)i * 128 + d]);
+    }
+    __syncthreads();
+    const float wn = (d < 128) ? (1.0f + bf16_to_f32(__ldg(w_iknorm + d))) : 0.0f;
+
+    for (int k = 0; k < n_accept; ++k) {
+        const int src_node = b * verify_blk + (int)meta->commit_path[b][k];
+        if (d < 128) {
+            sm_tail[tail_len][d] = bf16_to_f32(tkv.idx_k_raw[(size_t)src_node * 128 + d]);
+        }
+        ++tail_len;
+        if (tail_len == 4) {
+            const int g = (pos0 + k) >> 2;
+            const int g_pos = g << 2;
+            float m = 0.0f;
+            if (d < 128) {
+                m = 0.25f * (sm_tail[0][d] + sm_tail[1][d] + sm_tail[2][d] + sm_tail[3][d]);
+                m = bf16_to_f32(f32_to_bf16(m));
+                float ss = warp_reduce_sum(m * m);
+                if (lane == 0) sm_red[wid] = ss;
+            }
+            __syncthreads();
+            if (wid == 0) {
+                float s = warp_reduce_sum((lane < 4) ? sm_red[lane] : 0.0f);
+                if (lane == 0) sm_red[0] = rsqrtf(s / 128.0f + kRmsEps);
+            }
+            __syncthreads();
+            if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
+            __syncthreads();
+            __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+            if (d < 32) {
+                float x0 = sm_mean[d], x1 = sm_mean[d + 32];
+                apply_rope64_pair(x0, x1, g_pos + rdelta, d);
+                dst[d] = f32_to_bf16(x0); dst[d + 32] = f32_to_bf16(x1);
+            } else if (d >= 64 && d < 128) {
+                dst[d] = f32_to_bf16(sm_mean[d]);
+            }
+            tail_len = 0;
+            __syncthreads();
+        }
+    }
+    if (d < 128) {
+        for (int i = 0; i < tail_len; ++i) cache.idx_k_tail[(size_t)i * 128 + d] = f32_to_bf16(sm_tail[i][d]);
+    }
+}
+
 } // namespace
 
 static inline void qsa_register_pdl() {
@@ -19704,7 +20529,8 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
                             __nv_bfloat16* fp8_scratch,
                             int B, int blk,
                             bool is_verify,
-                            cudaStream_t stream) {
+                            cudaStream_t stream,
+                            bool is_tree) {
     const int T_tot = B * blk;
     if (T_tot <= 0) return;
     qsa_register_pdl();
@@ -19732,6 +20558,35 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
     m1(t_in);
 
     // 2) Single-launch 3D-grid Prep + Indexer + Attention across ALL B slots (100% static CUDA Graph safe!)
+    if (is_tree && is_verify && blk >= 2 && blk <= kMaxTreeNodes) {
+        constexpr int kTreeBuildSmem = kTreeUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t)); // 128 KiB
+        constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+        static bool tree_attr_set = false;
+        if (!tree_attr_set) {
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            tree_attr_set = true;
+        }
+        k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, B), 256, 0, stream>>>(
+            scratch_qgate, scratch_k, scratch_v, scratch_iqk,
+            w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+            d_meta, qsa_layer_idx, blk);
+        k_qsa_idx_score_tree_mma_batch<<<dim3(56, B), 128, 0, stream>>>(
+            scratch_iqk, d_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf), blk);
+        k_qsa_idx_topk_tree_batch_v2<<<dim3(blk, B), 256, 0, stream>>>(
+            static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_meta, blk);
+        k_qsa_build_union_tree_batch<<<B, 512, kTreeBuildSmem, stream>>>(
+            scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_meta, blk);
+        const int n_qblk = (blk + 7) / 8;
+        k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, B), 256, kAttnSmem, stream>>>(
+            scratch_qgate, d_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
+            scratch_split_o, scratch_split_ml, blk);
+        k_qsa_attn_split2<<<T_tot * kQsaQHeads, 256, 0, stream>>>(
+            scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+        dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false);
+        return;
+    }
+
     m0();
     k_qsa_prep_fused_smallt_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, B), 256, 0, stream>>>(
         scratch_qgate, scratch_k, scratch_v, scratch_iqk,
@@ -19858,6 +20713,15 @@ void qsa_commit_tail_batch_meta(const BatchStepMeta* d_meta, int qsa_layer_idx, 
     k_qsa_commit_tail_batch<<<B, 128, 0, stream>>>(d_meta, qsa_layer_idx);
 }
 
+void qsa_commit_tree_batch_meta(const BatchStepMeta* d_meta,
+                                const __nv_bfloat16* w_iknorm,
+                                int qsa_layer_idx,
+                                int B, int verify_blk,
+                                cudaStream_t stream) {
+    if (B <= 0) return;
+    k_qsa_commit_tree_batch<<<B, 256, 0, stream>>>(d_meta, w_iknorm, qsa_layer_idx, verify_blk);
+}
+
 void qsa_test_attn_compare(cublasHandle_t cublas,
                            const __nv_bfloat16* q_gate,
                            const QsaLayerCache& cache,
@@ -19961,6 +20825,168 @@ void qsa_test_indexer_tiled_compare(cublasHandle_t cublas,
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(dq); cudaFree(dk); cudaFree(do_t);
     }
+}
+
+void qsa_test_tree_vs_linear_compare(const __nv_bfloat16* qg_in,
+                                     const __nv_bfloat16* k_in,
+                                     const __nv_bfloat16* v_in,
+                                     const __nv_bfloat16* iqk_in,
+                                     const __nv_bfloat16* w_qnorm,
+                                     const __nv_bfloat16* w_knorm,
+                                     const __nv_bfloat16* w_iqnorm,
+                                     const __nv_bfloat16* w_iknorm,
+                                     const BatchStepMeta* d_meta_lin,
+                                     const BatchStepMeta* d_meta_tree,
+                                     void* scratch_idx,
+                                     int32_t* topk_lin,
+                                     int32_t* topk_tree,
+                                     float* split_o,
+                                     float* split_ml,
+                                     __nv_bfloat16* out_lin,
+                                     __nv_bfloat16* out_tree,
+                                     int blk,
+                                     cudaStream_t stream) {
+    // Copy mutable qg and iqk so both paths see identical pre-norm inputs!
+    __nv_bfloat16 *qg_a = nullptr, *iqk_a = nullptr, *qg_b = nullptr, *iqk_b = nullptr;
+    const size_t qg_bytes  = (size_t)blk * kQsaQGateDim * 2;
+    const size_t iqk_bytes = (size_t)blk * kIdxProjDim  * 2;
+    CUDA_CHECK(cudaMalloc(&qg_a, qg_bytes));  CUDA_CHECK(cudaMalloc(&iqk_a, iqk_bytes));
+    CUDA_CHECK(cudaMalloc(&qg_b, qg_bytes));  CUDA_CHECK(cudaMalloc(&iqk_b, iqk_bytes));
+    CUDA_CHECK(cudaMemcpyAsync(qg_a,  qg_in,  qg_bytes,  cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(iqk_a, iqk_in, iqk_bytes, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(qg_b,  qg_in,  qg_bytes,  cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(iqk_b, iqk_in, iqk_bytes, cudaMemcpyDeviceToDevice, stream));
+
+    // 1) Baseline linear path
+    constexpr int kBuildSmem     = kSmallUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
+    constexpr int kTreeBuildSmem = kTreeUnionHash  * (int)(sizeof(int32_t) + sizeof(uint32_t));
+    constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+
+    k_qsa_prep_fused_smallt_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 1), 256, 0, stream>>>(
+        qg_a, k_in, v_in, iqk_a, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_lin, 0, blk, true);
+    k_qsa_idx_score_smallt_mma_batch<<<dim3(56, 1), 128, 0, stream>>>(
+        iqk_a, d_meta_lin, 0, static_cast<float*>(scratch_idx), blk);
+    k_qsa_idx_topk_smallt_batch_v2<<<dim3(blk, 1), 256, 0, stream>>>(
+        static_cast<const float*>(scratch_idx), topk_lin, d_meta_lin, blk);
+    k_qsa_build_union_smallt_batch<<<1, 512, kBuildSmem, stream>>>(
+        topk_lin, static_cast<uint8_t*>(scratch_idx), d_meta_lin, blk);
+    k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
+        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
+    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
+
+    // 2) DDTree path
+    k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, 1), 256, 0, stream>>>(
+        qg_b, k_in, v_in, iqk_b, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_tree, 0, blk);
+    k_qsa_idx_score_tree_mma_batch<<<dim3(56, 1), 128, 0, stream>>>(
+        iqk_b, d_meta_tree, 0, static_cast<float*>(scratch_idx), blk);
+    k_qsa_idx_topk_tree_batch_v2<<<dim3(blk, 1), 256, 0, stream>>>(
+        static_cast<const float*>(scratch_idx), topk_tree, d_meta_tree, blk);
+    k_qsa_build_union_tree_batch<<<1, 512, kTreeBuildSmem, stream>>>(
+        topk_tree, static_cast<uint8_t*>(scratch_idx), d_meta_tree, blk);
+    const int n_qblk = (blk + 7) / 8;
+    k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
+        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
+    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaFree(qg_a); cudaFree(iqk_a); cudaFree(qg_b); cudaFree(iqk_b);
+}
+
+void qsa_test_tree_only_run(const __nv_bfloat16* qg_in,
+                            const __nv_bfloat16* k_in,
+                            const __nv_bfloat16* v_in,
+                            const __nv_bfloat16* iqk_in,
+                            const __nv_bfloat16* w_qnorm,
+                            const __nv_bfloat16* w_knorm,
+                            const __nv_bfloat16* w_iqnorm,
+                            const __nv_bfloat16* w_iknorm,
+                            const BatchStepMeta* d_meta_tree,
+                            void* scratch_idx,
+                            int32_t* topk_tree,
+                            float* split_o,
+                            float* split_ml,
+                            __nv_bfloat16* out_tree,
+                            int blk,
+                            cudaStream_t stream) {
+    __nv_bfloat16 *qg_b = nullptr, *iqk_b = nullptr;
+    const size_t qg_bytes  = (size_t)blk * kQsaQGateDim * 2;
+    const size_t iqk_bytes = (size_t)blk * kIdxProjDim  * 2;
+    CUDA_CHECK(cudaMalloc(&qg_b, qg_bytes));
+    CUDA_CHECK(cudaMalloc(&iqk_b, iqk_bytes));
+    CUDA_CHECK(cudaMemcpyAsync(qg_b,  qg_in,  qg_bytes,  cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(iqk_b, iqk_in, iqk_bytes, cudaMemcpyDeviceToDevice, stream));
+
+    constexpr int kTreeBuildSmem = kTreeUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
+    constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+
+    k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, 1), 256, 0, stream>>>(
+        qg_b, k_in, v_in, iqk_b, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_tree, 0, blk);
+    k_qsa_idx_score_tree_mma_batch<<<dim3(56, 1), 128, 0, stream>>>(
+        iqk_b, d_meta_tree, 0, static_cast<float*>(scratch_idx), blk);
+    k_qsa_idx_topk_tree_batch_v2<<<dim3(blk, 1), 256, 0, stream>>>(
+        static_cast<const float*>(scratch_idx), topk_tree, d_meta_tree, blk);
+    k_qsa_build_union_tree_batch<<<1, 512, kTreeBuildSmem, stream>>>(
+        topk_tree, static_cast<uint8_t*>(scratch_idx), d_meta_tree, blk);
+    const int n_qblk = (blk + 7) / 8;
+    k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
+        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
+    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaFree(qg_b);
+    cudaFree(iqk_b);
+}
+
+void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
+                              const __nv_bfloat16* k_in,
+                              const __nv_bfloat16* v_in,
+                              const __nv_bfloat16* iqk_in,
+                              const __nv_bfloat16* w_qnorm,
+                              const __nv_bfloat16* w_knorm,
+                              const __nv_bfloat16* w_iqnorm,
+                              const __nv_bfloat16* w_iknorm,
+                              const BatchStepMeta* d_meta_lin,
+                              void* scratch_idx,
+                              int32_t* topk_lin,
+                              float* split_o,
+                              float* split_ml,
+                              __nv_bfloat16* out_lin,
+                              int blk,
+                              cudaStream_t stream) {
+    __nv_bfloat16 *qg_a = nullptr, *iqk_a = nullptr;
+    const size_t qg_bytes  = (size_t)blk * kQsaQGateDim * 2;
+    const size_t iqk_bytes = (size_t)blk * kIdxProjDim  * 2;
+    CUDA_CHECK(cudaMalloc(&qg_a, qg_bytes));
+    CUDA_CHECK(cudaMalloc(&iqk_a, iqk_bytes));
+    CUDA_CHECK(cudaMemcpyAsync(qg_a,  qg_in,  qg_bytes,  cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(iqk_a, iqk_in, iqk_bytes, cudaMemcpyDeviceToDevice, stream));
+
+    constexpr int kBuildSmem = kSmallUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
+    constexpr int kAttnSmem  = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+
+    k_qsa_prep_fused_smallt_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 1), 256, 0, stream>>>(
+        qg_a, k_in, v_in, iqk_a, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_lin, 0, blk, true);
+    k_qsa_idx_score_smallt_mma_batch<<<dim3(56, 1), 128, 0, stream>>>(
+        iqk_a, d_meta_lin, 0, static_cast<float*>(scratch_idx), blk);
+    k_qsa_idx_topk_smallt_batch_v2<<<dim3(blk, 1), 256, 0, stream>>>(
+        static_cast<const float*>(scratch_idx), topk_lin, d_meta_lin, blk);
+    k_qsa_build_union_smallt_batch<<<1, 512, kBuildSmem, stream>>>(
+        topk_lin, static_cast<uint8_t*>(scratch_idx), d_meta_lin, blk);
+    k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
+        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
+    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaFree(qg_a);
+    cudaFree(iqk_a);
 }
 
 } // namespace pico

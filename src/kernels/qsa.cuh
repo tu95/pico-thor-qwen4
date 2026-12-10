@@ -60,6 +60,7 @@ void qsa_forward_batch(cublasHandle_t cublas,
                        const int*     rope_deltas = nullptr);
 
 // Static-CUDA-Graph-safe 3D-grid batched QSA forward (1 launch per phase across all B slots!).
+// When is_tree == true: runs 0-ULP exact DDTree QSA verify (blk in 2..16) with path-specific indexer & ancestor attention!
 void qsa_forward_batch_meta(cublasHandle_t cublas,
                             const QsaWeights& w,
                             const BatchStepMeta* d_meta,
@@ -71,14 +72,15 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
                             __nv_bfloat16* scratch_v,       // [B * blk, 512]
                             __nv_bfloat16* scratch_iqk,     // [B * blk, 640]
                             __nv_bfloat16* scratch_attn_out,// [B * blk, 4096]
-                            void*          scratch_idx_buf, // >= 16 MiB
+                            void*          scratch_idx_buf, // >= 32 MiB
                             int32_t*       scratch_topk_groups, // [B * blk, 512]
                             float*         scratch_split_o, // [B * blk * 16 * kQsaSplits * 256]
                             float*         scratch_split_ml,// [B * blk * 16 * kQsaSplits * 2]
                             __nv_bfloat16* fp8_scratch,
-                            int B, int blk,                 // blk in 1..8
+                            int B, int blk,                 // blk in 1..16
                             bool is_verify,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            bool is_tree = false);
 
 void qsa_commit_tail(QsaLayerCache& cache,
                      int pos_start,
@@ -88,6 +90,13 @@ void qsa_commit_tail(QsaLayerCache& cache,
 void qsa_commit_tail_batch_meta(const BatchStepMeta* d_meta,
                                 int qsa_layer_idx,
                                 int B,
+                                cudaStream_t stream);
+
+// Static-CUDA-Graph-safe batched DDTree QSA commit: copies winning accepted path KV + updates idx_k_comp & idx_k_tail!
+void qsa_commit_tree_batch_meta(const BatchStepMeta* d_meta,
+                                const __nv_bfloat16* w_iknorm,
+                                int qsa_layer_idx,
+                                int B, int verify_blk,
                                 cudaStream_t stream);
 
 // Unit-test helper: compare Blackwell tcgen05 (Dense & Sparse Union-32) vs exact FP32 direct kernel!
@@ -127,5 +136,61 @@ void qsa_test_indexer_tiled_compare(cublasHandle_t cublas,
                                     int pos_start,
                                     int T,
                                     cudaStream_t stream);
+
+// Unit-test helper: compare DDTree QSA prep + indexer + union + split1/split2 (N<=16) vs baseline linear smallt_batch!
+void qsa_test_tree_vs_linear_compare(const __nv_bfloat16* qg_in,
+                                     const __nv_bfloat16* k_in,
+                                     const __nv_bfloat16* v_in,
+                                     const __nv_bfloat16* iqk_in,
+                                     const __nv_bfloat16* w_qnorm,
+                                     const __nv_bfloat16* w_knorm,
+                                     const __nv_bfloat16* w_iqnorm,
+                                     const __nv_bfloat16* w_iknorm,
+                                     const BatchStepMeta* d_meta_lin,
+                                     const BatchStepMeta* d_meta_tree,
+                                     void* scratch_idx,
+                                     int32_t* topk_lin,
+                                     int32_t* topk_tree,
+                                     float* split_o,
+                                     float* split_ml,
+                                     __nv_bfloat16* out_lin,
+                                     __nv_bfloat16* out_tree,
+                                     int blk,
+                                     cudaStream_t stream);
+
+// Unit-test helper: run full DDTree QSA pipeline (prep + idx + topk + union + split1/split2) for N<=16!
+void qsa_test_tree_only_run(const __nv_bfloat16* qg_in,
+                            const __nv_bfloat16* k_in,
+                            const __nv_bfloat16* v_in,
+                            const __nv_bfloat16* iqk_in,
+                            const __nv_bfloat16* w_qnorm,
+                            const __nv_bfloat16* w_knorm,
+                            const __nv_bfloat16* w_iqnorm,
+                            const __nv_bfloat16* w_iknorm,
+                            const BatchStepMeta* d_meta_tree,
+                            void* scratch_idx,
+                            int32_t* topk_tree,
+                            float* split_o,
+                            float* split_ml,
+                            __nv_bfloat16* out_tree,
+                            int blk,
+                            cudaStream_t stream);
+
+void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
+                              const __nv_bfloat16* k_in,
+                              const __nv_bfloat16* v_in,
+                              const __nv_bfloat16* iqk_in,
+                              const __nv_bfloat16* w_qnorm,
+                              const __nv_bfloat16* w_knorm,
+                              const __nv_bfloat16* w_iqnorm,
+                              const __nv_bfloat16* w_iknorm,
+                              const BatchStepMeta* d_meta_lin,
+                              void* scratch_idx,
+                              int32_t* topk_lin,
+                              float* split_o,
+                              float* split_ml,
+                              __nv_bfloat16* out_lin,
+                              int blk,
+                              cudaStream_t stream);
 
 } // namespace pico
