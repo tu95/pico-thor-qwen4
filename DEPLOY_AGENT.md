@@ -30,7 +30,7 @@ df -h .
 
 Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
-- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `v0.6.0` `sm_110a` single binary** from GitHub Release `v0.6.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
+- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `v0.7.0` `sm_110a` single binary** from GitHub Release `v0.7.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
 - **Python**: **NOT required at runtime!** The `pico-qwen4` binary embeds a pure C++20 SGLang-parity HTTP/SSE server (OpenAI Chat / Completions / Responses, Anthropic Messages, Prometheus `/metrics`, native tokenizer & vision preprocessor) plus the built-in Web UI (`/` and `/api-monitor`).
 - **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
 
@@ -47,13 +47,13 @@ Requirements:
 
 ---
 
-## 2. Clone Repository & Pull Release `v0.6.0` CUDA 13 Runtime + Prebuilt Binary (Zero Python Runtime Deps)
+## 2. Clone Repository & Pull Release `v0.7.0` CUDA 13 Runtime + Prebuilt Binary (Zero Python Runtime Deps)
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + verified prebuilt v0.6.0 Wave-6 binary
+# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + verified prebuilt v0.7.0 binary
 # (automatically verifies SHA256; falls back to python3 if curl/wget are absent)
 ./scripts/setup_cuda13_thor.sh
 ```
@@ -61,7 +61,7 @@ cd pico-thor-qwen4
 Notes:
 - If already cloned, run `git pull --ff-only origin main` before `./scripts/setup_cuda13_thor.sh`.
 - **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls an extra `72 MiB` offline `nvcc 13.2` package) and then run `make -j$(nproc)`.
-- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.6.0` files (`pico-thor-cuda13-runtime-v0.6.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
+- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.7.0` files (`pico-thor-cuda13-runtime-v0.7.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
 
 ---
 
@@ -117,7 +117,7 @@ Thanks to the embedded `$ORIGIN/../cuda13` `RPATH`, `./build/pico-qwen4` automat
 # (Optional, only if you passed --with-toolkit and want to compile from source)
 # make -j$(nproc)
 
-# 1) 63 sm_110a kernel unit tests (incl. Mode 9 Grouped NVFP4 & 5 ViT tests; no weights required)
+# 1) 70 sm_110a kernel unit tests (incl. Mode 9 Grouped NVFP4, DDTree, QSA v8/2-pass, penalties & ViT; no weights required)
 ./build/pico-qwen4 --test-kernels
 
 # 2) Verify 100% bit-exact greedy parity (DFlash2 ON vs OFF)
@@ -128,7 +128,7 @@ Thanks to the embedded `$ORIGIN/../cuda13` `RPATH`, `./build/pico-qwen4` automat
   --test-parity --max-tokens 128
 ```
 
-Verify BOTH checks print `PASS` (**`63/63`** kernel tests including `moe_tcgen05_nvfp4 rel_l2=0, max_err=0`, and **`100% BIT-EXACT`** parity).
+Verify BOTH checks print `PASS` (**`70/70`** kernel tests including `moe_tcgen05_nvfp4 rel_l2=0, max_err=0`, and **`100% BIT-EXACT`** parity).
 
 ---
 

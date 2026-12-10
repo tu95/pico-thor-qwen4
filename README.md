@@ -57,9 +57,10 @@
 ### 手动 3 步部署
 
 ```bash
-# 1. 拉取代码 + 离线 CUDA 13.2 compat / cuBLAS 13.11 运行时（加 --with-toolkit 可在本机源码重编 v0.7.0）
+# 1. 拉取代码 + 离线 CUDA 13.2 compat / cuBLAS 13.11 运行时 + 预编译 v0.7.0 二进制（零编译开箱即用）
 git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
-./scripts/setup_cuda13_thor.sh --with-toolkit && make -j$(nproc)
+./scripts/setup_cuda13_thor.sh
+# （可选：如需本机从源码重编，追加 --with-toolkit 并执行 make -j$(nproc)）
 
 # 2. 下载原始 HF Safetensors 权重（零格式转换）
 mkdir -p models

@@ -57,9 +57,10 @@ Follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.
 ### Manual 3-Step Setup
 
 ```bash
-# 1. Clone + install self-contained CUDA 13.2 compat / cuBLAS 13.11 runtime (--with-toolkit builds v0.7.0 from source)
+# 1. Clone + install self-contained CUDA 13.2 compat / cuBLAS 13.11 runtime + prebuilt v0.7.0 binary (zero compile)
 git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
-./scripts/setup_cuda13_thor.sh --with-toolkit && make -j$(nproc)
+./scripts/setup_cuda13_thor.sh
+# (Optional: pass --with-toolkit && make -j$(nproc) to rebuild from source)
 
 # 2. Download raw HF Safetensors weights (zero conversion)
 mkdir -p models

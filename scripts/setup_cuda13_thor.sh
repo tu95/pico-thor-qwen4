@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${PICO_GH_REPO:-tu95/pico-thor-qwen4}"
-VERSION="${PICO_RELEASE_TAG:-v0.6.0}"
+VERSION="${PICO_RELEASE_TAG:-v0.7.0}"
 MIRROR="${PICO_GH_MIRROR:-}"
 WITH_TOOLKIT=0
 KEEP_BINARY=0
@@ -36,7 +36,7 @@ Options:
 
 Environment overrides:
   PICO_GH_REPO         GitHub repository (default: tu95/pico-thor-qwen4)
-  PICO_RELEASE_TAG     Release tag (default: v0.6.0)
+  PICO_RELEASE_TAG     Release tag (default: v0.7.0)
   PICO_GH_MIRROR       Optional URL prefix (e.g. https://gh-proxy.com/)
 EOF
 }
