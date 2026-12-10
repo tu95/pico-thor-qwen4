@@ -36,6 +36,8 @@ void print_usage(const char* prog) {
         "  --kv-dtype fp8|bf16    QSA KV cache dtype (default: fp8)\n"
         "  --max-slots N          Max concurrent slots 1..8 (default: 4)\n"
         "  --max-context N        Max context per slot (default: 262144)\n"
+        "  --kv-ram-cache-gb F    Optional L2 compact GPU-RAM prefix cache in GiB, 0=off (default: 0)\n"
+        "  --kv-ram-min-tokens N  Min checkpoint tokens eligible for L2-RAM offload (default: 4096)\n"
         "  --test-kernels         Run sm_110a PTX kernel self-tests only\n"
         "  --test-prefix-cache    Verify 100%% bit-exact GPU prefix cache (Tip + Anchor + Cancel-Resume)\n"
         "  --test-parity          Verify 100%% greedy token parity DFlash2 ON vs OFF\n"
@@ -624,6 +626,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-slots")    cfg.max_slots = std::stoi(need("--max-slots"));
         else if (a == "--max-context")  cfg.max_context = std::stoi(need("--max-context"));
+        else if (a == "--kv-ram-cache-gb")   cfg.kv_ram_cache_gb = std::stod(need("--kv-ram-cache-gb"));
+        else if (a == "--kv-ram-min-tokens") cfg.kv_ram_min_tokens = std::stoi(need("--kv-ram-min-tokens"));
         else if (a == "--test-kernels") test_kernels = true;
         else if (a == "--test-prefix-cache") test_prefix = true;
         else if (a == "--test-parity")  test_parity = true;

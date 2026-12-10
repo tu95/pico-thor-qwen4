@@ -847,14 +847,25 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
     }
 
+    // Optional L2 Compact GPU-RAM Prefix Cache (--kv-ram-cache-gb, DISABLED by default!)
+    if (cfg_.kv_ram_cache_gb > 0.0) {
+        KvL2Config l2c{};
+        l2c.ram_cache_bytes = (size_t)(cfg_.kv_ram_cache_gb * (double)(1ull << 30));
+        l2c.min_tokens      = std::max(256, cfg_.kv_ram_min_tokens);
+        l2c.kv_dtype        = cfg_.kv_dtype;
+        l2c.use_dflash      = cfg_.enable_dflash && weights_.dflash2.loaded;
+        l2_cache_.init(l2c);
+    }
+
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[pico-qwen4] Engine ready: %d slots x %d ctx (kv=%s, vision=%s, ckpts=%d+%d, slots=%.2f GiB), GPU free=%.2f / %.2f GiB\n",
+    fprintf(stderr, "[pico-qwen4] Engine ready: %d slots x %d ctx (kv=%s, vision=%s, ckpts=%d+%d, slots=%.2f GiB, l2_ram=%.2f GiB), GPU free=%.2f / %.2f GiB\n",
             cfg_.max_slots, cfg_.max_context,
             cfg_.kv_dtype == KvDType::FP8 ? "fp8" : "bf16",
             weights_.vision.loaded ? "bf16-vit" : "off",
             slot_tip_ckpts_, slot_anchor_ckpts_,
             (double)total_slot_vram / (double)(1ull << 30),
+            (double)l2_cache_.stats().cap_bytes / (double)(1ull << 30),
             (double)free_b / (double)(1ull << 30),
             (double)total_b / (double)(1ull << 30));
     return true;
@@ -3003,6 +3014,7 @@ void Engine::clear_all_prefix_caches() {
     for (int s = 0; s < cfg_.max_slots; ++s) {
         slots_[s].clear_prefix_cache();
     }
+    l2_cache_.clear();
 }
 
 void Engine::flush_pending_commits() {
@@ -3124,8 +3136,51 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     }
     const bool do_clone = (clone_src_sid >= 0 && clone_pos >= 256 &&
                            (local_pos == 0 || clone_pos >= local_pos + 512));
+    const int l1_best_pos = do_clone ? clone_pos : local_pos;
 
-    if (do_clone) {
+    // Optional L2 Compact GPU-RAM Prefix Cache lookup (pure text, strictly better than L1 match!)
+    KvL2Match l2_match{};
+    if (allow_prefix_cache && !has_images && l2_cache_.enabled()) {
+        const int min_l2 = (l1_best_pos > 0) ? (l1_best_pos + 512) : 0;
+        l2_match = l2_cache_.find_best_match(s.prompt_ids, min_l2, use_df2);
+    }
+
+    // If we are about to overwrite `slot` (evicting a previous cached conversation), offload its deepest
+    // checkpoint into L2-RAM compact pool first (~3-8 ms D2D, 0 disk writes!) while pinning `l2_match`!
+    const bool will_overwrite_slot = l2_match.found || do_clone || (ck_idx < 0);
+    if (will_overwrite_slot && l2_cache_.enabled() && slot.cached_images.empty() && !slot.cached_tokens.empty()) {
+        int ev_ck = -1, ev_pos = 0;
+        for (int c = 0; c < slot_total_ckpts_; ++c) {
+            if (slot.ckpts[c].pos > ev_pos ||
+                (slot.ckpts[c].pos == ev_pos && ev_ck >= 0 &&
+                 slot.ckpts[c].df_ring_populated && !slot.ckpts[ev_ck].df_ring_populated)) {
+                ev_pos = slot.ckpts[c].pos;
+                ev_ck = c;
+            }
+        }
+        if (ev_ck >= 0 && ev_pos >= l2_cache_.min_tokens()) {
+            l2_cache_.save_evicted(slot, ev_ck, stream_main_, l2_match.found ? l2_match.full_hash64 : 0ull);
+        }
+    }
+
+    if (l2_match.found) {
+        const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - l2_match.pos) < kDfWindow);
+        bool df_restored = false;
+        int df_valid_from = 0;
+        if (l2_cache_.restore_match(l2_match, slot, need_df_restore, stream_main_, df_restored, df_valid_from)) {
+            if (df_restored) {
+                save_checkpoint(slot, pick_tip_ckpt_slot(slot), l2_match.pos, true, df_valid_from);
+            } else if (l2_match.pos >= 2048) {
+                save_checkpoint(slot, pick_anchor_ckpt_slot(slot, l2_match.pos), l2_match.pos, false, 0);
+            }
+            s.prefill_off = l2_match.pos;
+            s.stats.cached_tokens = l2_match.pos;
+        } else {
+            slot.reset(stream_main_);
+            s.prefill_off = 0;
+            s.stats.cached_tokens = 0;
+        }
+    } else if (do_clone) {
         const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - clone_pos) < kDfWindow);
         clone_checkpoint_from_slot(slot, slots_[clone_src_sid], clone_src_ck, need_df_restore);
         s.prefill_off = clone_pos;
@@ -7088,6 +7143,57 @@ bool Engine::run_prefix_cache_selftest() {
             }
             fprintf(stderr, "  [PASS] Sticky [8K..32K] anchor protection (%d anchors/slot): 14336 preserved across 49K..98K!\n",
                     slot_anchor_ckpts_);
+        }
+    }
+
+    // TEST I: Optional L2 Compact GPU-RAM Prefix Cache round-trip (evict -> wipe L1 -> restore -> 0.000000 BIT-EXACT!)
+    {
+        const bool was_enabled = l2_cache_.enabled();
+        const int  orig_min    = l2_cache_.min_tokens();
+        bool temp_l2 = false;
+        if (!was_enabled) {
+            KvL2Config l2c{};
+            l2c.ram_cache_bytes = 256ULL << 20; // 256 MiB temp pool for unit test
+            l2c.min_tokens      = 256;
+            l2c.kv_dtype        = cfg_.kv_dtype;
+            l2c.use_dflash      = cfg_.enable_dflash && weights_.dflash2.loaded;
+            l2_cache_.init(l2c);
+            temp_l2 = l2_cache_.enabled();
+        } else {
+            l2_cache_.set_min_tokens(256);
+        }
+        if (l2_cache_.enabled()) {
+            clear_all_prefix_caches();
+            std::vector<int32_t> got_i1, got_i2, got_evict;
+            std::vector<float> lg_l2;
+            GenerateStats st_i1, st_i2, st_evict;
+            // 1) Populate L1 slot 0 with p_dense1 (517 tok)
+            run_session_once(p_dense1, true, got_i1, st_i1);
+            // 2) Evict slot 0 directly into L2-RAM by running an unrelated prompt on slot 0
+            std::vector<int32_t> unrelated = {7771, 7772, 7773, 7774, 7775, 7776, 7777, 7778};
+            {
+                ActiveSession sev;
+                sev.prompt_ids = unrelated;
+                sev.params = sp;
+                start_session(sev, 0, true);
+                while (sev.phase == ActiveSession::Phase::PREFILL) step_prefill_chunk(sev, false, false);
+            }
+            // 3) Wipe ALL L1 GPU slot caches (keeping L2-RAM intact!)
+            for (int si = 0; si < cfg_.max_slots; ++si) slots_[si].clear_prefix_cache();
+            // 4) Run p_dense2 (546 tok) -> MUST hit L2-RAM at 517 tok with 0.000000 BIT-EXACT logits!
+            run_session_once(p_dense2, true, got_i2, st_i2, &lg_l2);
+            float i_maxd = 0; double i_cos = 0; int i_top1 = 0;
+            logit_stats(lg_ref_d, lg_l2, i_maxd, i_cos, i_top1);
+            const auto l2st = l2_cache_.stats();
+            if (temp_l2) l2_cache_.shutdown();
+            else         l2_cache_.set_min_tokens(orig_min);
+            if (st_i2.cached_tokens != 517 || i_maxd != 0.0f || l2st.hits < 1) {
+                fprintf(stderr, "  [FAIL] L2-RAM round-trip: cached=%d (want 517) hits=%llu max_logit_diff=%g (want 0.0)!\n",
+                        st_i2.cached_tokens, (unsigned long long)l2st.hits, i_maxd);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] L2-RAM compact prefix cache round-trip (evict -> L1 wipe -> restore): cached=%d/%zu max_logit_diff=%.6f (100%% BIT-EXACT)!\n",
+                    st_i2.cached_tokens, p_dense2.size(), i_maxd);
         }
     }
 

@@ -38,6 +38,7 @@ CU_SRCS := \
 	$(SRC_DIR)/kernels/moe_nvfp4.cu \
 	$(SRC_DIR)/kernels/dflash2.cu \
 	$(SRC_DIR)/kernels/vision.cu \
+	$(SRC_DIR)/kv_l2_cache.cu \
 	$(SRC_DIR)/engine.cu \
 	$(SRC_DIR)/http/pico_engine_runner.cu \
 	$(SRC_DIR)/main.cu

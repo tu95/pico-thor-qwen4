@@ -4,6 +4,7 @@
 
 #include "common.cuh"
 #include "weights.cuh"
+#include "kv_l2_cache.cuh"
 #include "kernels/dense.cuh"
 #include "kernels/hc4.cuh"
 #include "kernels/ple.cuh"
@@ -33,6 +34,8 @@ struct EngineConfig {
     int        max_context = 262144;
     bool       enable_dflash = true;
     bool       enable_vision = true;
+    double     kv_ram_cache_gb   = 0.0;  // Optional L2 compact GPU-RAM prefix cache in GiB (0 = disabled by default!)
+    int        kv_ram_min_tokens = 4096; // Minimum checkpoint tokens eligible for L2-RAM offload
 };
 
 struct VisionImageInput {
@@ -276,6 +279,7 @@ public:
     void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
     const EngineConfig& config() const { return cfg_; }
     const ModelWeights& weights() const { return weights_; }
+    KvL2Stats l2_cache_stats() const { return l2_cache_.stats(); }
 
 private:
     // Forward a contiguous span of tokens [0..T-1] for `slot` at `pos_start`.
@@ -360,6 +364,7 @@ private:
 
     EngineConfig cfg_;
     ModelWeights weights_;
+    KvL2Cache    l2_cache_;
     int          slot_tip_ckpts_    = kSlotTipCkpts;
     int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
     int          slot_total_ckpts_  = kSlotTotalCkpts;
