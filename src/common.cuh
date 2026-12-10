@@ -125,9 +125,11 @@ constexpr int   kVideoPadTokenId    = 248057;
 constexpr int   kMaxImagesPerReq    = 32;
 
 // Runtime limits
-constexpr int kMaxSlots      = 8;
-constexpr int kMaxChunk      = 4096;
-constexpr int kQsaSplits     = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
+constexpr int kMaxSlots             = 8;
+constexpr int kMaxChunk             = 20480;
+constexpr size_t kFp8ScratchBytes   = 368ull << 20;  // 368 MiB covers X_fp8 + odd-T Y_tmp (360 MiB peak) & QSA merged KVIQK (201 MiB) up to T=20480
+constexpr size_t kSharedBigBytes    = 960ull << 20;  // 960 MiB shared across MoE Mode 9 (810.5 MiB default / 938 MiB K_lg=1), PLE (721 MiB), GDN WY & QSA
+constexpr int kQsaSplits            = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kDfSplits      = 14; // Exact 2.0 waves on 14-SM Thor for dim3(14, 2) = 28 CTAs!
 constexpr int kMaxSampleTopK = 256;
 
@@ -258,6 +260,47 @@ __host__ __device__ inline constexpr int df_tap_slot(int l) {
         std::exit(1); \
     } \
 } while (0)
+
+// Wave-27M: Hardware L2 Cache Persistence helper (Thor sm_110a has 18 MiB persistingL2CacheMaxSize!)
+inline size_t pico_ensure_persisting_l2(size_t want_bytes = (18ull << 20)) {
+    static size_t s_cap = []() -> size_t {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.persistingL2CacheMaxSize <= 0) return 0;
+        const size_t max_b = (size_t)prop.persistingL2CacheMaxSize;
+        const size_t cap = (max_b < (18ull << 20)) ? max_b : (18ull << 20);
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap) != cudaSuccess) return 0;
+        return cap;
+    }();
+    return (want_bytes < s_cap) ? want_bytes : s_cap;
+}
+
+inline void pico_set_l2_window_ex(cudaStream_t stream, void* base_ptr, size_t num_bytes,
+                                  size_t pin_bytes, cudaAccessProperty hit_prop,
+                                  cudaAccessProperty miss_prop = cudaAccessPropertyNormal) {
+    cudaStreamAttrValue attr{};
+    if (base_ptr != nullptr && num_bytes > 0 && pin_bytes > 0) {
+        const size_t win_b = (num_bytes < (64ull << 20)) ? num_bytes : (64ull << 20);
+        const float hr = (pin_bytes >= win_b) ? 1.0f : ((float)pin_bytes / (float)win_b);
+        attr.accessPolicyWindow.base_ptr  = base_ptr;
+        attr.accessPolicyWindow.num_bytes = win_b;
+        attr.accessPolicyWindow.hitRatio  = hr;
+        attr.accessPolicyWindow.hitProp   = hit_prop;
+        attr.accessPolicyWindow.missProp  = miss_prop;
+    } else {
+        attr.accessPolicyWindow.base_ptr  = nullptr;
+        attr.accessPolicyWindow.num_bytes = 0;
+        attr.accessPolicyWindow.hitRatio  = 0.0f;
+        attr.accessPolicyWindow.hitProp   = cudaAccessPropertyNormal;
+        attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
+    }
+    CUDA_CHECK(cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr));
+}
+
+inline void pico_set_l2_window(cudaStream_t stream, void* base_ptr, size_t num_bytes,
+                               size_t pin_bytes, cudaAccessProperty miss_prop = cudaAccessPropertyNormal) {
+    pico_set_l2_window_ex(stream, base_ptr, num_bytes, pin_bytes,
+                          (num_bytes > 0) ? cudaAccessPropertyPersisting : cudaAccessPropertyNormal, miss_prop);
+}
 
 // Exact Blackwell sm_100/sm_110a 128x4 NVFP4 scale-factor tile swizzle (bit-exact verified vs BF16 ref!)
 // Logical (row, kb) where row in [0..R_pad-1] (R_pad % 128 == 0), kb in [0..KB-1] (KB = K/16, KB % 4 == 0).

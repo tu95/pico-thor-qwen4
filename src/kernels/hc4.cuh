@@ -43,6 +43,18 @@ void hc4_inject_add_and_norm(__nv_bfloat16* hyper,            // [T, 8192] in/ou
                              int T,
                              cudaStream_t stream);
 
+// Zero-copy source descriptor for fusing MoE gather-combine directly into Prefill HC4 inject+norm!
+// Eliminates 38 x 67.1 MB = 2.55 GB ws_block_out DRAM round-trip per 8K chunk (0-ULP bit-exact!).
+struct MoePrefillCombineSrc {
+    const __nv_bfloat16* dn_out         = nullptr; // [n_pairs, 2048]
+    const float*         down_s2        = nullptr; // [256]
+    const int32_t*       topk_ids       = nullptr; // [T, 8]
+    const float*         topk_w         = nullptr; // [T, 8]
+    const int32_t*       pair_to_sorted = nullptr; // [T, 8]
+    const __nv_bfloat16* sh_out         = nullptr; // [T, 2048] or nullptr
+    const float*         sh_gate_raw    = nullptr; // [T] or nullptr
+};
+
 // L2-Resident Fused HC4 Inject + Next Mix (for Prefill T > 256, tiles T_sub=256 inside Thor's 24 MiB L2!):
 //   hyper += block_out * inject_w_inout
 //   mixed_out, inject_w_inout = next_hc.mix(hyper)
@@ -63,7 +75,11 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
                         const float* moe_part4 = nullptr,
                         const __nv_bfloat16* moe_sh_out = nullptr,
                         const float* moe_sh_gate = nullptr,
-                        const float* block_out_scale = nullptr);
+                        const float* block_out_scale = nullptr,
+                        const MoePrefillCombineSrc* moe_prefill_src = nullptr,
+                        const float* block_tok_scale = nullptr,
+                        float* d_mixed_part_amax = nullptr,
+                        bool* out_mixed_preamax = nullptr);
 
 // DFlash2 aux hidden tap copy:
 //   Copies next-layer attn_hyper_connection.mix output (ws_mixed [T, 2048])

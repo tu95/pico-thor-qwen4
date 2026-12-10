@@ -6,13 +6,13 @@
 
 ## 0. Choose Deployment Tier
 
-Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers high per-slot decode (`~70.8–71.5 tok/s` median, `283.4–284.0 tok/s` aggregate) while keeping generous GPU (`~7.8 GiB`) and host RAM (`~13.0 GiB`) headroom.
+Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers high per-slot decode (`~69.6–71.5 tok/s` median, `278.7–285.5 tok/s` aggregate) while keeping generous GPU (`~5.6 GiB` at 42.5G / `11.1 GiB` at 48G) and host RAM (`~11.5+ GiB`) headroom.
 
 | Tier | `PICO_MAX_SLOTS` | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | `PICO_PLE_CACHE_MB` | Expected GPU Free | Expected Host `MemAvailable` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Lightweight (Single User) | `1` | `262144` | `16384` | `32.00 GiB` | `2048` | `~8.4 GiB` | `~23 GiB` |
-| **Recommended Sweet Spot (Default)** | **`4`** | **`262144`** | **`21760`** | **`42.50 GiB`** | **`2048`** | **`~7.8 GiB`** | **`~13.0 GiB`** |
-| Max Concurrency (`2.1M` ctx) | `8` | `262144` | `24576` | `48.00 GiB` | `1024` | `1.89 GiB` (`2.81 GiB` `--no-vision`) | `~5.7 GiB` |
+| Lightweight (Single User) | `1` | `262144` | `16384` | `32.00 GiB` | `2048` | `~4.5 GiB` | `~22 GiB` |
+| **Recommended Sweet Spot (Default)** | **`4`** | **`262144`** | **`21760`** | **`42.50 GiB`** | **`2048`** | **`~5.6 GiB`** (`11.1 GiB` @ 48G) | **`~11.5 GiB`** |
+| Max Concurrency (`2.1M` ctx) | `8` | `262144` | `24576` | `48.00 GiB` | `1024` | `0.59 GiB` (`1.44 GiB` `--no-vision`) | `~3.0 GiB` |
 
 ---
 
@@ -31,30 +31,39 @@ df -h .
 Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
 - **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `sm_110a` binary** from GitHub Release `v0.5.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
-- **Python**: Python 3.10+ (only `tiktoken` for text, plus `Pillow` & `numpy` for native vision; do **NOT** install PyTorch or `transformers`).
+- **Python**: **NOT required at runtime!** The `pico-qwen4` binary embeds a pure C++20 SGLang-parity HTTP/SSE server (OpenAI Chat / Completions / Responses, Anthropic Messages, Prometheus `/metrics`, native tokenizer & vision preprocessor) plus the built-in Web UI (`/` and `/api-monitor`).
 - **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
-- If `python3` lives in a custom directory on this Thor host, record `PICO_PYTHON` to pass to `install_service.sh` in Step 6.
+
+> **CRITICAL — Embedded OS Storage Quota Guard (Run BEFORE Downloading Weights!)**
+> Some embedded DRIVE OS images ship a background storage-quota cleanup service (e.g. `*partition*manager*.service`) that monitors data partitions and **automatically deletes unrecognised top-level directories** once partition usage crosses ~50% — which can silently wipe your 25–45 GB model directory right after download!
+> Check and permanently mask any such partition-cleaner unit **before** downloading weights (`ensure_hugepages.sh` and `install_service.sh` also enforce this automatically):
+>
+> ```bash
+> for u in $(systemctl list-unit-files --no-legend --no-pager '*partition*manager*.service' | awk '{print $1}'); do
+>   echo "Masking storage quota auto-cleaner: $u"
+>   sudo systemctl stop "$u" && sudo systemctl mask "$u"
+> done
+> ```
 
 ---
 
-## 2. Clone Repository, Pull Release `v0.5.0` CUDA 13 Runtime & Install Python Dependency
+## 2. Clone Repository, Pull CUDA 13 Runtime & Build Single Binary (Zero Python Runtime Deps)
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + verified prebuilt pico-qwen4 binary
+# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + offline nvcc 13.2
 # (automatically verifies SHA256; falls back to python3 if curl/wget are absent)
-./scripts/setup_cuda13_thor.sh
+./scripts/setup_cuda13_thor.sh --with-toolkit
 
-# Install minimal Python HTTP wrapper dependency (zero PyTorch / zero transformers)
-pip install -r requirements.txt
+# Build the latest Wave-6 (8,000+ tok/s) + pure-C++20 HTTP/SSE single binary
+make -j$(nproc)
 ```
 
 Notes:
-- If already cloned, run `git pull --ff-only origin main` before `./scripts/setup_cuda13_thor.sh`.
-- **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls an extra `73 MiB` offline `nvcc 13.2` package) and then run `make -j$(nproc)`.
-- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.5.0` files (`pico-thor-cuda13-runtime-v0.5.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
+- If already cloned, run `git pull --ff-only origin main` before building.
+- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the release tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --with-toolkit --offline-dir /path/to/assets`.
 
 ---
 
@@ -158,7 +167,8 @@ PICO_PORT=8000 \
 Notes:
 - Append `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` only if optional LoRA was downloaded.
 - If `python3` or custom libs live in non-standard paths, also pass `PICO_PYTHON`, `PICO_EXTRA_PATH`, or `PICO_EXTRA_LD_LIBRARY_PATH`.
-- `install_service.sh` installs a dual-process supervisor (`wait -n`), `ExecStartPre` HugePages guard, and a `64 MiB` journald cap.
+- `install_service.sh` runs the single-binary `--serve-http` process directly (zero Python), installs the `ExecStartPre` HugePages + storage-quota auto-cleaner guard, and caps volatile `journald` to `64 MiB`.
+- Built-in Web UI is served automatically on `http://<thor-ip>:8000/` (dashboard) and `http://<thor-ip>:8000/api-monitor` (live request inspector).
 
 ---
 

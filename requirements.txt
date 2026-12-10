@@ -1,4 +1,0 @@
-tiktoken>=0.7.0
-# Optional (required only when sending image inputs to the vision encoder):
-Pillow>=10.0.0
-numpy>=1.24.0

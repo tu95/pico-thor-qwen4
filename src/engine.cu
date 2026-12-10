@@ -398,36 +398,93 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         }
     }
 
-    // Shared workspaces (kMaxChunk = 512)
+    // Shared execution scratchpads (sized for kMaxChunk = 20480 with strict non-overlapping aliasing!)
+    auto make_view = [](GpuBuf& pool, size_t off, size_t bytes) -> GpuView {
+        return GpuView{pool.as<uint8_t>() + off, bytes};
+    };
+
     ws_hyper_.alloc((size_t)kMaxChunk * kHCDim * 2);
-    ws_hc_xn_.alloc((size_t)kMaxChunk * kHCDim * 2);
-    ws_hc_down_.alloc((size_t)kMaxChunk * kHCRank * 2);
-    ws_hc_up_.alloc((size_t)kMaxChunk * kHCDim * 2);
     ws_mixed_.alloc((size_t)kMaxChunk * kHidden * 2);
     ws_block_out_.alloc((size_t)kMaxChunk * kHidden * 2);
     ws_inject_w_.alloc((size_t)kMaxChunk * kHC * 4);
     ws_ple_emb_.alloc((size_t)kMaxChunk * kPleEmbedDim * 2);
-    ws_ple_key_.alloc((size_t)kMaxChunk * kHCDim * 2);
-    ws_ple_val_.alloc((size_t)kMaxChunk * kHidden * 2);
-    ws_ple_gated_.alloc((size_t)kMaxChunk * kHCDim * 2);
-    ws_ple_gnorm_.alloc((size_t)kMaxChunk * kHCDim * 2);
-    ws_gdn_qkv_raw_.alloc((size_t)kMaxChunk * kGdnQKVDim * 2);
-    ws_gdn_qkv_act_.alloc((size_t)kMaxChunk * kGdnQKVDim * 2);
-    ws_gdn_z_.alloc((size_t)kMaxChunk * kGdnVDim * 2);
-    ws_gdn_a_.alloc((size_t)kMaxChunk * kGdnVHeads * 4);
-    ws_gdn_b_.alloc((size_t)kMaxChunk * kGdnVHeads * 4);
-    ws_gdn_outv_.alloc((size_t)kMaxChunk * kGdnVDim * 2);
-    ws_qsa_qgate_.alloc((size_t)kMaxChunk * kQsaQGateDim * 2);
-    ws_qsa_k_.alloc((size_t)kMaxChunk * kQsaKVDim * 2);
-    ws_qsa_v_.alloc((size_t)kMaxChunk * kQsaKVDim * 2);
-    ws_qsa_iqk_.alloc((size_t)kMaxChunk * kIdxProjDim * 2);
-    ws_qsa_attn_.alloc((size_t)kMaxChunk * kQsaQDim * 2);
-    ws_shared_big_.alloc(240ull << 20); // 240 MiB shared between MoE (MODE=3 @ T=4096 <=224 MiB), GDN WY & QSA!
-    ws_qsa_topk_.alloc((size_t)kMaxChunk * kIdxTopBlocks * 4);
+    // Verify-only PLE gnorm stays dedicated (1 MiB) because commit_verify_states reads it after layers 1..39!
+    ws_ple_gnorm_.alloc((size_t)kMaxSlots * kDfBlock * kHCDim * 2);
+    ws_gdn_qkv_act_.alloc((size_t)(16 * 64) * kGdnQKVDim * 2); // 16 MiB: single macro-tile (<=16*64) or decode/verify
+    ws_gdn_out_sc_.alloc((size_t)2 * ((kMaxChunk + 63) & ~63) * sizeof(float)); // 160 KiB: out_tok_sc + d_tok_amax_all
+    ws_shared_big_.alloc(kSharedBigBytes); // 1088 MiB shared across PLE / MoE Mode 9 / GDN WY / QSA
+
+    // Pool 1: PLE scratchpads aliased inside ws_shared_big_ (721 MiB <= 960 MiB; PLE runs before Attn/MoE!)
+    // Note: k_ple_gate_and_norm_v8 (T>=64) writes only float gate_sig[T*4] (<=320 KiB) into ws_ple_gated_;
+    // decode/verify (T<=64) writes <= 64*8192*2 = 1 MiB.
+    {
+        size_t o = 0;
+        auto sub = [&](size_t b) { size_t cur = o; o += align256(b); return make_view(ws_shared_big_, cur, b); };
+        ws_ple_key_      = sub((size_t)kMaxChunk * kHCDim * 2);
+        ws_ple_val_      = sub((size_t)kMaxChunk * kHidden * 2);
+        ws_ple_gated_    = sub((size_t)std::max(64, kMaxSlots * kDfBlock) * kHCDim * 2); // 1 MiB
+        ws_ple_gnorm_pf_ = sub((size_t)kMaxChunk * kHCDim * 2);
+        if (o > ws_shared_big_.bytes) {
+            err = "ws_shared_big_ too small for aliased PLE workspace";
+            return false;
+        }
+    }
+
+    // Pool 2: Mutually-exclusive HC4 (346 MiB) / GDN (501 MiB FP8, 645 MiB BF16) / QSA (520 MiB) stage workspace
+    {
+        const bool gdn_l2_fp8 = (cfg_.dense_dtype == DenseDType::FP8) && ([]() {
+            const char* e = std::getenv("PICO_GDN_L2_OUTFP8");
+            return e ? (std::atoi(e) != 0) : true;
+        }());
+        const size_t hc4_up_rows   = 1024; // kUpTile=512 (8 MiB) or decode T<=32 xn_f16 (512 KiB) -> 16 MiB with 2x margin
+        const size_t gdn_outv_rows = gdn_l2_fp8 ? (size_t)2048 : (size_t)kMaxChunk; // T<1536 or macro_T<=1024 when L2 FP8
+        const size_t hc4_bytes = align256((size_t)kMaxChunk * kHCDim * 2) +
+                                 align256((size_t)kMaxChunk * kHCRank * 2) +
+                                 align256(hc4_up_rows * kHCDim * 2);
+        const size_t gdn_bytes = align256((size_t)kMaxChunk * kGdnQKVDim * 2) +
+                                 align256((size_t)kMaxChunk * kGdnVDim * 2) +
+                                 align256(gdn_outv_rows * kGdnVDim * 2) +
+                                 align256((size_t)kMaxChunk * kGdnVHeads * 4) +
+                                 align256((size_t)kMaxChunk * kGdnVHeads * 4);
+        // QSA: k/v/iqk (65 MiB) are 100% dead before qsa_flash writes attn (160 MiB) on T>64;
+        // on T<=64 (batch), attn uses only [0..512 KiB) so placing k/v/iqk at attn+16 MiB is 100% disjoint!
+        const size_t qsa_bytes = align256((size_t)kMaxChunk * kQsaQGateDim * 2) +
+                                 align256((size_t)kMaxChunk * kQsaQDim * 2) +
+                                 align256((size_t)kMaxChunk * kIdxTopBlocks * 4);
+        ws_stage_pool_.alloc(std::max({hc4_bytes, gdn_bytes, qsa_bytes}));
+
+        size_t o = 0;
+        auto take = [&](size_t b) { size_t cur = o; o += align256(b); return make_view(ws_stage_pool_, cur, b); };
+
+        o = 0;
+        ws_hc_xn_       = take((size_t)kMaxChunk * kHCDim * 2);
+        ws_hc_down_     = take((size_t)kMaxChunk * kHCRank * 2);
+        ws_hc_up_       = take(hc4_up_rows * kHCDim * 2);
+
+        o = 0;
+        ws_gdn_qkv_raw_ = take((size_t)kMaxChunk * kGdnQKVDim * 2);
+        ws_gdn_z_       = take((size_t)kMaxChunk * kGdnVDim * 2);
+        ws_gdn_outv_    = take(gdn_outv_rows * kGdnVDim * 2);
+        ws_gdn_a_       = take((size_t)kMaxChunk * kGdnVHeads * 4);
+        ws_gdn_b_       = take((size_t)kMaxChunk * kGdnVHeads * 4);
+
+        o = 0;
+        ws_qsa_qgate_   = take((size_t)kMaxChunk * kQsaQGateDim * 2);
+        const size_t qsa_attn_off = o;
+        ws_qsa_attn_    = take((size_t)kMaxChunk * kQsaQDim * 2);
+        ws_qsa_topk_    = take((size_t)kMaxChunk * kIdxTopBlocks * 4);
+        size_t qkv_o    = qsa_attn_off + (16ull << 20); // >= 16 MiB past attn start (batch T<=64 uses <1 MiB)
+        ws_qsa_k_       = make_view(ws_stage_pool_, qkv_o, (size_t)kMaxChunk * kQsaKVDim * 2);
+        qkv_o          += align256((size_t)kMaxChunk * kQsaKVDim * 2);
+        ws_qsa_v_       = make_view(ws_stage_pool_, qkv_o, (size_t)kMaxChunk * kQsaKVDim * 2);
+        qkv_o          += align256((size_t)kMaxChunk * kQsaKVDim * 2);
+        ws_qsa_iqk_     = make_view(ws_stage_pool_, qkv_o, (size_t)kMaxChunk * kIdxProjDim * 2);
+    }
+
     ws_qsa_split_o_.alloc((size_t)kMaxSlots * kDfBlock * kQsaQHeads * kQsaSplits * kQsaHeadDim * 4);
     ws_qsa_split_ml_.alloc((size_t)kMaxSlots * kDfBlock * kQsaQHeads * kQsaSplits * 2 * 4);
 
-    // MoE workspace slab
+    // MoE workspace slab (o_in & o_of only used for T<=64 decode/verify + T=128 selftest; T>64 uses ws_shared_big_!)
     size_t moe_off = 0;
     auto add_off = [&](size_t b) { size_t o = moe_off; moe_off += align256(b); return o; };
     size_t o_rl  = add_off((size_t)kMaxChunk * kExperts * 4);
@@ -445,9 +502,10 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     size_t o_so  = add_off(kExperts * 4);
     const size_t kMaxMoeRowsPad = (size_t)kMaxChunk * kTopK + (size_t)kExperts * 16;
     size_t o_r2e = add_off(kMaxMoeRowsPad * 4);
-    size_t o_in  = add_off((size_t)kMaxChunk * kTopK * kMoeFF * 2);
+    constexpr size_t kMoeSmallMaxT = 256; // covers T<=64 decode/verify + T=128 selftest with 2x headroom
+    size_t o_in  = add_off(kMoeSmallMaxT * kTopK * kMoeFF * 2);
     size_t o_xf  = add_off((size_t)64 * kHidden * 2);
-    size_t o_of  = add_off((size_t)kMaxChunk * kHidden * 4);
+    size_t o_of  = add_off(kMoeSmallMaxT * kHidden * 4);
     size_t o_sg  = add_off((size_t)kMaxChunk * kSharedFF * 2);
     size_t o_su  = add_off((size_t)kMaxChunk * kSharedFF * 2);
     size_t o_sd  = add_off((size_t)kMaxChunk * kHidden * 2);
@@ -479,10 +537,11 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     moe_ws_.sh_gate_s      = reinterpret_cast<float*>(mb + o_sgs);
 
     if (cfg_.dense_dtype == DenseDType::FP8) {
-        // 96 MiB covers dynamic X_fp8 [4096, 8192] + Y_tmp [4096, 8192] and legacy BF16 dequant!
-        ws_fp8_dequant_.alloc(96ull << 20);
+        ws_fp8_dequant_.alloc(kFp8ScratchBytes);
     }
-    ws_aux_concat_.alloc((size_t)kMaxChunk * kDfNumTaps * kHidden * 2);
+    if (weights_.dflash2.loaded) {
+        ws_aux_concat_.alloc((size_t)kDfWindow * kDfNumTaps * kHidden * 2); // 40 MiB: only last kDfWindow=2048 rows needed!
+    }
     ws_logits_f32_.alloc((size_t)kMaxSlots * kDfBlock * kVocab * 4);
     ws_token_ids_.alloc((size_t)kMaxChunk * 4);
     ws_argmax_out_.alloc((size_t)kMaxSlots * kDfBlock * 4);
@@ -507,9 +566,9 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         constexpr size_t kDfMaxB = (size_t)kMaxSlots;
         size_t df_off = 0;
         auto dadd = [&](size_t b) { size_t o = df_off; df_off += align256(b); return o; };
-        size_t d_cp  = dadd((size_t)kMaxChunk * kHidden * 2);
-        size_t d_ck  = dadd((size_t)kMaxChunk * kDfKVDim * 2);
-        size_t d_cv  = dadd((size_t)kMaxChunk * kDfKVDim * 2);
+        size_t d_cp  = dadd((size_t)kDfWindow * kHidden * 2);
+        size_t d_ck  = dadd((size_t)kDfWindow * kDfKVDim * 2);
+        size_t d_cv  = dadd((size_t)kDfWindow * kDfKVDim * 2);
         size_t d_res = dadd(kDfMaxB * kDfBlock * kHidden * 2);
         size_t d_nrm = dadd(kDfMaxB * kDfBlock * kHidden * 2);
         size_t d_ci  = dadd(kDfMaxB * kDfBlock * kHidden * 2);
@@ -583,8 +642,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     CUDA_CHECK(cudaHostAlloc(&h_logits_one_, (size_t)kVocab * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_uni_pinned_, (size_t)kMaxSlots * kDfDrafts * sizeof(float), cudaHostAllocDefault));
 
-    // Pre-warm Blackwell cuBLASLt FP8 & NVFP4 heuristic plan cache + cuBLAS BF16 runtime (0 ms cold JIT!)
-    lt_warmup_prefill_plans();
+    // Pre-warm Blackwell cuBLASLt FP8 & NVFP4 heuristic plan cache + cuBLAS BF16 runtime (0 ms cold JIT, 0 extra VRAM!)
+    lt_warmup_prefill_plans(ws_shared_big_.ptr, ws_shared_big_.bytes);
     {
         // Trigger cuBLAS BF16 & strided-batched internal kernel loading once at startup!
         const float a1 = 1.0f, b0 = 0.0f;
@@ -645,7 +704,7 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                         ws_ple_key_.as<__nv_bfloat16>(),
                         ws_ple_val_.as<__nv_bfloat16>(),
                         ws_ple_gated_.as<__nv_bfloat16>(),
-                        ws_ple_gnorm_.as<__nv_bfloat16>(),
+                        update_state ? ws_ple_gnorm_pf_.as<__nv_bfloat16>() : ws_ple_gnorm_.as<__nv_bfloat16>(),
                         fp8_scr, T, update_state, stream_main_);
             attn_mixed_ready = false;
         }
@@ -720,14 +779,22 @@ void Engine::forward_target_gpu_body(SlotState& slot,
             const char* e = std::getenv("PICO_MOE_FUSE_HC4");
             return e ? (std::atoi(e) != 0) : false;
         }();
+        static const bool moe_prefill_fuse_hc4 = []() {
+            const char* e = std::getenv("PICO_MOE_PREFILL_FUSE_HC4");
+            return e ? (std::atoi(e) != 0) : true; // Wave-10: Fuse MoE gather-combine into Prefill HC4!
+        }();
         const bool fuse_m1_hc4 = moe_fuse_hc4 && (T == 1) && (l + 1 < kLayers) && !weights_.layers[l + 1].has_ple &&
                                  (lw.moe.shared_gate.dtype == DenseDType::FP8 && lw.moe.shared_up.dtype == DenseDType::FP8 &&
                                   lw.moe.shared_down.dtype == DenseDType::FP8) &&
                                  (weights_.layers[l + 1].attn_hc.down.dtype == DenseDType::FP8);
+        const bool fuse_pf_hc4 = moe_prefill_fuse_hc4 && (T > 128) && (l + 1 < kLayers) && !weights_.layers[l + 1].has_ple &&
+                                 (weights_.layers[l + 1].attn_hc.up.dtype == DenseDType::FP8);
+        MoePrefillCombineSrc moe_pf_src{};
         moe_forward(cublas_main_, lw.moe, moe_ws_,
                     ws_mixed_.as<__nv_bfloat16>(),
                     ws_block_out_.as<__nv_bfloat16>(),
-                    fp8_scr, ws_shared_big_.ptr, T, stream_main_, fuse_m1_hc4);
+                    fp8_scr, ws_shared_big_.ptr, T, stream_main_, fuse_m1_hc4,
+                    fuse_pf_hc4 ? &moe_pf_src : nullptr);
 
         if (l + 1 < kLayers && !weights_.layers[l + 1].has_ple) {
             hc4_inject_and_mix(cublas_main_, weights_.layers[l + 1].attn_hc,
@@ -742,7 +809,9 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                                lw.has_ablate ? &lw.ablate : nullptr,
                                fuse_m1_hc4 ? moe_ws_.out_f32 : nullptr,
                                fuse_m1_hc4 ? moe_ws_.sh_down : nullptr,
-                               fuse_m1_hc4 ? moe_ws_.sh_gate_s : nullptr);
+                               fuse_m1_hc4 ? moe_ws_.sh_gate_s : nullptr,
+                               nullptr,
+                               (moe_pf_src.dn_out != nullptr) ? &moe_pf_src : nullptr);
             attn_mixed_ready = true;
         } else {
             if (lw.has_ablate) {
@@ -759,7 +828,7 @@ void Engine::forward_target_gpu_body(SlotState& slot,
 
         // DFlash2 Aux Hidden Tap (layers 19, 23, 27, 31, 35):
         // ws_mixed_ already holds layers[l + 1].attn_hc.mix(ws_hyper_) (exact Qwen4-35B-A3B-Dflash2 tap!).
-        if (capture_aux) {
+        if (capture_aux && ws_aux_concat_.ptr) {
             int tap = df_tap_slot(l);
             if (tap >= 0) {
                 hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>(),
@@ -937,7 +1006,7 @@ void Engine::forward_target_batch(int B,
                               ws_ple_key_.as<__nv_bfloat16>(),
                               ws_ple_val_.as<__nv_bfloat16>(),
                               ws_ple_gated_.as<__nv_bfloat16>(),
-                              ws_ple_gnorm_.as<__nv_bfloat16>(),
+                              update_state ? ws_ple_gnorm_pf_.as<__nv_bfloat16>() : ws_ple_gnorm_.as<__nv_bfloat16>(),
                               fp8_scr, B, blk, update_state, stream_main_);
             attn_mixed_ready = false;
         }
@@ -1050,7 +1119,7 @@ void Engine::forward_target_batch(int B,
 
         // DFlash2 Aux Hidden Tap (layers 19, 23, 27, 31, 35):
         // ws_mixed_ already holds layers[l + 1].attn_hc.mix(ws_hyper_) (exact Qwen4-35B-A3B-Dflash2 tap!).
-        if (capture_aux) {
+        if (capture_aux && ws_aux_concat_.ptr) {
             int tap = df_tap_slot(l);
             if (tap >= 0) {
                 hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>(),
@@ -1206,7 +1275,7 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
                                    ws_ple_key_.as<__nv_bfloat16>(),
                                    ws_ple_val_.as<__nv_bfloat16>(),
                                    ws_ple_gated_.as<__nv_bfloat16>(),
-                                   ws_ple_gnorm_.as<__nv_bfloat16>(),
+                                   update_state ? ws_ple_gnorm_pf_.as<__nv_bfloat16>() : ws_ple_gnorm_.as<__nv_bfloat16>(),
                                    fp8_scr, B, blk, update_state, stream_main_);
             attn_mixed_ready = false;
         }
@@ -1303,7 +1372,7 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
             attn_mixed_ready = false;
         }
 
-        if (capture_aux) {
+        if (capture_aux && ws_aux_concat_.ptr) {
             int tap = df_tap_slot(l);
             if (tap >= 0) {
                 hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>(),
@@ -1480,7 +1549,10 @@ void Engine::forward_target(SlotState& slot,
                             bool compute_logits,
                             bool logits_last_only,
                             const uint16_t* preloaded_ple_host,
-                            const ActiveSession* vis_sess) {
+                            const ActiveSession* vis_sess,
+                            const std::function<void()>& after_ple_cb,
+                            const std::function<void()>& before_ple_cb,
+                            int aux_start) {
     flush_gdn_deferred(slot, stream_main_);
     // 1) Upload token IDs and immediately launch embed + Layer 0 on GPU so Layer-1 PLE disk lookup
     //    overlaps concurrently on CPU while GPU executes Layer 0!
@@ -1514,6 +1586,7 @@ void Engine::forward_target(SlotState& slot,
 
     __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
     bool attn_mixed_ready = false;
+    bool attn_mixed_preamax = false;
 
     // 3) 40 Decoder Layers
     for (int l = 0; l < kLayers; ++l) {
@@ -1521,16 +1594,30 @@ void Engine::forward_target(SlotState& slot,
 
         // Layer-1 PLE (BEFORE attn_hyper_connection, exact HF/SGLang order!)
         if (lw.has_ple) {
+            if (before_ple_cb) {
+                cudaStreamQuery(stream_main_); // Flush Layer 0 GPU commands so Layer 0 overlaps PLE join!
+                before_ple_cb();
+            }
+            if (ple_h2d_pending_) {
+                CUDA_CHECK(cudaEventSynchronize(ev_ple_h2d_));
+                ple_h2d_pending_ = false;
+            }
             const uint16_t* ple_src = preloaded_ple_host;
             if (!ple_src) {
                 cudaStreamQuery(stream_main_);
+                auto t_ple0 = std::chrono::steady_clock::now();
                 weights_.ple_disk.lookup_bf16(slot.prev_tokens, h_tokens, T, h_ple_pinned_[slot.slot_id][0]);
+                if (subprof_enabled() && T >= 512) {
+                    double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
+                    fprintf(stderr, "[chunk  0 ple_l1_ovl T=%d] %.1fms\n", T, p_ms);
+                }
                 ple_src = h_ple_pinned_[slot.slot_id][0];
             }
             CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, ple_src, (size_t)T * kPleEmbedDim * 2,
                                        cudaMemcpyHostToDevice, stream_main_));
             CUDA_CHECK(cudaEventRecord(ev_ple_h2d_, stream_main_));
             ple_h2d_pending_ = true;
+            if (after_ple_cb) after_ple_cb();
 
             ple_forward(cublas_main_, lw.ple,
                         ws_ple_emb_.as<__nv_bfloat16>(),
@@ -1539,9 +1626,10 @@ void Engine::forward_target(SlotState& slot,
                         ws_ple_key_.as<__nv_bfloat16>(),
                         ws_ple_val_.as<__nv_bfloat16>(),
                         ws_ple_gated_.as<__nv_bfloat16>(),
-                        ws_ple_gnorm_.as<__nv_bfloat16>(),
+                        update_state ? ws_ple_gnorm_pf_.as<__nv_bfloat16>() : ws_ple_gnorm_.as<__nv_bfloat16>(),
                         fp8_scr, T, update_state, stream_main_);
             attn_mixed_ready = false;
+            attn_mixed_preamax = false;
         }
 
         // Attention HC4 Mix (already precomputed by previous layer's L2-fused hc4_inject_and_mix on layers 2..39!)
@@ -1554,10 +1642,12 @@ void Engine::forward_target(SlotState& slot,
                     ws_hc_down_.as<__nv_bfloat16>(),
                     ws_hc_up_.as<__nv_bfloat16>(),
                     fp8_scr, T, stream_main_, false);
+            attn_mixed_preamax = false;
         }
 
         // Sequence Mixer: GDN (30 layers) or QSA (10 layers)
         const float* blk_out_scale = nullptr;
+        const float* blk_tok_scale = nullptr;
         const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
         if (!lw.is_qsa) {
             int gi = gdn_idx_of(l);
@@ -1577,7 +1667,10 @@ void Engine::forward_target(SlotState& slot,
                         ws_shared_big_.ptr,
                         update_state ? nullptr : &gdn_traces_[slot.slot_id][gi],
                         T, update_state, stream_main_, false, nullptr,
-                        defer_blk_sc ? &blk_out_scale : nullptr);
+                        defer_blk_sc ? &blk_out_scale : nullptr,
+                        defer_blk_sc ? &blk_tok_scale : nullptr,
+                        attn_mixed_preamax,
+                        ws_gdn_out_sc_.as<float>());
         } else {
             int qi = qsa_idx_of(l);
             qsa_forward(cublas_main_, lw.qsa,
@@ -1596,8 +1689,10 @@ void Engine::forward_target(SlotState& slot,
                         ws_qsa_split_ml_.as<float>(),
                         fp8_scr, pos_start, T, !update_state, stream_main_,
                         nullptr, d_mrope_pos3, mrope_stride, slot.mrope_delta, nullptr,
-                        defer_blk_sc ? &blk_out_scale : nullptr);
+                        defer_blk_sc ? &blk_out_scale : nullptr,
+                        attn_mixed_preamax);
         }
+        attn_mixed_preamax = false;
 
         // L2-Resident Fused [Ablate] + Attention HC4 Residual Injection + MLP HC4 Mix!
         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
@@ -1610,13 +1705,23 @@ void Engine::forward_target(SlotState& slot,
                            ws_hc_up_.as<__nv_bfloat16>(),
                            fp8_scr, T, stream_main_,
                            lw.has_ablate ? &lw.ablate : nullptr,
-                           nullptr, nullptr, nullptr, blk_out_scale);
+                           nullptr, nullptr, nullptr, blk_out_scale,
+                           nullptr, blk_tok_scale);
 
         // Sparse MoE (256 NVFP4 top-8 + Shared Expert)
+        // Wave-10: Fuse MoE gather-combine directly into Prefill HC4 (-2.55 GB DRAM/8K, 0 spills, 0-ULP bit-exact!)
+        static const bool moe_pf_fuse_hc4 = []() {
+            const char* e = std::getenv("PICO_MOE_PREFILL_FUSE_HC4");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        const bool fuse_pf_hc4 = moe_pf_fuse_hc4 && (T > 128) && (l + 1 < kLayers) && !weights_.layers[l + 1].has_ple &&
+                                 (weights_.layers[l + 1].attn_hc.up.dtype == DenseDType::FP8);
+        MoePrefillCombineSrc moe_pf_src{};
         moe_forward(cublas_main_, lw.moe, moe_ws_,
                     ws_mixed_.as<__nv_bfloat16>(),
                     ws_block_out_.as<__nv_bfloat16>(),
-                    fp8_scr, ws_shared_big_.ptr, T, stream_main_);
+                    fp8_scr, ws_shared_big_.ptr, T, stream_main_, false,
+                    fuse_pf_hc4 ? &moe_pf_src : nullptr);
 
         // L2-Resident Fused [Ablate] + MLP HC4 Residual Injection + Next Layer Attn HC4 Mix!
         if (l + 1 < kLayers && !weights_.layers[l + 1].has_ple) {
@@ -1629,7 +1734,12 @@ void Engine::forward_target(SlotState& slot,
                                ws_hc_down_.as<__nv_bfloat16>(),
                                ws_hc_up_.as<__nv_bfloat16>(),
                                fp8_scr, T, stream_main_,
-                               lw.has_ablate ? &lw.ablate : nullptr);
+                               lw.has_ablate ? &lw.ablate : nullptr,
+                               nullptr, nullptr, nullptr, nullptr,
+                               (moe_pf_src.dn_out != nullptr) ? &moe_pf_src : nullptr,
+                               nullptr,
+                               (T >= 64) ? lt_context().d_part_amax : nullptr,
+                               &attn_mixed_preamax);
             attn_mixed_ready = true;
         } else {
             if (lw.has_ablate) {
@@ -1642,16 +1752,20 @@ void Engine::forward_target(SlotState& slot,
                            ws_block_out_.as<__nv_bfloat16>(),
                            ws_inject_w_.as<float>(), T, stream_main_);
             attn_mixed_ready = false;
+            attn_mixed_preamax = false;
         }
 
         // DFlash2 Aux Hidden Tap (layers 19, 23, 27, 31, 35):
         // ws_mixed_ already holds layers[l + 1].attn_hc.mix(ws_hyper_) (exact Qwen4-35B-A3B-Dflash2 tap!).
-        if (capture_aux) {
+        if (capture_aux && ws_aux_concat_.ptr) {
             int tap = df_tap_slot(l);
             if (tap >= 0) {
-                hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>(),
-                                 ws_aux_concat_.as<__nv_bfloat16>(),
-                                 T, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
+                const int aux_n = std::min(kDfWindow, std::max(0, T - aux_start));
+                if (aux_n > 0) {
+                    hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>() + (size_t)aux_start * kHidden,
+                                     ws_aux_concat_.as<__nv_bfloat16>(),
+                                     aux_n, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
+                }
             }
         }
     }
@@ -1810,62 +1924,76 @@ GenerateStats Engine::generate_one(int slot_id,
     int ple_buf_idx = 0;
     bool cur_ple_ready = false;
 
+    static const int run_max_chunk = []() {
+        const char* e = std::getenv("PICO_MAX_CHUNK");
+        return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
+    }();
+    static const int run_chunk0 = []() {
+        const char* e = std::getenv("PICO_CHUNK0");
+        return e ? std::min(kMaxChunk, std::max(64, std::atoi(e))) : 2048;
+    }();
     int ch_idx = 0;
     for (int off = 0; off < L; ++ch_idx) {
         auto tc0 = std::chrono::steady_clock::now();
-        const int max_c = (off == 0) ? 2048 : kMaxChunk;
+        const int max_c = (off == 0) ? run_chunk0 : run_max_chunk;
         int chunk = std::min(max_c, L - off);
         bool is_last = (off + chunk == L);
         bool need_aux = use_df2 && (off + chunk > df_win_start);
 
         const uint16_t* preloaded = nullptr;
         double ple_join_ms = 0.0;
+        const int next_off = off + chunk;
+        std::function<void()> spawn_next_ple = nullptr;
+        std::function<void()> join_cur_ple   = nullptr;
+        auto start_next_ple = [&]() {
+            if (next_off < L) {
+                int next_chunk = std::min(run_max_chunk, L - next_off);
+                int next_buf = 1 - ple_buf_idx;
+                int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
+                update_prev_tokens(next_prev, prompt_ids.data() + off, chunk);
+                const int32_t* next_ptr = prompt_ids.data() + next_off;
+                uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
+                ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
+                    weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
+                });
+                ple_buf_idx = next_buf;
+                cur_ple_ready = true;
+            }
+        };
         if (cur_ple_ready) {
-            auto tj0 = std::chrono::steady_clock::now();
-            if (ple_prefetch_th.joinable()) ple_prefetch_th.join();
-            ple_join_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tj0).count();
+            // Wave-27H (H4): Defer ple_prefetch_th.join() until Layer-1 inside forward_target() so Layer 0
+            // (~75-85ms GPU work!) runs 100% in parallel with the tail of Chunk 1's disk prefetch!
             preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
             cur_ple_ready = false;
+            join_cur_ple = [&]() {
+                auto tj0 = std::chrono::steady_clock::now();
+                if (ple_prefetch_th.joinable()) ple_prefetch_th.join();
+                ple_join_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tj0).count();
+            };
+            spawn_next_ple = start_next_ple;
         } else if (!is_last) {
-            // Chunk 0: load into ple_buf_idx first so ple_disk is strictly single-threaded,
-            // then overlap chunk 1's NVMe read with chunk 0's full 40-layer GPU forward!
-            weights_.ple_disk.lookup_bf16(slot.prev_tokens, prompt_ids.data() + off, chunk, h_ple_pinned_[slot_id][ple_buf_idx]);
-            preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
+            // Chunk 0: defer PLE disk lookup into forward_target() Layer-1 so it overlaps with Layer 0 on GPU,
+            // then spawn chunk 1's background prefetch immediately after Layer-1 H2D enqueue!
+            ple_buf_idx = 0;
+            spawn_next_ple = start_next_ple;
         }
 
-        // Kick off NEXT chunk's PLE disk lookup into the OTHER double-buffer BEFORE forward_target()!
-        // Because forward_target() syncs 40x inside MoE, spawning BEFORE overlaps 100% of NVMe I/O with GPU!
-        const int next_off = off + chunk;
-        if (next_off < L) {
-            int next_chunk = std::min(kMaxChunk, L - next_off);
-            int next_buf = 1 - ple_buf_idx;
-            int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
-            update_prev_tokens(next_prev, prompt_ids.data() + off, chunk);
-            const int32_t* next_ptr = prompt_ids.data() + next_off;
-            uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
-            ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
-                weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
-            });
-            ple_buf_idx = next_buf;
-            cur_ple_ready = true;
-        }
-
+        const int sub_beg = need_aux ? std::max(0, df_win_start - off) : 0;
         forward_target(slot, prompt_ids.data() + off, chunk, off,
                        /*update_state=*/true,
                        /*capture_aux=*/need_aux,
                        /*compute_logits=*/is_last,
                        /*logits_last_only=*/true,
-                       preloaded);
+                       preloaded, nullptr, spawn_next_ple, join_cur_ple, sub_beg);
 
         update_prev_tokens(slot.prev_tokens, prompt_ids.data() + off, chunk);
 
         // Only materialize DFlash2 context KV for tokens inside the last 2048 sliding window!
         if (need_aux) {
-            int sub_beg = std::max(0, df_win_start - off);
             int sub_n   = chunk - sub_beg;
             dflash2_materialize_ctx_kv(
                 cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
-                ws_aux_concat_.as<__nv_bfloat16>() + (size_t)sub_beg * kDfNumTaps * kHidden,
+                ws_aux_concat_.as<__nv_bfloat16>(),
                 ws_fp8_dequant_.as<__nv_bfloat16>(),
                 off + sub_beg, sub_n, stream_main_);
         }
@@ -2641,7 +2769,11 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int df_win_start = std::max(0, L - kDfWindow);
 
-    const int max_c = (s.prefill_off == 0 || other_decoding) ? 2048 : kMaxChunk;
+    static const int run_max_chunk_step = []() {
+        const char* e = std::getenv("PICO_MAX_CHUNK");
+        return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
+    }();
+    const int max_c = (s.prefill_off == 0 || other_decoding) ? 2048 : run_max_chunk_step;
     const int chunk = std::min(max_c, L - s.prefill_off);
     const bool is_last = (s.prefill_off + chunk == L);
     const bool need_aux = use_df2 && (s.prefill_off + chunk > df_win_start);
@@ -2658,14 +2790,10 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
 
     const int chunk_start = s.prefill_off;
     const bool spawn_next_ple = allow_ple_prefetch && !is_last;
-    if (spawn_next_ple) {
-        if (!preloaded) {
-            weights_.ple_disk.lookup_bf16(slot.prev_tokens, s.prompt_ids.data() + chunk_start,
-                                          chunk, h_ple_pinned_[s.slot_id][s.ple_buf]);
-            preloaded = h_ple_pinned_[s.slot_id][s.ple_buf];
-        }
+    std::function<void()> deferred_next_ple = nullptr;
+    auto start_step_next_ple = [&]() {
         const int next_off   = chunk_start + chunk;
-        const int next_max_c = other_decoding ? 2048 : kMaxChunk;
+        const int next_max_c = other_decoding ? 2048 : run_max_chunk_step;
         const int next_chunk = std::min(next_max_c, L - next_off);
         const int next_buf   = 1 - s.ple_buf;
         int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
@@ -2678,15 +2806,27 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         s.ple_buf = next_buf;
         s.ple_chunk_len = next_chunk;
         s.ple_ready = true;
+    };
+    if (spawn_next_ple) {
+        if (preloaded) {
+            start_step_next_ple();
+        } else {
+            s.ple_buf = 0;
+            deferred_next_ple = start_step_next_ple;
+        }
     }
 
+    const int sub_beg = need_aux ? std::max(0, df_win_start - chunk_start) : 0;
     forward_target(slot, s.prompt_ids.data() + chunk_start, chunk, chunk_start,
                    /*update_state=*/true,
                    /*capture_aux=*/need_aux,
                    /*compute_logits=*/is_last,
                    /*logits_last_only=*/true,
                    preloaded,
-                   &s);
+                   &s,
+                   deferred_next_ple,
+                   nullptr,
+                   sub_beg);
     update_prev_tokens(slot.prev_tokens, s.prompt_ids.data() + chunk_start, chunk);
 
     // If other slots are decoding on the same tick, join the overlapped prefetch (already done!)
@@ -2696,11 +2836,10 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     }
 
     if (need_aux) {
-        int sub_beg = std::max(0, df_win_start - chunk_start);
         int sub_n   = chunk - sub_beg;
         dflash2_materialize_ctx_kv(
             cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
-            ws_aux_concat_.as<__nv_bfloat16>() + (size_t)sub_beg * kDfNumTaps * kHidden,
+            ws_aux_concat_.as<__nv_bfloat16>(),
             ws_fp8_dequant_.as<__nv_bfloat16>(),
             chunk_start + sub_beg, sub_n, stream_main_);
     }
@@ -2727,7 +2866,8 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         }
         const bool is_pretail = (s.prefill_off >= 2048 && rem >= kDfWindow && rem < kDfWindow + kMaxChunk &&
                                  s.prefill_off > max_ck_pos);
-        const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384);
+        const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384 &&
+                                 (!use_df2 || rem >= kDfWindow));
         if (is_pretail || is_stride) {
             save_checkpoint(slot, pick_anchor_ckpt_slot(slot, s.prefill_off), s.prefill_off, false, 0);
         }
@@ -4639,7 +4779,7 @@ void Engine::run_profile(int prefill_len) {
                 if (lw.has_ple) {
                     ple_forward(cublas_main_, lw.ple, ws_ple_emb_.as<__nv_bfloat16>(), ws_hyper_.as<__nv_bfloat16>(),
                                 slot.ple_conv.as<__nv_bfloat16>(), ws_ple_key_.as<__nv_bfloat16>(), ws_ple_val_.as<__nv_bfloat16>(),
-                                ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_.as<__nv_bfloat16>(), fp8_scr, 1, true, stream_main_);
+                                ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_pf_.as<__nv_bfloat16>(), fp8_scr, 1, true, stream_main_);
                     attn_mixed_ready = false;
                 }
                 if (l == stop_layer && stop_stage == 1) goto done_cap;
@@ -4807,7 +4947,7 @@ void Engine::run_profile(int prefill_len) {
                 if (lw.has_ple) {
                     ple_forward_batch_meta(cublas_main_, lw.ple, ws_ple_emb_.as<__nv_bfloat16>(), ws_hyper_.as<__nv_bfloat16>(), dm,
                                            ws_ple_key_.as<__nv_bfloat16>(), ws_ple_val_.as<__nv_bfloat16>(),
-                                           ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_.as<__nv_bfloat16>(), fp8_scr, Bp, 1, true, stream_main_);
+                                           ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_pf_.as<__nv_bfloat16>(), fp8_scr, Bp, 1, true, stream_main_);
                     amr = false;
                 }
                 if (!amr) hc4_mix(cublas_main_, lw.attn_hc, ws_hyper_.as<__nv_bfloat16>(), ws_mixed_.as<__nv_bfloat16>(),
@@ -4964,7 +5104,8 @@ void Engine::run_profile(int prefill_len) {
         for (int i = 0; i < T; ++i) toks[i] = 100 + (i * 131) % 50000;
 
         // Warmup once
-        forward_target(slot, toks.data(), T, pos_start, update_state, capture_aux, true, logits_last_only);
+        forward_target(slot, toks.data(), T, pos_start, update_state, capture_aux, true, logits_last_only,
+                       nullptr, nullptr, nullptr, nullptr, std::max(0, T - kDfWindow));
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
         auto t_ple0 = std::chrono::steady_clock::now();
@@ -4993,15 +5134,19 @@ void Engine::run_profile(int prefill_len) {
         mark1(ms_embed);
 
         bool attn_mixed_ready = false;
+        bool attn_mixed_preamax = false;
         for (int l = 0; l < kLayers; ++l) {
             const LayerWeights& lw = weights_.layers[l];
             if (lw.has_ple) {
                 mark0();
                 ple_forward(cublas_main_, lw.ple, ws_ple_emb_.as<__nv_bfloat16>(), ws_hyper_.as<__nv_bfloat16>(),
                             slot.ple_conv.as<__nv_bfloat16>(), ws_ple_key_.as<__nv_bfloat16>(), ws_ple_val_.as<__nv_bfloat16>(),
-                            ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_.as<__nv_bfloat16>(), fp8_scr, T, update_state, stream_main_);
+                            ws_ple_gated_.as<__nv_bfloat16>(),
+                            update_state ? ws_ple_gnorm_pf_.as<__nv_bfloat16>() : ws_ple_gnorm_.as<__nv_bfloat16>(),
+                            fp8_scr, T, update_state, stream_main_);
                 mark1(ms_ple);
                 attn_mixed_ready = false;
+                attn_mixed_preamax = false;
             }
             if (!attn_mixed_ready) {
                 mark0();
@@ -5009,9 +5154,11 @@ void Engine::run_profile(int prefill_len) {
                         ws_inject_w_.as<float>(), ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(),
                         ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, T, stream_main_, false);
                 mark1(ms_hc4);
+                attn_mixed_preamax = false;
             }
 
             const float* blk_out_scale = nullptr;
+            const float* blk_tok_scale = nullptr;
             const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
             if (!lw.is_qsa) {
                 int gi = gdn_idx_of(l);
@@ -5023,7 +5170,11 @@ void Engine::run_profile(int prefill_len) {
                             ws_gdn_z_.as<__nv_bfloat16>(), ws_gdn_a_.as<float>(), ws_gdn_b_.as<float>(),
                             ws_gdn_outv_.as<__nv_bfloat16>(), fp8_scr, ws_shared_big_.ptr,
                             update_state ? nullptr : &gdn_traces_[slot.slot_id][gi], T, update_state, stream_main_,
-                            false, nullptr, defer_blk_sc ? &blk_out_scale : nullptr);
+                            false, nullptr,
+                            defer_blk_sc ? &blk_out_scale : nullptr,
+                            defer_blk_sc ? &blk_tok_scale : nullptr,
+                            attn_mixed_preamax,
+                            ws_gdn_out_sc_.as<float>());
                 mark1(ms_gdn);
             } else {
                 int qi = qsa_idx_of(l);
@@ -5034,21 +5185,32 @@ void Engine::run_profile(int prefill_len) {
                             ws_shared_big_.ptr, ws_shared_big_.bytes,
                             ws_qsa_topk_.as<int32_t>(), ws_qsa_split_o_.as<float>(), ws_qsa_split_ml_.as<float>(),
                             fp8_scr, pos_start, T, !update_state, stream_main_,
-                            nullptr, nullptr, 0, 0, nullptr, defer_blk_sc ? &blk_out_scale : nullptr);
+                            nullptr, nullptr, 0, 0, nullptr, defer_blk_sc ? &blk_out_scale : nullptr,
+                            attn_mixed_preamax);
                 mark1(ms_qsa);
             }
+            attn_mixed_preamax = false;
 
             mark0();
             hc4_inject_and_mix(cublas_main_, lw.mlp_hc, ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
                                ws_mixed_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(),
                                ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(), ws_hc_up_.as<__nv_bfloat16>(),
                                fp8_scr, T, stream_main_, lw.has_ablate ? &lw.ablate : nullptr,
-                               nullptr, nullptr, nullptr, blk_out_scale);
+                               nullptr, nullptr, nullptr, blk_out_scale,
+                               nullptr, blk_tok_scale);
             mark1(ms_hc4);
 
             mark0();
+            static const bool prof_moe_pf_fuse = []() {
+                const char* e = std::getenv("PICO_MOE_PREFILL_FUSE_HC4");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            const bool fuse_pf_p = prof_moe_pf_fuse && (T > 128) && (l + 1 < kLayers) && !weights_.layers[l + 1].has_ple &&
+                                   (weights_.layers[l + 1].attn_hc.up.dtype == DenseDType::FP8);
+            MoePrefillCombineSrc moe_pf_src_p{};
             moe_forward(cublas_main_, lw.moe, moe_ws_, ws_mixed_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
-                        fp8_scr, ws_shared_big_.ptr, T, stream_main_);
+                        fp8_scr, ws_shared_big_.ptr, T, stream_main_, false,
+                        fuse_pf_p ? &moe_pf_src_p : nullptr);
             mark1(ms_moe);
 
             mark0();
@@ -5057,7 +5219,12 @@ void Engine::run_profile(int prefill_len) {
                                    ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
                                    ws_mixed_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(),
                                    ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(), ws_hc_up_.as<__nv_bfloat16>(),
-                                   fp8_scr, T, stream_main_, lw.has_ablate ? &lw.ablate : nullptr);
+                                   fp8_scr, T, stream_main_, lw.has_ablate ? &lw.ablate : nullptr,
+                                   nullptr, nullptr, nullptr, nullptr,
+                                   (moe_pf_src_p.dn_out != nullptr) ? &moe_pf_src_p : nullptr,
+                                   nullptr,
+                                   (T >= 64) ? lt_context().d_part_amax : nullptr,
+                                   &attn_mixed_preamax);
                 attn_mixed_ready = true;
             } else {
                 if (lw.has_ablate) {
@@ -5066,12 +5233,16 @@ void Engine::run_profile(int prefill_len) {
                 }
                 hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(), T, stream_main_);
                 attn_mixed_ready = false;
+                attn_mixed_preamax = false;
             }
-            if (capture_aux) {
+            if (capture_aux && ws_aux_concat_.ptr) {
                 int tap = df_tap_slot(l);
                 if (tap >= 0) {
-                    hc4_contract(ws_hyper_.as<__nv_bfloat16>(), ws_aux_concat_.as<__nv_bfloat16>(),
-                                 T, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
+                    const int aux_s = std::max(0, T - kDfWindow);
+                    const int aux_n = T - aux_s;
+                    hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>() + (size_t)aux_s * kHidden,
+                                     ws_aux_concat_.as<__nv_bfloat16>(),
+                                     aux_n, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
                 }
             }
             mark1(ms_hc4);
@@ -5097,22 +5268,23 @@ void Engine::run_profile(int prefill_len) {
         CUDA_CHECK(cudaEventDestroy(e1));
     };
 
-    profile_forward("PREFILL_2048", std::min(prefill_len, kMaxChunk), 0, true, true, true);
+    const int T_prof = std::min(prefill_len, kMaxChunk);
+    profile_forward("PREFILL_2048", T_prof, 0, true, true, true);
     if (cfg_.max_context >= 24576) {
         // Zero QSA KV pool before synthetic 24K jump so idx_k_comp isn't uninitialized random VRAM garbage!
         slot.qsa_kv_pool.zero(stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
-        profile_forward("PREFILL_24K", std::min(prefill_len, kMaxChunk), 22528, true, true, true);
+        profile_forward("PREFILL_24K", T_prof, std::max(0, 24576 - T_prof), true, true, true);
     }
     if (cfg_.max_context >= 131072) {
         slot.qsa_kv_pool.zero(stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
-        profile_forward("PREFILL_128K", std::min(prefill_len, kMaxChunk), 129024, true, true, true);
+        profile_forward("PREFILL_128K", T_prof, 131072 - T_prof, true, true, true);
     }
     if (cfg_.max_context >= 262144) {
         slot.qsa_kv_pool.zero(stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
-        profile_forward("PREFILL_256K", std::min(prefill_len, kMaxChunk), 258048, true, true, true);
+        profile_forward("PREFILL_256K", T_prof, std::min(258048, cfg_.max_context - T_prof), true, true, true);
     }
     if (const char* p4 = std::getenv("PICO_PROFILE_4K"); p4 && std::atoi(p4) != 0) {
         slot.qsa_kv_pool.zero(stream_main_);
@@ -5127,6 +5299,31 @@ void Engine::run_profile(int prefill_len) {
             slot.qsa_kv_pool.zero(stream_main_);
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
             profile_forward("PREFILL_4K_256K", 4096, 258048, true, true, true);
+        }
+    }
+    if (const char* p8 = std::getenv("PICO_PROFILE_8K"); p8 && std::atoi(p8) != 0) {
+        slot.qsa_kv_pool.zero(stream_main_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        profile_forward("PREFILL_8K_24K", 8192, 16384, true, true, true);
+        if (cfg_.max_context >= 131072) {
+            slot.qsa_kv_pool.zero(stream_main_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            profile_forward("PREFILL_8K_128K", 8192, 122880, true, true, true);
+        }
+    }
+    if (const char* p20 = std::getenv("PICO_PROFILE_20K"); p20 && std::atoi(p20) != 0) {
+        slot.qsa_kv_pool.zero(stream_main_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        profile_forward("PREFILL_20K_24K", kMaxChunk, 24576 - kMaxChunk, true, true, true);
+        if (cfg_.max_context >= 131072) {
+            slot.qsa_kv_pool.zero(stream_main_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            profile_forward("PREFILL_20K_128K", kMaxChunk, 131072 - kMaxChunk, true, true, true);
+        }
+        if (cfg_.max_context >= 262144) {
+            slot.qsa_kv_pool.zero(stream_main_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            profile_forward("PREFILL_20K_256K", kMaxChunk, cfg_.max_context - kMaxChunk, true, true, true);
         }
     }
     profile_forward("DECODE_T1", 1, prefill_len, true, false, true);
@@ -5211,7 +5408,7 @@ void Engine::run_profile(int prefill_len) {
                     ple_forward_batch_meta(cublas_main_, lw.ple, ws_ple_emb_.as<__nv_bfloat16>(),
                                            ws_hyper_.as<__nv_bfloat16>(), dm,
                                            ws_ple_key_.as<__nv_bfloat16>(), ws_ple_val_.as<__nv_bfloat16>(),
-                                           ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_.as<__nv_bfloat16>(),
+                                           ws_ple_gated_.as<__nv_bfloat16>(), ws_ple_gnorm_pf_.as<__nv_bfloat16>(),
                                            fp8_scr, Bp, 1, true, stream_main_);
                     mark1(ms_ple);
                     attn_mixed_ready = false;
@@ -5327,7 +5524,7 @@ void Engine::run_profile(int prefill_len) {
                                     : weights_.lm_head;
         // Warmup DFlash2
         dflash2_materialize_ctx_kv(cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
-                                   ws_aux_concat_.as<__nv_bfloat16>(), fp8_scr, 0, prefill_len, stream_main_);
+                                   ws_aux_concat_.as<__nv_bfloat16>(), fp8_scr, 0, std::min(prefill_len, kDfWindow), stream_main_);
         dflash2_draft_block(cublas_main_, weights_.dflash2, weights_.embed_tokens, df_lm,
                             slot.df_ring, df2_ws_, fp8_scr, 100, prefill_len, true, 0.0f, h_uni, stream_main_);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
@@ -5523,11 +5720,18 @@ bool Engine::run_prefix_cache_selftest() {
         top1_eq = (ta == tb) ? 1 : 0;
     };
 
+    const int chunk_step = []() {
+        const char* e = std::getenv("PICO_MAX_CHUNK");
+        return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
+    }();
+    const bool full_step_fits = (2048 + chunk_step + 4096 + 64 <= cfg_.max_context);
+    const int aligned_len = full_step_fits ? (2048 + chunk_step) : 6144;
+
     // Baseline noise floor: two identical COLD runs of p_aligned_t2 (measures QSA atomicAdd block-order jitter)
-    std::vector<int32_t> p_aligned = make_prompt(6144);
+    std::vector<int32_t> p_aligned = make_prompt(aligned_len);
     std::vector<int32_t> p_aligned_t2 = p_aligned;
     p_aligned_t2.insert(p_aligned_t2.end(), phrase.begin(), phrase.end());
-    p_aligned_t2.insert(p_aligned_t2.end(), q_tail.begin(), q_tail.end()); // 6194
+    p_aligned_t2.insert(p_aligned_t2.end(), q_tail.begin(), q_tail.end()); // aligned_len + 50
 
     clear_all_prefix_caches();
     std::vector<int32_t> ref_a2, ref_a2_b, got_a1, got_a2;
@@ -5538,18 +5742,18 @@ bool Engine::run_prefix_cache_selftest() {
     run_session_once(p_aligned_t2, false, ref_a2_b, st_ref_a2_b, &lg_ref_a2_b);
     float cold_maxd = 0; double cold_cos = 0; int cold_top1 = 0;
     logit_stats(lg_ref_a2, lg_ref_a2_b, cold_maxd, cold_cos, cold_top1);
-    fprintf(stderr, "  [INFO] Cold-vs-Cold QSA atomic order baseline: max_logit_diff=%.5f cos=%.8f top1_eq=%d\n",
-            cold_maxd, cold_cos, cold_top1);
+    fprintf(stderr, "  [INFO] Cold-vs-Cold QSA atomic order baseline (L=%zu, step=%d): max_logit_diff=%.5f cos=%.8f top1_eq=%d\n",
+            p_aligned_t2.size(), chunk_step, cold_maxd, cold_cos, cold_top1);
 
-    // TEST A: Chunk-aligned Tip continuation (6144 -> 6194)
+    // TEST A: Chunk-aligned Tip continuation (aligned_len -> aligned_len + 50)
     clear_all_prefix_caches();
     run_session_once(p_aligned, true, got_a1, st_a1);
     run_session_once(p_aligned_t2, true, got_a2, st_a2, &lg_got_a2);
     float a_maxd = 0; double a_cos = 0; int a_top1 = 0;
     logit_stats(lg_ref_a2, lg_got_a2, a_maxd, a_cos, a_top1);
-    if (st_a2.cached_tokens != 6144 || a_cos < 0.99999 || a_maxd > std::max(0.25f, cold_maxd * 4.0f)) {
-        fprintf(stderr, "  [FAIL] Aligned Tip continuation: cached=%d (want 6144), max_logit_diff=%.5f cos=%.8f\n",
-                st_a2.cached_tokens, a_maxd, a_cos);
+    if (st_a2.cached_tokens != aligned_len || a_cos < 0.99999 || a_maxd > std::max(0.25f, cold_maxd * 4.0f)) {
+        fprintf(stderr, "  [FAIL] Aligned Tip continuation: cached=%d (want %d), max_logit_diff=%.5f cos=%.8f\n",
+                st_a2.cached_tokens, aligned_len, a_maxd, a_cos);
         return false;
     }
     fprintf(stderr, "  [PASS] Aligned Tip continuation: cached=%d/%zu (%.1fms vs %.1fms cold) max_logit_diff=%.5f cos=%.8f!\n",
@@ -5569,17 +5773,22 @@ bool Engine::run_prefix_cache_selftest() {
         sl.reset(stream_main_);
         const int L = (int)p_unaligned_t2.size();
         const int df_win = std::max(0, L - kDfWindow);
-        const int bounds[5] = {0, 2048, 6144, 6201, L};
-        for (int bi = 0; bi < 4; ++bi) {
+        std::vector<int> bounds = {0, 2048};
+        while (bounds.back() < 6201) {
+            bounds.push_back(std::min(6201, bounds.back() + chunk_step));
+        }
+        bounds.push_back(L);
+        for (size_t bi = 0; bi + 1 < bounds.size(); ++bi) {
             int st = bounds[bi], ch = bounds[bi + 1] - st;
-            bool last = (bi == 3);
+            bool last = (bi + 2 == bounds.size());
             bool need_aux = cfg_.enable_dflash && weights_.dflash2.loaded && (st + ch > df_win);
-            forward_target(sl, p_unaligned_t2.data() + st, ch, st, true, need_aux, last, true, nullptr);
+            int sb = need_aux ? std::max(0, df_win - st) : 0;
+            forward_target(sl, p_unaligned_t2.data() + st, ch, st, true, need_aux, last, true,
+                           nullptr, nullptr, nullptr, nullptr, sb);
             update_prev_tokens(sl.prev_tokens, p_unaligned_t2.data() + st, ch);
             if (need_aux) {
-                int sb = std::max(0, df_win - st);
                 dflash2_materialize_ctx_kv(cublas_main_, weights_.dflash2, sl.df_ring, df2_ws_,
-                                           ws_aux_concat_.as<__nv_bfloat16>() + (size_t)sb * kDfNumTaps * kHidden,
+                                           ws_aux_concat_.as<__nv_bfloat16>(),
                                            ws_fp8_dequant_.as<__nv_bfloat16>(), st + sb, ch - sb, stream_main_);
             }
         }
@@ -5620,8 +5829,10 @@ bool Engine::run_prefix_cache_selftest() {
     fprintf(stderr, "  [PASS] Anchor retry: cached=%d/%zu (%.1fms vs %.1fms cold) max_logit_diff=%.5f cos=%.8f!\n",
             st_c_retry.cached_tokens, p_aligned.size(), st_c_retry.prefill_ms, st_ref_c.prefill_ms, c_maxd, c_cos);
 
-    // TEST D: Cancel mid-prefill at 6144 & retry resume (12400 tokens)
-    std::vector<int32_t> big_p = make_prompt(12400);
+    // TEST D: Cancel mid-prefill at aligned_len & retry resume (aligned_len + 4096 tokens)
+    const int big_len = full_step_fits ? (aligned_len + 4096) : 12400;
+    const int want_resume = full_step_fits ? aligned_len : 2048;
+    std::vector<int32_t> big_p = make_prompt(big_len);
     std::vector<int32_t> ref_big, got_resume;
     std::vector<float> lg_ref_big, lg_got_resume;
     GenerateStats st_ref_big, st_resume;
@@ -5636,16 +5847,18 @@ bool Engine::run_prefix_cache_selftest() {
         s.params = sp;
         start_session(s, sid, true);
         step_prefill_chunk(s, false, false); // chunk 0: 2048
-        step_prefill_chunk(s, false, false); // chunk 1: +4096 -> 6144
+        if (full_step_fits) {
+            step_prefill_chunk(s, false, false); // chunk 1: +chunk_step -> aligned_len
+        }
         cancel_session(s);
         free_slot(sid);
     }
     run_session_once(big_p, true, got_resume, st_resume, &lg_got_resume);
     float d_maxd = 0; double d_cos = 0; int d_top1 = 0;
     logit_stats(lg_ref_big, lg_got_resume, d_maxd, d_cos, d_top1);
-    if (st_resume.cached_tokens != 6144 || d_cos < 0.99999 || d_maxd > std::max(0.25f, cold_maxd * 4.0f)) {
-        fprintf(stderr, "  [FAIL] Cancel-resume: cached=%d (want 6144), max_logit_diff=%.5f cos=%.8f\n",
-                st_resume.cached_tokens, d_maxd, d_cos);
+    if (st_resume.cached_tokens != want_resume || d_cos < 0.99999 || d_maxd > std::max(0.25f, cold_maxd * 4.0f)) {
+        fprintf(stderr, "  [FAIL] Cancel-resume: cached=%d (want %d), max_logit_diff=%.5f cos=%.8f\n",
+                st_resume.cached_tokens, want_resume, d_maxd, d_cos);
         return false;
     }
     fprintf(stderr, "  [PASS] Cancel-resume: cached=%d/%zu (%.1fms vs %.1fms cold) max_logit_diff=%.5f cos=%.8f!\n",

@@ -1,4 +1,6 @@
 #include "engine.cuh"
+#include "http/http_server.hpp"
+#include "http/pico_engine_runner.cuh"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,7 +46,13 @@ void print_usage(const char* prog) {
         "  --prompt-file PATH     File containing comma-separated prompt token IDs (for 24K-150K prompts)\n"
         "  --bench                Run generation benchmark and print tok/s + AL\n"
         "  --max-tokens N         Generation length for --bench (default: 128)\n"
-        "  --serve-sock PATH      Listen on Unix domain socket (JSON-lines IPC for server.py)\n",
+        "  --serve-sock PATH      Listen on Unix domain socket (legacy IPC)\n"
+        "  --serve-http           Run built-in pure C++20 HTTP/SSE API server & Web UI (zero Python)\n"
+        "  --host ADDR            HTTP bind host (default: 0.0.0.0)\n"
+        "  --port N               HTTP bind port (default: 8000)\n"
+        "  --alias NAME           Served model alias (default: qwen4-35b-a3b)\n"
+        "  --web-dir DIR          Web UI assets directory (default: web)\n"
+        "  --api-key KEY          Optional API key (Authorization: Bearer / x-api-key)\n",
         prog);
 }
 
@@ -579,6 +587,12 @@ int main(int argc, char** argv) {
     std::string prompt_csv;
     std::string prompt_file;
     std::string serve_sock;
+    bool serve_http   = false;
+    std::string http_host = "0.0.0.0";
+    int http_port     = 8000;
+    std::string http_alias = "qwen4-35b-a3b";
+    std::string http_web_dir = "web";
+    std::string http_api_key;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -611,6 +625,12 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids")   prompt_csv = need("--prompt-ids");
         else if (a == "--prompt-file")  prompt_file = need("--prompt-file");
         else if (a == "--serve-sock")   serve_sock = need("--serve-sock");
+        else if (a == "--serve-http")   serve_http = true;
+        else if (a == "--host")         http_host = need("--host");
+        else if (a == "--port")         http_port = std::stoi(need("--port"));
+        else if (a == "--alias")        http_alias = need("--alias");
+        else if (a == "--web-dir")      http_web_dir = need("--web-dir");
+        else if (a == "--api-key")      http_api_key = need("--api-key");
         else { print_usage(argv[0]); return 1; }
     }
 
@@ -795,6 +815,46 @@ int main(int argc, char** argv) {
             }
         }
         return 0;
+    }
+
+    if (serve_http) {
+        signal(SIGPIPE, SIG_IGN);
+        static pico_http::PicoHttpServer* g_http_srv = nullptr;
+        auto sig_handler = [](int) {
+            if (g_http_srv) g_http_srv->stop();
+        };
+        signal(SIGINT, sig_handler);
+        signal(SIGTERM, sig_handler);
+
+        pico_http::PicoEngineRunner runner(eng, http_alias);
+        runner.start();
+
+        pico_http::HttpServerConfig hcfg;
+        hcfg.host = http_host;
+        hcfg.port = http_port;
+        hcfg.model_dir = cfg.target_dir;
+        hcfg.alias = http_alias;
+        hcfg.web_dir = http_web_dir;
+        hcfg.api_key = http_api_key;
+        if (hcfg.api_key.empty()) {
+            const char* env_key = std::getenv("PICO_API_KEY");
+            if (env_key && *env_key) hcfg.api_key = env_key;
+        }
+        hcfg.max_slots = cfg.max_slots;
+        hcfg.max_context = cfg.max_context;
+
+        int rc = 0;
+        try {
+            pico_http::PicoHttpServer srv(runner, std::move(hcfg));
+            g_http_srv = &srv;
+            rc = srv.run();
+            g_http_srv = nullptr;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[pico-qwen4-http] FATAL: %s\n", e.what());
+            rc = 1;
+        }
+        runner.stop();
+        return rc;
     }
 
     if (!serve_sock.empty()) {

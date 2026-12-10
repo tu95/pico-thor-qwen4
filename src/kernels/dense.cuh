@@ -17,7 +17,7 @@ struct LtContext {
     float* d_x_scale        = nullptr; // [1]   FP32 dynamic activation scale
 };
 LtContext& lt_context();
-void lt_warmup_prefill_plans();
+void lt_warmup_prefill_plans(void* ext_tune_buf = nullptr, size_t ext_tune_bytes = 0);
 
 // Blackwell tcgen05 BF16 GEMM -> BF16 out (cuBLASLt autotuned for 14-SM Thor!):
 // Row-major: Y_bf16[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T
@@ -165,7 +165,8 @@ bool dense_quantize_x_fp8(const __nv_bfloat16* X,
                           int M, int K,
                           __nv_bfloat16* fp8_scratch,
                           Fp8QuantAct& out,
-                          cudaStream_t stream);
+                          cudaStream_t stream,
+                          bool precomputed_amax = false);
 
 // Execute FP8 linear reusing pre-quantized X (bit-exact with dense_linear, eliminates repeated amax+quant passes!).
 bool dense_linear_prequant_fp8(cublasHandle_t cublas,

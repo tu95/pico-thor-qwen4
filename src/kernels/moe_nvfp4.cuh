@@ -32,6 +32,8 @@ struct MoeWorkspace {
     float*         sh_gate_s      = nullptr; // [max_T]
 };
 
+struct MoePrefillCombineSrc;
+
 // Full MoE + Shared Expert forward:
 //   x_in [T, 2048] -> out [T, 2048]
 //   shared_big_ws: >= 128 MiB scratch (used when T >= 64 for Blackwell tcgen05 native NVFP4 MoE!)
@@ -44,7 +46,8 @@ void moe_forward(cublasHandle_t cublas,
                  void*          shared_big_ws,// >= 128 MiB if T >= 64
                  int T,
                  cudaStream_t stream,
-                 bool defer_combine_m1 = false);
+                 bool defer_combine_m1 = false,
+                 MoePrefillCombineSrc* defer_combine_prefill = nullptr);
 
 // Unit-test helper: compare Blackwell tcgen05 NVFP4 Prefill vs legacy mma_f16 NVFP4 reference!
 void moe_test_nvfp4_compare(const MoeWeights& w,

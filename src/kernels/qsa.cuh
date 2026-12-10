@@ -34,7 +34,8 @@ void qsa_forward(cublasHandle_t cublas,
                  int mrope_stride = 0,
                  int rope_delta = 0,
                  const int32_t* d_rope_delta = nullptr,
-                 const float** out_deferred_scale = nullptr);
+                 const float** out_deferred_scale = nullptr,
+                 bool in_precomputed_amax = false);
 
 void qsa_forward_batch(cublasHandle_t cublas,
                        const QsaWeights& w,

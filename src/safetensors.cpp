@@ -5,11 +5,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 #ifdef _OPENMP
@@ -775,40 +777,80 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     }
 
     const int n_pages = (int)pages.size();
-    [[maybe_unused]] const int n_threads = std::min(8, n_pages);
-    #pragma omp parallel num_threads(n_threads)
-    {
+    static const int ple_max_thr = []() {
+        const char* e = std::getenv("PICO_PLE_THREADS");
+        return e ? std::max(1, std::atoi(e)) : 8; // 8 blocking std::thread pread (0% GOMP spin & 0 CPU contention w/ GPU!)
+    }();
+    static const int ple_c0_thr = []() {
+        const char* e = std::getenv("PICO_PLE_C0_THREADS");
+        return e ? std::max(1, std::atoi(e)) : 32; // Higher QD for synchronous Chunk-0 (T<=4096) while GPU waits
+    }();
+    const bool do_backfill = use_cache && (T < 256);
+    std::vector<uint8_t> demand_fp8;
+    std::vector<uint8_t> demand_ok;
+    if (use_cache && !do_backfill) {
+        demand_fp8.resize(spans.size() * 128ull);
+        demand_ok.assign(spans.size(), 0);
+    }
+    const int target_thr = do_backfill ? 8 : ((ple_c0_thr > 0 && T <= 4096) ? ple_c0_thr : ple_max_thr);
+    const int n_threads = std::min(target_thr, n_pages);
+    std::atomic<int> next_p{0};
+    auto worker_fn = [&]() {
         alignas(4096) uint8_t bounce[8192];
         uint16_t tmp_bf16[128];
+        for (;;) {
+            const int p0 = next_p.fetch_add(4, std::memory_order_relaxed);
+            if (p0 >= n_pages) break;
+            const int p1 = std::min(p0 + 4, n_pages);
+            for (int p = p0; p < p1; ++p) {
+                const PageJob& pj = pages[p];
+                const ShardLoc& loc = shards_[pj.shard_id];
+                const int fd = fds_[loc.fd_idx];
+                ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
 
-        #pragma omp for schedule(dynamic, 4)
-        for (int p = 0; p < n_pages; ++p) {
-            const PageJob& pj = pages[p];
-            const ShardLoc& loc = shards_[pj.shard_id];
-            const int fd = fds_[loc.fd_idx];
-            ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
-
-            for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
-                const int64_t gr = spans[u].row;
-                const int64_t lr = gr % shard_rows_;
-                const uint64_t in_off = (loc.file_offset + (uint64_t)lr * 128ull) - pj.aligned_off;
-                uint8_t zero128[128];
-                const uint8_t* src_fp8 = nullptr;
-                if (r < (ssize_t)(in_off + 128ull)) {
-                    std::memset(zero128, 0, 128);
-                    src_fp8 = zero128;
-                } else {
-                    src_fp8 = bounce + in_off;
-                    if (use_cache) cache_insert(gr, src_fp8, /*is_demand=*/true);
+                for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
+                    const int64_t gr = spans[u].row;
+                    const int64_t lr = gr % shard_rows_;
+                    const uint64_t in_off = (loc.file_offset + (uint64_t)lr * 128ull) - pj.aligned_off;
+                    uint8_t zero128[128];
+                    const uint8_t* src_fp8 = nullptr;
+                    if (r < (ssize_t)(in_off + 128ull)) {
+                        std::memset(zero128, 0, 128);
+                        src_fp8 = zero128;
+                    } else {
+                        src_fp8 = bounce + in_off;
+                        if (do_backfill) {
+                            cache_insert(gr, src_fp8, /*is_demand=*/true);
+                        } else if (use_cache) {
+                            std::memcpy(demand_fp8.data() + (size_t)u * 128ull, src_fp8, 128);
+                            demand_ok[u] = 1;
+                        }
+                    }
+                    for (int d = 0; d < 128; ++d) tmp_bf16[d] = fp8_to_bf16_lut_[src_fp8[d]];
+                    for (int32_t k = spans[u].beg; k < spans[u].end; ++k) {
+                        std::memcpy(out_bf16 + (size_t)misses[k].job * 128, tmp_bf16, 128 * sizeof(uint16_t));
+                    }
                 }
-                for (int d = 0; d < 128; ++d) tmp_bf16[d] = fp8_to_bf16_lut_[src_fp8[d]];
-                for (int32_t k = spans[u].beg; k < spans[u].end; ++k) {
-                    std::memcpy(out_bf16 + (size_t)misses[k].job * 128, tmp_bf16, 128 * sizeof(uint16_t));
+                if (do_backfill && r >= 128) {
+                    backfill_page_to_cache(pj.shard_id, pj.aligned_off, (size_t)r, bounce, /*demand_row=*/-1);
                 }
             }
-            if (use_cache && r >= 128) {
-                backfill_page_to_cache(pj.shard_id, pj.aligned_off, (size_t)r, bounce, /*demand_row=*/-1);
-            }
+        }
+    };
+    if (n_threads <= 1) {
+        worker_fn();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t)(n_threads - 1));
+        for (int th = 1; th < n_threads; ++th) workers.emplace_back(worker_fn);
+        worker_fn();
+        for (auto& w : workers) w.join();
+    }
+    if (use_cache && !do_backfill) {
+        const int n_sp = (int)spans.size();
+        #pragma omp parallel for num_threads(8) schedule(static)
+        for (int u = 0; u < n_sp; ++u) {
+            if (demand_ok[u]) cache_insert(spans[u].row, demand_fp8.data() + (size_t)u * 128ull, /*is_demand=*/true);
         }
     }
 }

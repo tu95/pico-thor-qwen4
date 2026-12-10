@@ -49,6 +49,7 @@ struct LtManager {
     std::unordered_map<uint64_t, LtPlan> fp8_fp8out_plans;
     std::unordered_map<uint64_t, LtPlan> nvfp4_plans;
     std::unordered_map<uint64_t, LtGroupedPlan> nvfp4_grouped_plans;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> nvfp4_grouped_algos;
 
     void ensure_init() {
         if (ctx.handle) return;
@@ -159,7 +160,28 @@ struct LtManager {
             const char* e = std::getenv("PICO_FP8_AUTOTUNE");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        if (bf16_autotune_en && allow_autotune && M >= 256 && ret > 1) {
+        if (bf16_autotune_en && !allow_autotune && M >= 256) {
+            // Wave-26D: Inherit pre-autotuned Thor algo from nearest cached M for same (N, K) -> ZERO live cudaMalloc/sync stall!
+            int best_dist = INT_MAX;
+            const cublasLtMatmulAlgo_t* best_cand = nullptr;
+            for (const auto& kv : bf16_plans) {
+                if ((int)(kv.first >> 40) == N && (int)(kv.first & 0xFFFFFULL) == K) {
+                    const int m_other = (int)((kv.first >> 20) & 0xFFFFFULL);
+                    const int d = std::abs(m_other - M);
+                    if (d < best_dist) {
+                        best_dist = d;
+                        best_cand = &kv.second.algo;
+                    }
+                }
+            }
+            if (best_cand) {
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(ctx.handle, p.desc, p.A, p.B, p.C, p.C, best_cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ctx.workspace_bytes) {
+                    p.algo = *best_cand;
+                }
+            }
+        } else if (bf16_autotune_en && allow_autotune && M >= 256 && ret > 1) {
             auto al256 = [](size_t b) { return (b + 255ull) & ~255ull; };
             const size_t szA = al256((size_t)N * K * 2);
             const size_t szB = al256((size_t)M * K * 2);
@@ -169,7 +191,7 @@ struct LtManager {
             uint8_t* tbuf = nullptr;
             if (ext_tune_buf && ext_tune_bytes >= need) {
                 tbuf = static_cast<uint8_t*>(ext_tune_buf);
-            } else if (need <= (96ull << 20) && cudaMalloc(&own_buf, need) == cudaSuccess) {
+            } else if (need <= kFp8ScratchBytes && cudaMalloc(&own_buf, need) == cudaSuccess) {
                 CUDA_CHECK(cudaMemset(own_buf, 0x3c, need));
                 tbuf = static_cast<uint8_t*>(own_buf);
             }
@@ -257,7 +279,28 @@ struct LtManager {
             const char* e = std::getenv("PICO_FP8_AUTOTUNE");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        if (fp8_autotune_en && allow_autotune && M_pad >= 1024 && ret > 1) {
+        if (fp8_autotune_en && !allow_autotune && M_pad >= 1024) {
+            // Wave-26D: Inherit pre-autotuned Thor algo from nearest cached M_pad for same (N, K) -> ZERO live cudaMalloc/sync stall!
+            int best_dist = INT_MAX;
+            const cublasLtMatmulAlgo_t* best_cand = nullptr;
+            for (const auto& kv : fp8_plans) {
+                if ((int)(kv.first >> 40) == N && (int)(kv.first & 0xFFFFFULL) == K) {
+                    const int m_other = (int)((kv.first >> 20) & 0xFFFFFULL);
+                    const int d = std::abs(m_other - M_pad);
+                    if (d < best_dist) {
+                        best_dist = d;
+                        best_cand = &kv.second.algo;
+                    }
+                }
+            }
+            if (best_cand) {
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(ctx.handle, p.desc, p.A, p.B, p.C, p.C, best_cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ctx.workspace_bytes) {
+                    p.algo = *best_cand;
+                }
+            }
+        } else if (fp8_autotune_en && allow_autotune && M_pad >= 1024 && ret > 1) {
             auto al256 = [](size_t b) { return (b + 255ull) & ~255ull; };
             const size_t szA = al256((size_t)N * K);
             const size_t szB = al256((size_t)M_pad * K);
@@ -267,7 +310,7 @@ struct LtManager {
             uint8_t* tbuf = nullptr;
             if (ext_tune_buf && ext_tune_bytes >= need) {
                 tbuf = static_cast<uint8_t*>(ext_tune_buf);
-            } else if (need <= (96ull << 20) && cudaMalloc(&own_buf, need) == cudaSuccess) {
+            } else if (need <= kFp8ScratchBytes && cudaMalloc(&own_buf, need) == cudaSuccess) {
                 CUDA_CHECK(cudaMemset(own_buf, 0x38, need));
                 tbuf = static_cast<uint8_t*>(own_buf);
             }
@@ -392,8 +435,8 @@ struct LtManager {
                                           const int32_t* d_m_arr, const int32_t* d_n_arr, const int32_t* d_k_arr,
                                           const int32_t* d_lda_arr, const int32_t* d_ldb_arr, const int32_t* d_ldd_arr) {
         ensure_init();
-        const int avg_b = (avg_m <= 32) ? 32 : ((avg_m <= 64) ? 64 : ((avg_m <= 128) ? 128 : ((avg_m <= 256) ? 256 : 512)));
-        const uint64_t key = ((uint64_t)(uint32_t)(slot & 31) << 56)
+        const int avg_b = (avg_m <= 32) ? 32 : ((avg_m <= 64) ? 64 : ((avg_m <= 128) ? 128 : ((avg_m <= 256) ? 256 : ((avg_m <= 512) ? 512 : 768))));
+        const uint64_t key = ((uint64_t)(uint32_t)(slot & 127) << 56)
                            | ((uint64_t)(uint32_t)(G & 0x3FF) << 44)
                            | ((uint64_t)(uint32_t)(avg_b & 0x3FF) << 32)
                            | ((uint64_t)(uint32_t)(N & 0xFFFF) << 16)
@@ -444,6 +487,13 @@ struct LtManager {
         gp.last_m = d_m_arr; gp.last_n = d_n_arr; gp.last_k = d_k_arr;
         gp.last_lda = d_lda_arr; gp.last_ldb = d_ldb_arr; gp.last_ldd = d_ldd_arr;
 
+        const uint64_t algo_key = key & 0x00FFFFFFFFFFFFFFULL; // Independent of slot -> 1x heuristic query instead of 32x!
+        auto ait = nvfp4_grouped_algos.find(algo_key);
+        if (ait != nvfp4_grouped_algos.end()) {
+            gp.algo = ait->second;
+            return nvfp4_grouped_plans.emplace(key, gp).first->second;
+        }
+
         cublasLtMatmulPreference_t pref = nullptr;
         CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
         // Attrs 13/14/15 introduced in cuBLAS 13.4+; binary expects 8-byte int64_t (verified on sm_110a)!
@@ -489,6 +539,7 @@ struct LtManager {
             fprintf(stderr, "[subprof LT_GRP] G=%d avg=%d N=%d K=%d ret=%d pick=%d\n", G, avg_b, N, K, ret, pick);
         }
         gp.algo = res[pick].algo;
+        nvfp4_grouped_algos.emplace(algo_key, gp.algo);
         return nvfp4_grouped_plans.emplace(key, gp).first->second;
     }
 };
@@ -4223,7 +4274,7 @@ LtContext& lt_context() {
     return m.ctx;
 }
 
-void lt_warmup_prefill_plans() {
+void lt_warmup_prefill_plans(void* ext_tune_buf, size_t ext_tune_bytes) {
     LtManager& m = lt_mgr();
     m.ensure_init();
     // Pre-cache all common Blackwell tcgen05 FP8 dense & QSA sparse plans (eliminates cold first-request JIT!)
@@ -4236,30 +4287,37 @@ void lt_warmup_prefill_plans() {
         {64,   8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj (B=8, blk=8)
         {2048, 8192, 2048}, // gdn.in_proj_qkv, qsa.q_proj
         {4096, 8192, 2048},
+        {8192, 8192, 2048},
         {48,   4096, 2048}, // gdn.in_proj_z (B=6, blk=8)
         {64,   4096, 2048}, // gdn.in_proj_z (B=8, blk=8)
         {2048, 4096, 2048}, // gdn.in_proj_z
         {4096, 4096, 2048},
+        {8192, 4096, 2048},
         {48,   512,  2048}, // qsa.k_proj, qsa.v_proj (B=6, blk=8)
         {64,   512,  2048}, // qsa.k_proj, qsa.v_proj (B=8, blk=8)
         {2048, 512,  2048}, // qsa.k_proj, qsa.v_proj (shared pre-quantized FP8 X!)
         {4096, 512,  2048},
+        {8192, 512,  2048},
         {48,   640,  2048}, // qsa.idx_qk_proj (B=6, blk=8)
         {64,   640,  2048}, // qsa.idx_qk_proj (B=8, blk=8)
         {2048, 640,  2048}, // qsa.idx_qk_proj (shared pre-quantized FP8 X!)
         {4096, 640,  2048},
+        {8192, 640,  2048},
         {48,   2048, 4096}, // gdn.out_proj, qsa.o_proj (B=6, blk=8)
         {64,   2048, 4096}, // gdn.out_proj, qsa.o_proj (B=8, blk=8)
         {2048, 2048, 4096}, // gdn.out_proj, qsa.o_proj
         {4096, 2048, 4096},
+        {8192, 2048, 4096},
         {48,   8192, 1024}, // ple.key_proj (B=6, blk=8)
         {64,   8192, 1024}, // ple.key_proj (B=8, blk=8)
         {2048, 8192, 1024}, // ple.key_proj
         {4096, 8192, 1024},
+        {8192, 8192, 1024},
         {48,   2048, 1024}, // ple.value_proj (B=6, blk=8)
         {64,   2048, 1024}, // ple.value_proj (B=8, blk=8)
         {2048, 2048, 1024}, // ple.value_proj
         {4096, 2048, 1024},
+        {8192, 2048, 1024},
         {48,   2048, 2048}, // dflash2.q_proj, o_proj (B=6, blk=8)
         {64,   2048, 2048}, // dflash2.q_proj, o_proj (B=8, blk=8)
         {48,   6144, 2048}, // dflash2.gate_proj, up_proj (B=6, blk=8)
@@ -4270,32 +4328,79 @@ void lt_warmup_prefill_plans() {
         {64,   2048, 10240}, // dflash2.fc (B=8, blk=8)
         {2048, 2048, 10240}, // dflash2.fc
         {4096, 2048, 10240},
+        {8192, 2048, 10240},
         {2048, 2048, 512},   // moe.shared_down (2048)
         {4096, 2048, 512},   // moe.shared_down (4096)
+        {8192, 2048, 512},   // moe.shared_down (8192)
     };
-    // Reuse one single 96 MiB scratch allocation across all large prefill FP8 shapes during warmup autotune!
+    // Reuse one single scratch allocation across all large prefill FP8 shapes during warmup autotune!
+    const int req_max_chunk = []() {
+        const char* e = std::getenv("PICO_MAX_CHUNK");
+        return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
+    }();
+    void* own_tune_buf = nullptr;
     void* tune_buf = nullptr;
-    const size_t tune_bytes = 96ull << 20;
-    if (cudaMalloc(&tune_buf, tune_bytes) == cudaSuccess) {
-        CUDA_CHECK(cudaMemset(tune_buf, 0x38, tune_bytes));
+    size_t tune_bytes = 0;
+    const size_t min_tune_bytes = (req_max_chunk > 8192) ? (448ull << 20) : (192ull << 20);
+    if (ext_tune_buf && ext_tune_bytes >= min_tune_bytes) {
+        tune_buf = ext_tune_buf;
+        tune_bytes = ext_tune_bytes;
+        CUDA_CHECK(cudaMemset(tune_buf, 0x38, min_tune_bytes));
+    } else if (cudaMalloc(&own_tune_buf, min_tune_bytes) == cudaSuccess) {
+        CUDA_CHECK(cudaMemset(own_tune_buf, 0x38, min_tune_bytes));
+        tune_buf = own_tune_buf;
+        tune_bytes = min_tune_bytes;
     }
     for (const auto& s : dense_shapes) {
         m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
     }
+    if (req_max_chunk > 8192) {
+        const int extra_fp8[][3] = {
+            {req_max_chunk, 8192, 2048},
+            {req_max_chunk, 4096, 2048},
+            {req_max_chunk, 512,  2048},
+            {req_max_chunk, 640,  2048},
+            {req_max_chunk, 2048, 4096},
+            {req_max_chunk, 8192, 1024},
+            {req_max_chunk, 2048, 1024},
+            {req_max_chunk, 2048, 512},
+        };
+        for (const auto& s : extra_fp8) {
+            m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        }
+    }
     const int bf16_shapes[][3] = {
         {256,  256, 8192},
+        {320,  256, 8192},
+        {384,  256, 8192},
+        {448,  256, 8192},
         {512,  256, 8192},
+        {640,  256, 8192},
         {768,  256, 8192},
         {896,  256, 8192},
         {1024, 256, 8192},
         {2048, 256, 8192},
         {2048, 2 * kSharedFF, kHidden},
         {4096, 2 * kSharedFF, kHidden},
+        {8192, 2 * kSharedFF, kHidden},
+        {2048, 512,  2048},
+        {2048, 640,  2048},
+        {2048, 1664, 2048},
+        {4096, 1664, 2048},
+        {8192, 512,  2048},
+        {8192, 640,  2048},
+        {8192, 1664, 2048},
     };
     for (const auto& s : bf16_shapes) {
         m.get_bf16_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
     }
-    if (tune_buf) cudaFree(tune_buf);
+    if (req_max_chunk > 8192) {
+        m.get_bf16_plan(req_max_chunk, 2 * kSharedFF, kHidden, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_bf16_plan(req_max_chunk, 512,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_bf16_plan(req_max_chunk, 640,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_bf16_plan(req_max_chunk, 1664, 2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+    }
+    if (own_tune_buf) cudaFree(own_tune_buf);
     // QSA sparse union (M_pad=512/256/128) QK^T & PV plans (N_kv_pad buckets 2048..24576 step 256)
     for (int mp : {512, 256, 128}) {
         for (int nkv = 2048; nkv <= 24576; nkv += 256) {
@@ -4308,6 +4413,19 @@ void lt_warmup_prefill_plans() {
         m.get_nvfp4_plan(mp, 2 * kMoeFF, kHidden);
         m.get_nvfp4_plan(mp, kHidden, kMoeFF);
     }
+    // Pre-warm cuBLAS 13.4+ Grouped NVFP4 heuristics (eliminates ~535ms cold JIT stall on first chunk!)
+    if (lt_nvfp4_grouped_supported()) {
+        const auto* d_i32 = reinterpret_cast<const int32_t*>(m.ctx.workspace);
+        const void* d_ptr = m.ctx.workspace;
+        const int grp_G[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 48, 64, 128};
+        const int grp_avg[] = {32, 64, 128, 256, 512, 768};
+        for (int G : grp_G) {
+            for (int avg_b : grp_avg) {
+                m.get_nvfp4_grouped_plan(0, G, 2 * kMoeFF, kHidden, avg_b, d_ptr, d_ptr, d_i32, d_i32, d_i32, d_i32, d_i32, d_i32);
+                m.get_nvfp4_grouped_plan(64, G, kHidden, kMoeFF, avg_b, d_ptr, d_ptr, d_i32, d_i32, d_i32, d_i32, d_i32, d_i32);
+            }
+        }
+    }
 }
 
 void lt_bf16_gemm_bf16out(const __nv_bfloat16* W_bf16,
@@ -4316,9 +4434,7 @@ void lt_bf16_gemm_bf16out(const __nv_bfloat16* W_bf16,
                           int M, int N, int K,
                           cudaStream_t stream) {
     LtManager& m = lt_mgr();
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone);
-    LtPlan& p = m.get_bf16_plan(M, N, K, /*allow_autotune=*/!capturing);
+    LtPlan& p = m.get_bf16_plan(M, N, K, /*allow_autotune=*/false);
     const float alpha = 1.0f, beta = 0.0f;
     CUBLAS_CHECK(cublasLtMatmul(
         m.ctx.handle, p.desc,
@@ -4339,9 +4455,7 @@ void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
                          int M_pad, int N, int K,
                          cudaStream_t stream) {
     LtManager& m = lt_mgr();
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone);
-    LtPlan& p = m.get_fp8_plan(M_pad, N, K, /*allow_autotune=*/!capturing);
+    LtPlan& p = m.get_fp8_plan(M_pad, N, K, /*allow_autotune=*/false);
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
         p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale)));
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
@@ -4495,17 +4609,22 @@ bool dense_linear(cublasHandle_t cublas,
 
     // Blackwell tcgen05 cuBLASLt FP8 (249 TFLOPS!) for compute-heavy matrices (or skip_row_scale large N).
     // Roofline check: avoid quantizing huge X when W is tiny (e.g. hc.down [256, 8192] or shared_expert [512, 2048]).
+    static const int dense_fp8_smallw = []() {
+        const char* e = std::getenv("PICO_DENSE_FP8_SMALLW");
+        return e ? std::atoi(e) : 0;
+    }();
     const bool use_lt_fp8 =
         (M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
-        (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048));
+        (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048) ||
+         (dense_fp8_smallw && M >= 1024 && (size_t)W.N * (size_t)W.K >= (size_t)256 * 4096));
 
     if (use_lt_fp8 && fp8_dequant_scratch != nullptr) {
         const int M_pad = (M + 15) & ~15;
         const size_t x_fp8_bytes = ((size_t)M_pad * W.K + 255ull) & ~255ull;
         const bool direct_out = (M == M_pad) && !accumulate;
         const size_t y_tmp_bytes = direct_out ? 0ull : ((size_t)M_pad * W.N * 2);
-        // Fits comfortably in 96 MiB ws_fp8_dequant_!
-        if (x_fp8_bytes + y_tmp_bytes <= (96ull << 20)) {
+        // Fits comfortably in 192 MiB ws_fp8_dequant_!
+        if (x_fp8_bytes + y_tmp_bytes <= kFp8ScratchBytes) {
             LtContext& ctx = lt_context();
             uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(fp8_dequant_scratch);
             __nv_bfloat16* y_gemm = direct_out
@@ -4546,19 +4665,22 @@ bool dense_quantize_x_fp8(const __nv_bfloat16* X,
                           int M, int K,
                           __nv_bfloat16* fp8_scratch,
                           Fp8QuantAct& out,
-                          cudaStream_t stream) {
+                          cudaStream_t stream,
+                          bool precomputed_amax) {
     out = Fp8QuantAct{};
     if (M < 48 || (K & 15) != 0 || fp8_scratch == nullptr) return false;
     const int M_pad = (M + 15) & ~15;
     const size_t x_fp8_bytes = ((size_t)M_pad * K + 255ull) & ~255ull;
-    constexpr size_t kScratchCap = 96ull << 20;
+    constexpr size_t kScratchCap = kFp8ScratchBytes;
     if (x_fp8_bytes >= kScratchCap) return false;
 
     LtContext& ctx = lt_context();
     uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(fp8_scratch);
     const size_t valid_v8 = (size_t)M * (K >> 4);
     const size_t total_v8 = (size_t)M_pad * (K >> 4);
-    k_amax_bf16_v8<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_v8);
+    if (!precomputed_amax) {
+        k_amax_bf16_v8<<<kAmaxBlocks, 256, 0, stream>>>(X, ctx.d_part_amax, valid_v8);
+    }
     int g2 = (int)std::min<size_t>(4096, (total_v8 + 255) / 256);
     k_bf16_to_fp8_v8<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, K);
 
@@ -4581,9 +4703,14 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
                                bool accumulate,
                                bool skip_row_scale) {
     if (qx.M <= 0) return false;
+    static const int dense_fp8_preq_smallw = []() {
+        const char* e = std::getenv("PICO_DENSE_FP8_SMALLW");
+        return e ? std::atoi(e) : 0;
+    }();
     const bool use_lt_fp8 =
         (qx.M >= 48) && ((W.N & 15) == 0) && ((W.K & 15) == 0) &&
-        (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048));
+        (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048) ||
+         (dense_fp8_preq_smallw && qx.M >= 512 && W.N >= 256));
     if (use_lt_fp8 && W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr && W.K == qx.K) {
         const bool direct_out = (qx.M == qx.M_pad) && !accumulate;
         const size_t y_tmp_bytes = direct_out ? 0ull : ((size_t)qx.M_pad * W.N * 2);

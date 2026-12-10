@@ -32,7 +32,10 @@ void gdn_forward(cublasHandle_t cublas,
                  cudaStream_t stream,
                  bool defer_write = false,
                  const int32_t* d_gdn_pending = nullptr,
-                 const float** out_deferred_scale = nullptr);
+                 const float** out_deferred_scale = nullptr,
+                 const float** out_deferred_tok_scale = nullptr,
+                 bool in_precomputed_amax = false,
+                 float* scratch_out_tok_sc = nullptr);
 
 void gdn_forward_batch(cublasHandle_t cublas,
                        const GdnWeights& w,

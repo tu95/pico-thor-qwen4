@@ -285,7 +285,10 @@ private:
                         bool compute_logits,
                         bool logits_last_only,
                         const uint16_t* preloaded_ple_host = nullptr,
-                        const ActiveSession* vis_sess = nullptr);
+                        const ActiveSession* vis_sess = nullptr,
+                        const std::function<void()>& after_ple_cb = nullptr,
+                        const std::function<void()>& before_ple_cb = nullptr,
+                        int aux_start = 0);
 
     // Batched multi-slot target forward for B concurrent slots (blk=8 verify or blk=1 decode)!
     void forward_target_batch(int B,
@@ -384,41 +387,51 @@ private:
     GpuBuf          ws_verify_res_;      // [kMaxSlots] VerifyResult
     VerifyResult*   h_verify_res_ = nullptr;
 
-    // Shared execution scratchpads (sized for kMaxChunk = 2048)
-    GpuBuf ws_hyper_;           // [2048, 8192] BF16
-    GpuBuf ws_hc_xn_;           // [2048, 8192] BF16
-    GpuBuf ws_hc_down_;         // [2048, 256]  BF16
-    GpuBuf ws_hc_up_;           // [2048, 8192] BF16
-    GpuBuf ws_mixed_;           // [2048, 2048] BF16
-    GpuBuf ws_block_out_;       // [2048, 2048] BF16
-    GpuBuf ws_inject_w_;        // [2048, 4]    FP32
-    GpuBuf ws_ple_emb_;         // [2048, 2048] BF16
-    GpuBuf ws_ple_key_;         // [2048, 8192] BF16
-    GpuBuf ws_ple_val_;         // [2048, 2048] BF16
-    GpuBuf ws_ple_gated_;       // [2048, 8192] BF16
-    GpuBuf ws_ple_gnorm_;       // [2048, 8192] BF16
-    GpuBuf ws_gdn_qkv_raw_;     // [2048, 8192] BF16
-    GpuBuf ws_gdn_qkv_act_;     // [2048, 8192] BF16
-    GpuBuf ws_gdn_z_;           // [2048, 4096] BF16
-    GpuBuf ws_gdn_a_;           // [2048, 32]   FP32
-    GpuBuf ws_gdn_b_;           // [2048, 32]   FP32
-    GpuBuf ws_gdn_outv_;        // [2048, 4096] BF16
-    GpuBuf ws_qsa_qgate_;       // [2048, 8192] BF16
-    GpuBuf ws_qsa_k_;           // [2048, 512]  BF16
-    GpuBuf ws_qsa_v_;           // [2048, 512]  BF16
-    GpuBuf ws_qsa_iqk_;         // [2048, 640]  BF16
-    GpuBuf ws_qsa_attn_;        // [2048, 4096] BF16
-    GpuBuf ws_shared_big_;      // 128 MiB shared between GDN Chunk-64 WY & QSA cuBLAS Indexer!
-    GpuBuf ws_qsa_topk_;        // [2048, 512]  I32
-    GpuBuf ws_qsa_split_o_;     // [8 * 16 * 8 * 256] FP32
-    GpuBuf ws_qsa_split_ml_;    // [8 * 16 * 8 * 2]   FP32
-    GpuBuf ws_moe_slab_;        // MoeWorkspace
+    // Non-owning typed view into a pooled GPU workspace (no cudaFree in destructor!)
+    struct GpuView {
+        void*  ptr   = nullptr;
+        size_t bytes = 0;
+        template<typename T> T* as() const { return static_cast<T*>(ptr); }
+    };
+
+    // Shared execution scratchpads (sized for kMaxChunk = 20480 with strict non-overlapping aliasing!)
+    GpuBuf  ws_hyper_;          // [kMaxChunk, 8192] BF16 (320 MiB)
+    GpuBuf  ws_stage_pool_;     // 650 MiB pooled across mutually-exclusive HC4 / GDN / QSA stages
+    GpuView ws_hc_xn_;          // alias in ws_stage_pool_: [kMaxChunk, 8192] BF16
+    GpuView ws_hc_down_;        // alias in ws_stage_pool_: [kMaxChunk, 256]  BF16
+    GpuView ws_hc_up_;          // alias in ws_stage_pool_: [kMaxChunk, 8192] BF16
+    GpuBuf  ws_mixed_;          // [kMaxChunk, 2048] BF16 (80 MiB)
+    GpuBuf  ws_block_out_;      // [kMaxChunk, 2048] BF16 (80 MiB)
+    GpuBuf  ws_inject_w_;       // [kMaxChunk, 4]    FP32
+    GpuBuf  ws_ple_emb_;        // [kMaxChunk, 2048] BF16 (80 MiB)
+    GpuView ws_ple_key_;        // alias in ws_shared_big_: [kMaxChunk, 8192] BF16
+    GpuView ws_ple_val_;        // alias in ws_shared_big_: [kMaxChunk, 2048] BF16
+    GpuView ws_ple_gated_;      // alias in ws_shared_big_: [kMaxChunk, 8192] BF16
+    GpuView ws_ple_gnorm_pf_;   // alias in ws_shared_big_: [kMaxChunk, 8192] BF16 (update_state=true)
+    GpuBuf  ws_ple_gnorm_;      // [kMaxSlots * kDfBlock, 8192] BF16 (1 MiB, verify-only live across layers 1..39!)
+    GpuView ws_gdn_qkv_raw_;    // alias in ws_stage_pool_: [kMaxChunk, 8192] BF16
+    GpuBuf  ws_gdn_qkv_act_;    // [16 * 64, 8192] BF16 (16 MiB, single macro-tile / small-T)
+    GpuView ws_gdn_z_;          // alias in ws_stage_pool_: [kMaxChunk, 4096] BF16
+    GpuView ws_gdn_a_;          // alias in ws_stage_pool_: [kMaxChunk, 32]   FP32
+    GpuView ws_gdn_b_;          // alias in ws_stage_pool_: [kMaxChunk, 32]   FP32
+    GpuView ws_gdn_outv_;       // alias in ws_stage_pool_: [kMaxChunk, 4096] BF16
+    GpuBuf  ws_gdn_out_sc_;     // [2 * align64(kMaxChunk)] FP32 (160 KiB, out_tok_sc + d_tok_amax_all live into HC4!)
+    GpuView ws_qsa_qgate_;      // alias in ws_stage_pool_: [kMaxChunk, 8192] BF16
+    GpuView ws_qsa_k_;          // alias in ws_stage_pool_: [kMaxChunk, 512]  BF16
+    GpuView ws_qsa_v_;          // alias in ws_stage_pool_: [kMaxChunk, 512]  BF16
+    GpuView ws_qsa_iqk_;        // alias in ws_stage_pool_: [kMaxChunk, 640]  BF16
+    GpuView ws_qsa_attn_;       // alias in ws_stage_pool_: [kMaxChunk, 4096] BF16
+    GpuBuf  ws_shared_big_;     // kSharedBigBytes (1088 MiB) shared across PLE / MoE Mode 9 / GDN WY / QSA
+    GpuView ws_qsa_topk_;       // alias in ws_stage_pool_: [kMaxChunk, 512]  I32
+    GpuBuf  ws_qsa_split_o_;    // [8 * 16 * 8 * 256] FP32
+    GpuBuf  ws_qsa_split_ml_;   // [8 * 16 * 8 * 2]   FP32
+    GpuBuf  ws_moe_slab_;       // MoeWorkspace
     MoeWorkspace moe_ws_;
-    GpuBuf ws_fp8_dequant_;     // 40 MiB for FP8 prefill dequant
-    GpuBuf ws_aux_concat_;      // [2048, 10240] BF16
-    GpuBuf ws_logits_f32_;      // [8, 248320] FP32
-    GpuBuf ws_token_ids_;       // [2048] I32
-    GpuBuf ws_argmax_out_;      // [8] I32
+    GpuBuf  ws_fp8_dequant_;    // kFp8ScratchBytes (448 MiB) for FP8 prefill GEMM/out_v
+    GpuBuf  ws_aux_concat_;     // [kDfWindow, 10240] BF16 (40 MiB, allocated ONLY when DFlash2 loaded!)
+    GpuBuf  ws_logits_f32_;     // [8, 248320] FP32
+    GpuBuf  ws_token_ids_;      // [kMaxChunk] I32
+    GpuBuf  ws_argmax_out_;     // [8] I32
 
     // Verify traces for 30 GDN layers per slot (for B = 1..kMaxSlots concurrent verify)
     GpuBuf ws_gdn_traces_;
