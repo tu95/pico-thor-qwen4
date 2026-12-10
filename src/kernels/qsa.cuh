@@ -193,4 +193,8 @@ void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
                               int blk,
                               cudaStream_t stream);
 
+// Unit-test helper: verify 100% bit-exactness & measure 10-layer ms of long-context (e.g. 131K)
+// 256-bit v8 Score + 12-bit 2-pass SMEM-compact Top-512 vs 5-pass 8-bit reference (incl. overflow tie stress!).
+bool qsa_test_long_idx_compare(cudaStream_t stream);
+
 } // namespace pico

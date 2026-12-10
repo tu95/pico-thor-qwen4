@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace pico_http {
 
@@ -408,6 +409,7 @@ void PicoEngineRunner::worker_loop() {
             if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) has_dec = true;
         }
         bool did_big_prefill = false;
+        int big_pf_toks = 0;
         RunningJob* srpt_job = nullptr;
         int srpt_rem = INT32_MAX;
 
@@ -424,7 +426,9 @@ void PicoEngineRunner::worker_loop() {
             }
         }
         if (srpt_job && !srpt_job->stream->is_cancelled()) {
+            const int off_before = srpt_job->sess.prefill_off;
             eng_.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/true, has_dec);
+            big_pf_toks = std::max(0, srpt_job->sess.prefill_off - off_before);
             did_big_prefill = true;
         }
         update_busy(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step0).count());
@@ -433,7 +437,17 @@ void PicoEngineRunner::worker_loop() {
         reap_done();
 
         // 4. Batched Decode across ALL active DECODE slots (B = 1..max_slots)
-        const int max_dec_steps = did_big_prefill ? 4 : 1;
+        //    Scale decode steps with actual concurrent prefill chunk size to preserve smooth streaming ITL
+        //    while sustaining 6,000+ tok/s concurrent prefill throughput.
+        static const int conc_dec_override = []() {
+            const char* e = std::getenv("PICO_CONC_DEC_STEPS");
+            return (e && e[0]) ? std::max(1, std::atoi(e)) : 0;
+        }();
+        const int max_dec_steps = !did_big_prefill ? 1 :
+            (conc_dec_override > 0 ? conc_dec_override :
+             (big_pf_toks <= 2048 ? 3 :
+              big_pf_toks <= 4096 ? 4 :
+              big_pf_toks <= 6144 ? 5 : 6));
         for (int ds = 0; ds < max_dec_steps; ++ds) {
             sweep_cancels();
             std::vector<pico::Engine::ActiveSession*> decs;

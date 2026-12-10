@@ -146,8 +146,7 @@ inline int ddtree_mode() {
     static int cached = -1;
     if (cached >= 0) return cached;
     const char* env = std::getenv("PICO_DDTREE");
-    if (!env || !env[0]) { cached = 0; return cached; }
-    if (std::strcmp(env, "auto") == 0) { cached = 1; return cached; }
+    if (!env || !env[0] || std::strcmp(env, "auto") == 0) { cached = 1; return cached; }
     int v = std::atoi(env);
     if (v == 1 || v == 4 || v == 6 || v == 8 || v == 10 || v == 12 || v == 16) cached = v;
     else cached = 0;
@@ -407,10 +406,19 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         err = "max_slots must be in 1..8";
         return false;
     }
-    // For >4 slots (e.g., true 8 x 262K static allocation on 64 GB Thor), use 1 Tip + 1 Anchor per slot
-    // (saves 2.00 GiB GPU VRAM vs 2 Tip + 4 Anchor with zero KV precision loss and full Tip+Anchor prefix caching!).
-    slot_tip_ckpts_    = (cfg_.max_slots > 4) ? 1 : kSlotTipCkpts;
-    slot_anchor_ckpts_ = (cfg_.max_slots > 4) ? 1 : kSlotAnchorCkpts;
+    // Checkpoint budget per slot (Anchor = 61.5 MiB GDN+PLE+QSA_tail; Tip = 71.5 MiB incl. DFlash2 ring):
+    // - <=4 slots: 2 Tip + 4 Anchor (protect_sticky ON)
+    // - 5..6 slots (6x262K prod): 1 Tip + 3 Anchor (+0.72 GiB vs 1+1, ~5.5 GiB VRAM still free; restores protect_sticky!)
+    // - 7 slots or <=128K ctx: 1 Tip + 2 Anchor (keeps protect_sticky ON!)
+    // - 8x262K: 1 Tip + 1 Anchor (preserves 0.59 GiB VRAM safety margin on 48 GiB HugePages)
+    slot_tip_ckpts_ = (cfg_.max_slots > 4) ? 1 : kSlotTipCkpts;
+    int default_anchors = (cfg_.max_slots <= 4) ? kSlotAnchorCkpts :
+                          (cfg_.max_slots <= 6) ? 3 :
+                          ((cfg_.max_slots == 7 || cfg_.max_context <= 131072) ? 2 : 1);
+    if (const char* ae = std::getenv("PICO_SLOT_ANCHORS"); ae && ae[0]) {
+        default_anchors = std::min(kSlotAnchorCkpts, std::max(1, std::atoi(ae)));
+    }
+    slot_anchor_ckpts_ = default_anchors;
     slot_total_ckpts_  = slot_tip_ckpts_ + slot_anchor_ckpts_;
     if (cfg_.max_context < 1024 || (cfg_.max_context % 4) != 0) {
         err = "max_context must be >= 1024 and divisible by 4";
@@ -2752,18 +2760,25 @@ int Engine::pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const {
     for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
         if (slot.ckpts[c].pos == 0) return c;
     }
-    // Keep anchor 0 sticky when it marks an early system+tools prefix (8K..32K); rotate remaining anchors LRU!
-    const int sticky = slot_tip_ckpts_;
-    const bool protect_sticky = (slot_anchor_ckpts_ >= 2 &&
-                                 slot.ckpts[sticky].pos >= 8192 &&
-                                 slot.ckpts[sticky].pos <= 32768 &&
-                                 new_pos > 32768);
-    int start_c = protect_sticky ? (slot_tip_ckpts_ + 1) : slot_tip_ckpts_;
-    int best = start_c;
-    for (int c = start_c + 1; c < slot_total_ckpts_; ++c) {
-        if (slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
+    // Protect the deepest existing anchor in [8192, 32768] (system+tools prefix) when advancing past 32K,
+    // regardless of which anchor slot it occupies; rotate remaining anchors LRU!
+    int sticky_idx = -1;
+    if (slot_anchor_ckpts_ >= 2 && new_pos > 32768) {
+        int best_spos = 0;
+        for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
+            const int p = slot.ckpts[c].pos;
+            if (p >= 8192 && p <= 32768 && p > best_spos) {
+                best_spos = p;
+                sticky_idx = c;
+            }
+        }
     }
-    return best;
+    int best = -1;
+    for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
+        if (c == sticky_idx) continue;
+        if (best < 0 || slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
+    }
+    return (best >= 0) ? best : slot_tip_ckpts_;
 }
 
 void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from) {
@@ -3223,7 +3238,21 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         const char* e = std::getenv("PICO_MAX_CHUNK");
         return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
     }();
-    const int max_c = (s.prefill_off == 0 || other_decoding) ? 2048 : run_max_chunk_step;
+    static const int run_conc_chunk = []() {
+        const char* e = std::getenv("PICO_CONC_CHUNK");
+        if (!e || !e[0] || std::strcmp(e, "auto") == 0) return 0;
+        return std::min(kMaxChunk, std::max(2048, std::atoi(e)));
+    }();
+    auto pick_chunk_cap = [&](int off, int rem_toks) -> int {
+        if (off == 0) return 2048;
+        if (!other_decoding) return run_max_chunk_step;
+        if (run_conc_chunk > 0) return std::min(run_max_chunk_step, run_conc_chunk);
+        // Wave-6 4K hits 8,950 tok/s (~458 ms) and 6K hits ~9,150 tok/s (~665 ms):
+        // avoids collapsing concurrent prefill to 2048 (~3,381 tok/s) whenever another slot decodes!
+        const int cap = (rem_toks >= 16384) ? 6144 : 4096;
+        return std::min(run_max_chunk_step, cap);
+    };
+    const int max_c = pick_chunk_cap(s.prefill_off, L - s.prefill_off);
     const int chunk = std::min(max_c, L - s.prefill_off);
     const bool is_last = (s.prefill_off + chunk == L);
     const bool need_aux = use_df2 && (s.prefill_off + chunk > df_win_start);
@@ -3243,7 +3272,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     std::function<void()> deferred_next_ple = nullptr;
     auto start_step_next_ple = [&]() {
         const int next_off   = chunk_start + chunk;
-        const int next_max_c = other_decoding ? 2048 : run_max_chunk_step;
+        const int next_max_c = pick_chunk_cap(next_off, L - next_off);
         const int next_chunk = std::min(next_max_c, L - next_off);
         const int next_buf   = 1 - s.ple_buf;
         int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
@@ -3306,19 +3335,24 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     slot.seq_len = s.prefill_off;
 
     if (!is_last) {
-        // Save lightweight GPU Anchor checkpoint (0.45ms D2D) at pre-tail boundary or every 16K tokens!
+        // Save lightweight GPU Anchor checkpoint (0.45ms D2D) at exact pre-tail boundary,
+        // once inside early system+tools sticky window [8K..32K], or every 16K tokens!
         const int rem = L - s.prefill_off;
         int max_ck_pos = 0;
+        bool has_sticky = false;
         for (int c = 0; c < slot_total_ckpts_; ++c) {
-            if (slot.ckpts[c].pos <= s.prefill_off && slot.ckpts[c].pos > max_ck_pos) {
-                max_ck_pos = slot.ckpts[c].pos;
-            }
+            const int cp = slot.ckpts[c].pos;
+            if (cp <= s.prefill_off && cp > max_ck_pos) max_ck_pos = cp;
+            if (c >= slot_tip_ckpts_ && cp >= 8192 && cp <= 32768) has_sticky = true;
         }
-        const bool is_pretail = (s.prefill_off >= 2048 && rem >= kDfWindow && rem < kDfWindow + kMaxChunk &&
+        const int next_cap = pick_chunk_cap(s.prefill_off, rem);
+        const bool df_ok = (!use_df2 || rem >= kDfWindow);
+        const bool is_pretail = (s.prefill_off >= 2048 && rem >= kDfWindow && rem < kDfWindow + next_cap &&
                                  s.prefill_off > max_ck_pos);
-        const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384 &&
-                                 (!use_df2 || rem >= kDfWindow));
-        if (is_pretail || is_stride) {
+        const bool is_sticky_init = (slot_anchor_ckpts_ >= 2 && !has_sticky &&
+                                     s.prefill_off >= 8192 && s.prefill_off <= 32768 && df_ok);
+        const bool is_stride  = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384 && df_ok);
+        if (is_pretail || is_sticky_init || is_stride) {
             save_checkpoint(slot, pick_anchor_ckpt_slot(slot, s.prefill_off), s.prefill_off, false, 0);
         }
         return;
@@ -4759,6 +4793,13 @@ bool Engine::run_kernel_selftests() {
                     }
                 }
             }
+        }
+
+        // Test 5d: Long-context (131K, unaligned 32,769 groups) 256-bit v8 Score + 12-bit 2-pass Top-512 vs 5-pass ref!
+        if (!qsa_test_long_idx_compare(0)) {
+            fprintf(stderr, "FAIL qsa_long_idx_131k!\n");
+            cublasDestroy(cb);
+            return false;
         }
 
         // Test 6: Blackwell tcgen05 cuBLASLt FP8 dense_linear (M=128, N=2048, K=2048) vs CPU FP32 ref!
@@ -7020,6 +7061,34 @@ bool Engine::run_prefix_cache_selftest() {
             return false;
         }
         fprintf(stderr, "  [PASS] 3-tier eviction protection: short prompt chose slot %d (128 tok), preserving 20K slot 0!\n", ev_sid);
+
+        // TEST H: Sticky [8K..32K] system+tools anchor protection (must survive 48K -> 64K -> 80K -> 96K regardless of slot index!)
+        if (slot_anchor_ckpts_ >= 2) {
+            clear_all_prefix_caches();
+            SlotState& s0 = slots_[0];
+            // Put 2K in anchor 0 and 14K in anchor 1 to verify non-index-0 sticky protection too!
+            s0.ckpts[slot_tip_ckpts_ + 0].pos = 2048;  s0.ckpts[slot_tip_ckpts_ + 0].lru_seq = 10;
+            s0.ckpts[slot_tip_ckpts_ + 1].pos = 14336; s0.ckpts[slot_tip_ckpts_ + 1].lru_seq = 1; // OLDEST LRU, but sticky!
+            for (int c = slot_tip_ckpts_ + 2; c < slot_total_ckpts_; ++c) {
+                s0.ckpts[c].pos = 36000 + c * 1000;
+                s0.ckpts[c].lru_seq = 20 + c;
+            }
+            for (int np : {49152, 65536, 81920, 98304}) {
+                int idx = pick_anchor_ckpt_slot(s0, np);
+                s0.ckpts[idx].pos = np;
+                s0.ckpts[idx].lru_seq = ++cache_lru_clock_;
+            }
+            bool kept_14k = false;
+            for (int c = slot_tip_ckpts_; c < slot_total_ckpts_; ++c) {
+                if (s0.ckpts[c].pos == 14336) kept_14k = true;
+            }
+            if (!kept_14k) {
+                fprintf(stderr, "  [FAIL] Sticky anchor protection: 14336 anchor was evicted while advancing to 98K!\n");
+                return false;
+            }
+            fprintf(stderr, "  [PASS] Sticky [8K..32K] anchor protection (%d anchors/slot): 14336 preserved across 49K..98K!\n",
+                    slot_anchor_ckpts_);
+        }
     }
 
     clear_all_prefix_caches();

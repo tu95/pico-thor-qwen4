@@ -528,6 +528,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
             if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) has_dec = true;
         }
         bool did_big_prefill = false;
+        int big_pf_toks = 0;
         RunningJob* srpt_job = nullptr;
         int srpt_rem = INT32_MAX;
         for (auto& j : running) {
@@ -542,16 +543,25 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
             }
         }
         if (srpt_job) {
+            const int off_before = srpt_job->sess.prefill_off;
             eng.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/true, has_dec);
+            big_pf_toks = std::max(0, srpt_job->sess.prefill_off - off_before);
             did_big_prefill = true;
         }
 
         reap_done();
 
         // 4) Run batched decode steps across ALL active DECODE slots (B = 1..max_slots).
-        //    When a big prefill ran alongside active decodes, grant up to 4 decode steps (~100ms)
-        //    so streaming users keep ~25-35 tok/s instead of stalling during another user's 160K prefill!
-        const int max_dec_steps = did_big_prefill ? 4 : 1;
+        //    Scale decode steps with actual concurrent prefill chunk size to preserve smooth streaming ITL.
+        static const int conc_dec_override = []() {
+            const char* e = std::getenv("PICO_CONC_DEC_STEPS");
+            return (e && e[0]) ? std::max(1, std::atoi(e)) : 0;
+        }();
+        const int max_dec_steps = !did_big_prefill ? 1 :
+            (conc_dec_override > 0 ? conc_dec_override :
+             (big_pf_toks <= 2048 ? 3 :
+              big_pf_toks <= 4096 ? 4 :
+              big_pf_toks <= 6144 ? 5 : 6));
         for (int ds = 0; ds < max_dec_steps; ++ds) {
             if (ds > 0) {
                 poll_sockets_and_cancels(/*allow_block=*/false);
