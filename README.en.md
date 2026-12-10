@@ -1,7 +1,7 @@
 ![pico-thor-qwen4 banner](assets/banner.png)
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b> · <a href="DEPLOY_AGENT.md">Agent Auto-Deploy Playbook</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.5.0">Release v0.5.0</a>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="DEPLOY_AGENT.md">Agent Auto-Deploy Playbook</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.6.0">Release v0.6.0</a>
 </p>
 
 # pico-thor-qwen4
@@ -11,17 +11,24 @@ A from-scratch, zero-PyTorch, zero-`transformers`, pure CUDA C++ / PTX (`sm_110a
 **What's New in `Prefill Wave-6` (Full-Range `24K → 256K` Live HTTP Cold Prefill Past 8,000+ tok/s)**:
 - **20K Chunking + 18 MiB Persisting L2 Pinning + Hardware-Level Kernel Fusion + Zero-Copy Workspace Pooling**: Strictly zero precision loss over NVFP4 (`63/63 --test-kernels`, `--test-parity`, `4/4 --test-batch4`, and `7/7 --test-prefix-cache max_logit_diff=0.00000` all passing in empty `env -i` + `CUDA_LAUNCH_BLOCKING=1`), pushing **end-to-end live HTTP cold prefill** (incl. tokenization, HTTP, IPC, and first-token decode; 10/10 exact needles) past **`8,000+ tok/s`** across EVERY context tier — **`8,883.8 tok/s @ 24K` (`2.65 s`)**, **`8,829.5 tok/s @ 34K` (`3.86 s`)**, **`8,454.5 tok/s @ 136K` (`16.43 s`)**, **`8,265.6 tok/s @ 205K` (`25.26 s`)**, and **`8,082.5 tok/s @ 256K` (`32.19 s`, `+27.0%` / `-8.68 s` vs `v0.5.0`'s `40.87 s`)**! Pure engine `--profile` (default 20K chunk) hits **`9,539 tok/s @ 24K`**, **`9,145 tok/s @ 128K`**, and **`8,713 tok/s @ 256K`** (standalone `real_260k` 260,280-tok cold prefill **`8,015.1 tok/s` / `32.47 s`** in `env -i`); `2×146K` cold load hits **`8,478 tok/s` (`17.23 s`)** with dual-slot Code **`181.5 agg`**, 8-agent Pi Coding hits **`329.0 agg` (`41.1 tok/s` median)**, with zero decode regression.
 - **Zero-Python Single-Binary Pure C++20 HTTP/SSE Server + Pure-GPU Web UI & Built-in Benchmark**: Single-process `build/pico-qwen4 --serve-http` embeds full OpenAI (Chat / Completions / Responses) & Anthropic (Messages / `count_tokens`) APIs, SGLang ops endpoints (`/health_generate`, `/get_model_info`, `/tokenize`, `/flush_cache`), native C++20 Qwen4 BPE tokenizer (**`23×`** faster than Python `tiktoken`, 100% token-for-token exact), native C++ vision preprocessor (`cos=1.0000000` vs Pillow/numpy, **`2.2–3×`** faster), and zero-dependency Prometheus `/metrics` (`pico_qwen4_*` + `vllm:*` compat) — with zero `server.py` or Python runtime deps. Serves a built-in pure-GPU unified-memory dashboard (`/`), live request/tool inspector (`/api-monitor`), and browser-native Decode (`×1..×16`) / Prefill (`4K..256K`) Benchmark suite adapted from MIT projects [`jesdga95/basalt`](https://github.com/jesdga95/basalt) and [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash) (see [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)).
-- **Self-Contained Offline CUDA 13 + `cuBLAS 13.11` Runtime**: Even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit** (no system CUDA 13), run `./scripts/setup_cuda13_thor.sh --with-toolkit` to install user-mode CUDA 13.2 forward-compat + `cuBLAS 13.11.0.59` + offline `nvcc 13.2` — zero OS/driver changes, zero `LD_LIBRARY_PATH` setup.
+- **Self-Contained Offline CUDA 13 + `cuBLAS 13.11` Runtime (GitHub Release `v0.6.0`)**: Even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit** (no CUDA 13, no `nvcc`, no `g++`, no Python deps), run `./scripts/setup_cuda13_thor.sh` to install user-mode CUDA 13.2 forward-compat + `cuBLAS 13.11.0.59` + the verified prebuilt `v0.6.0` single binary — zero OS/driver changes, zero compilation, zero `LD_LIBRARY_PATH` setup.
 
 ---
 
 ## One-Sentence Auto-Deploy (Paste to Your Coding Agent)
 
-Paste this single sentence into **Claude Code / Codex / OpenClaw / Cursor** on any NVIDIA DRIVE Thor machine (including a fresh stock CUDA 12.x car unit) — your agent will fetch [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md), pull the self-contained CUDA 13 + `cuBLAS 13.11` runtime from Release `v0.5.0`, and automatically complete HugePages setup, weight download, lossless verification, and `systemd` deployment:
+Paste this single sentence into **Claude Code / Codex / OpenClaw / Cursor** on any NVIDIA DRIVE Thor machine (including a fresh stock CUDA 12.x car unit) — your agent will fetch [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md), pull the self-contained CUDA 13 + `cuBLAS 13.11` runtime and prebuilt pure-C++ single binary from Release `v0.6.0` (zero compilation, zero Python), and automatically complete storage-quota protection, HugePages setup, weight download, lossless verification, `systemd` deployment, and built-in Web speed-dashboard verification:
 
 ```text
-Read and strictly follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md to deploy and verify pico-thor-qwen4 on this NVIDIA DRIVE Thor machine: pull the self-contained CUDA 13 + cuBLAS 13.11 runtime and prebuilt binary from GitHub Release v0.5.0 (no OS/driver changes needed), defaulting to the 4×262K sweet-spot tier (or 8×262K only if I explicitly ask for 8 slots).
+Read and strictly follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md to deploy and verify pico-thor-qwen4 on this NVIDIA DRIVE Thor machine: pull the self-contained CUDA 13 + cuBLAS 13.11 runtime and prebuilt pure-C++ single binary from GitHub Release v0.6.0 (no OS/driver changes or Python runtime deps needed), defaulting to the 4×262K sweet-spot tier (or 6×262K / 8×262K if I specify), verify the built-in live Web speed dashboard & benchmark UI (http://<thor-ip>:8000/) and /api-monitor, and report the API URL, Web UI URLs, and measured speeds back to me.
 ```
+
+### Built-in Live Speed Dashboard & One-Click Benchmark UI (Zero Extra Processes)
+
+Once running, open **`http://<thor-ip>:8000/`** directly in your browser (served in-process on the same port, English/Chinese toggle):
+- **Live Speed & Pure-GPU Dashboard (`/`)**: Real-time **Decode & Prefill tok/s hero counters + 60s charts**, **GPU unified-memory breakdown** (Weights / KV Cache / Workspace / Free), SM clock / load / temperature, per-slot concurrency & prefix-cache hit rates, and live server logs.
+- **One-Click Benchmark Runner (top-bar `Benchmark` button or hotkey `B`)**: Run **Decode Concurrency Sweeps** (`×1 / ×2 / ×4 / ×8` default, up to `×16`, with 16 distinct coding prompts to prevent cache cheating; reports aggregate/per-stream tok/s, TTFT, and DFlash2 AL) and **Cold Prefill Sweeps** (`4K..256K` + custom sizes with auto cache flush & exact `/tokenize` calibration), with one-click copy & local run history.
+- **Live Request & Tool-Call Inspector (`/api-monitor`)**: Inspect live prompts, reasoning traces, completions, tool calls, and per-request latency.
 
 ---
 
@@ -182,22 +189,21 @@ cat /proc/sys/vm/nr_hugepages && free -h
 
 > Full autonomous instructions also live in [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md).
 
-### 1. Pull Self-Contained CUDA 13 + `cuBLAS 13.11` Runtime & Build Single Binary
+### 1. Pull Self-Contained CUDA 13 + `cuBLAS 13.11` Runtime & Prebuilt Single Binary
 
-**Zero Python runtime dependencies**: `build/pico-qwen4` is a single native C++20/CUDA binary embedding the inference engine, HTTP/SSE server, tokenizer, vision preprocessor, Prometheus `/metrics`, and Web UI/Benchmark suite (no `server.py`, FastAPI, `tiktoken`, or Pillow required):
+Release `v0.6.0` ships a self-contained user-mode runtime bundle (`pico-thor-cuda13-runtime-v0.6.0.tar.gz`: CUDA 13.2 compat + `cuBLAS 13.11.0.59` + `libcudart.so.13` + verified prebuilt `v0.6.0` Wave-6 pure-C++ single binary) — **zero OS flashing, zero compiler (`nvcc`/`g++`), and zero Python runtime dependencies**:
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# Download & verify self-contained CUDA 13.2 compat + cuBLAS 13.11 + offline nvcc 13.2
-./scripts/setup_cuda13_thor.sh --with-toolkit
-
-# Build the latest Wave-6 + pure-C++ HTTP server single binary (auto-detects ./cuda13/ & relative RPATH)
-make -j$(nproc)
+# Download & verify self-contained CUDA 13 + cuBLAS 13.11 runtime + prebuilt v0.6.0 binary
+./scripts/setup_cuda13_thor.sh
+# Optional: add --with-toolkit (extra 72 MiB offline nvcc 13.2) if you have g++ and want to rebuild from source
+# ./scripts/setup_cuda13_thor.sh --with-toolkit && make -j$(nproc)
 ```
 
-*(For air-gapped Thor benches, copy the release tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --with-toolkit --offline-dir /path/to/assets`; set `PICO_GH_MIRROR` if behind a mirror.)*
+*(For air-gapped Thor benches, copy the Release `v0.6.0` tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`; set `PICO_GH_MIRROR` if behind a mirror.)*
 
 ### 2. Download Raw Hugging Face Safetensors Weights (Zero Conversion)
 

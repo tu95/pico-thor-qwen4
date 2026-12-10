@@ -30,7 +30,7 @@ df -h .
 
 Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
-- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `sm_110a` binary** from GitHub Release `v0.5.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
+- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `v0.6.0` `sm_110a` single binary** from GitHub Release `v0.6.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
 - **Python**: **NOT required at runtime!** The `pico-qwen4` binary embeds a pure C++20 SGLang-parity HTTP/SSE server (OpenAI Chat / Completions / Responses, Anthropic Messages, Prometheus `/metrics`, native tokenizer & vision preprocessor) plus the built-in Web UI (`/` and `/api-monitor`).
 - **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
 
@@ -47,23 +47,21 @@ Requirements:
 
 ---
 
-## 2. Clone Repository, Pull CUDA 13 Runtime & Build Single Binary (Zero Python Runtime Deps)
+## 2. Clone Repository & Pull Release `v0.6.0` CUDA 13 Runtime + Prebuilt Binary (Zero Python Runtime Deps)
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + offline nvcc 13.2
+# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + verified prebuilt v0.6.0 Wave-6 binary
 # (automatically verifies SHA256; falls back to python3 if curl/wget are absent)
-./scripts/setup_cuda13_thor.sh --with-toolkit
-
-# Build the latest Wave-6 (8,000+ tok/s) + pure-C++20 HTTP/SSE single binary
-make -j$(nproc)
+./scripts/setup_cuda13_thor.sh
 ```
 
 Notes:
-- If already cloned, run `git pull --ff-only origin main` before building.
-- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the release tarballs + `SHA256SUMS.txt` and run `./scripts/setup_cuda13_thor.sh --with-toolkit --offline-dir /path/to/assets`.
+- If already cloned, run `git pull --ff-only origin main` before `./scripts/setup_cuda13_thor.sh`.
+- **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls an extra `72 MiB` offline `nvcc 13.2` package) and then run `make -j$(nproc)`.
+- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.6.0` files (`pico-thor-cuda13-runtime-v0.6.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
 
 ---
 
@@ -202,4 +200,5 @@ Confirm:
 1. `qwen4.service` is `active (running)` with `Loading DFlash2 drafter (FP8, shadow_lm_head=shared)`, `Loaded Vision Encoder: 27L ViT + Merger`, and `Engine ready`.
 2. `/proc/$ENGINE_PID/maps` shows `./cuda13/cublas/lib/libcublasLt.so.13` and `./cuda13/compat/libcuda.so.1.1`.
 3. `dmesg` shows zero `nvmap` / OOM errors.
-4. Report to the user: endpoint URL (`http://<thor-ip>:8000/v1`), active tier (`4×262K` or `8×262K`), GPU/RAM headroom, and measured `code_1x` / `code_4x` / `prefill_24k` speeds.
+4. Verify the built-in live Web speed dashboard & benchmark UI returns HTTP 200 (`http://127.0.0.1:8000/` and `http://127.0.0.1:8000/api-monitor`).
+5. Report to the user: API URL (`http://<thor-ip>:8000/v1`), built-in Web speed dashboard & benchmark URL (`http://<thor-ip>:8000/` and `/api-monitor`), active tier (`4×262K`, `6×262K`, or `8×262K`), GPU/RAM headroom, and measured `code_1x` / `code_4x` / `prefill_24k` speeds.

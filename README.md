@@ -1,7 +1,7 @@
 ![pico-thor-qwen4 banner](assets/banner.png)
 
 <p align="center">
-  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="DEPLOY_AGENT.md">Agent 自动部署文档</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.5.0">Release v0.5.0</a>
+  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="DEPLOY_AGENT.md">Agent 自动部署文档</a> · <a href="https://github.com/tu95/pico-thor-qwen4/releases/tag/v0.6.0">Release v0.6.0</a>
 </p>
 
 # pico-thor-qwen4
@@ -11,17 +11,24 @@
 **`Prefill Wave-6` 最新突破（全上下文 24K → 256K 端到端 HTTP 冷 Prefill 全面破 8,000+ tok/s）**：
 - **20K 动态分块 + 全链路 L2 持久化驻留 + 硬件级算子融合 + 显存工作区零拷贝复用**：严格遵守 **在 NVFP4 基础上一点精度都不能降**（`63/63 --test-kernels`、`--test-parity`、`--test-batch4` 4/4 100% 逐位一致、`--test-prefix-cache` 7/7 `max_logit_diff=0.00000` 全在 `env -i` 零环境变量 + `CUDA_LAUNCH_BLOCKING=1` 下通过），将**端到端在线 HTTP 冷 Prefill**（含分词 / HTTP / IPC / 首字采样，10/10 捞针全中）直接拉升至全档位 **`8,000+ tok/s`**——**`8,883.8 tok/s @ 24K`（`2.65 s`）**、**`8,829.5 tok/s @ 34K`（`3.86 s`）**、**`8,454.5 tok/s @ 136K`（`16.43 s`）**、**`8,265.6 tok/s @ 205K`（`25.26 s`）**、**`8,082.5 tok/s @ 256K`（`32.19 s`，较 `v0.5.0` 的 `40.87 s` 狂提 `+27.0%` / 省 `8.68 s`）**！纯引擎 `--profile`（20K 默认分块）实测达 **`9,539 tok/s @ 24K`**、**`9,145 tok/s @ 128K`**、**`8,713 tok/s @ 256K`**（纯引擎真实 `260,280`-token 冷启动 **`8,015.1 tok/s` / `32.47 s`**）；`2×146K` 冷装载提速至 **`8,478 tok/s`（`17.23 s`）**、双路 Code **`181.5 agg`**，8 路 Pi Agent **`329.0 agg`（单路 `41.1 tok/s`）**，Decode 零回退。
 - **纯 C++20 单二进制 HTTP/SSE 服务 + 内置纯 GPU Web 面板 & 一键测速（零 `server.py` / 零 Python 运行时依赖）**：单进程 `build/pico-qwen4 --serve-http` 直接内置完整 OpenAI（Chat / Completions / Responses）与 Anthropic（Messages / `count_tokens`）API、SGLang 运维端点（`/health_generate`、`/get_model_info`、`/tokenize`、`/flush_cache`）、原生 C++20 Qwen4 BPE 分词器（较 Python `tiktoken` 提速 **`23×`**，100% 逐 token 一致）、纯 C++ 视觉预处理（与 Pillow/numpy `cos=1.0000000`，提速 **`2.2–3×`**）及零依赖 Prometheus `/metrics`（原生 `pico_qwen4_*` + `vllm:*` 兼容）；同时直接提供 `/` **纯 GPU 统一内存实时监控面板**、`/api-monitor` **请求抓包视图**与内置 **Decode（`×1`～`×16`）/ Prefill（`4K`～`256K`）一键测速台**（深度改造自 MIT 项目 [`jesdga95/basalt`](https://github.com/jesdga95/basalt) 与 [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash)，详见 [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)）。
-- **自包含离线 CUDA 13 + `cuBLAS 13.11` 运行时**：哪怕在**纯新原厂 CUDA 12.x DRIVE OS Thor 车机**（无系统 CUDA 13）上，运行 `./scripts/setup_cuda13_thor.sh --with-toolkit` 即可用户态免刷机拉取 CUDA 13.2 前向兼容层 + `cuBLAS 13.11.0.59` + 离线 `nvcc 13.2`，零系统驱动改动直接编译运行。
+- **自包含离线 CUDA 13 + `cuBLAS 13.11` 运行时（GitHub Release `v0.6.0`）**：哪怕在**纯新原厂 CUDA 12.x DRIVE OS Thor 车机**（无 CUDA 13 / `nvcc` / `g++` / Python）上，运行 `./scripts/setup_cuda13_thor.sh` 即可用户态免刷机拉取 CUDA 13.2 前向兼容层 + `cuBLAS 13.11.0.59` + 预编译 `v0.6.0` 单二进制 `pico-qwen4`，零编译、零 Python 开箱直跑（源码重编可加 `--with-toolkit`）。
 
 ---
 
 ## 一句话自动部署（复制发给你的 Coding Agent）
 
-在任意 NVIDIA DRIVE Thor 机器（含纯新原厂 CUDA 12.x 车机）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会自动拉取完整操作手册 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)，从 Release `v0.5.0` 获取离线 CUDA 13 + `cuBLAS 13.11` 运行时并一步完成环境检查、HugePages 配置、权重下载、零损校验与 systemd 上线：
+在任意 NVIDIA DRIVE Thor 机器（含纯新原厂 CUDA 12.x 车机）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会自动拉取完整操作手册 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)，从 Release `v0.6.0` 获取离线 CUDA 13 + `cuBLAS 13.11` 运行时与预编译纯 C++ 单二进制（零编译、零 Python），一步完成分区清理防护、HugePages 配置、权重下载、零损校验、systemd 上线与内置 Web 速度展示/测速页验收：
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md 的步骤，在这台 NVIDIA DRIVE Thor 上自动部署并验收 pico-thor-qwen4：从 GitHub Release v0.5.0 拉取离线 CUDA 13 + cuBLAS 13.11 运行时与预编译引擎（免刷机、无需改系统驱动），默认按 4×262K 甜点档位部署（如我指定 8×262K 再按 8 路配置）。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.md 的步骤，在这台 NVIDIA DRIVE Thor 上自动部署并验收 pico-thor-qwen4：从 GitHub Release v0.6.0 拉取离线 CUDA 13 + cuBLAS 13.11 运行时与预编译纯 C++ 单二进制（免刷机、无需改系统驱动、零 Python 运行依赖），默认按 4×262K 甜点档位部署（如我指定 6×262K 或 8×262K 再按对应路数配置），上线后一并验证内置 Web 实时速度展示与一键测速页（http://<本机IP>:8000/）及请求抓包页（/api-monitor），最后把 API 地址、Web 面板地址和实测速度汇报给我。
 ```
+
+### 内置 Web 实时速度展示页 & 一键测速台（开箱自带，零前端构建）
+
+启动服务后，浏览器直接打开 **`http://<thor-ip>:8000/`** 即可使用内置中文/英文控制台（与 API 共用 8000 端口，零额外进程）：
+- **实时速度展示页（`/`）**：大字实时展示 **Decode（解码）与 Prefill（预填充）tok/s 速度及 60 秒趋势曲线**、纯 **GPU 统一内存构成**（模型权重 / KV 缓存 / 工作区 / 空闲）、GPU 频率/负载/温度、各并发槽位（Slots）进度与前缀缓存命中率、实时服务日志。
+- **一键测速台（顶栏「测速 / Benchmark」按钮或快捷键 `B`）**：浏览器内直接一键跑 **Decode 并发压测**（默认 `×1 / ×2 / ×4 / ×8`，支持 `×1`～`×16`、16 组独立代码任务防缓存作弊、直出聚合/单路 tok/s、TTFT 与 DFlash2 AL）以及 **Prefill 冷启动压测**（`4K`～`256K` 及自定义长度，自动清缓存并精准校准长度），支持一键复制测速汇总与本地历史记录。
+- **实时对话/工具调用抓包页（`/api-monitor`）**：实时查看每条请求的输入、思考过程、回复内容、工具调用参数与耗时统计。
 
 ---
 
@@ -182,23 +189,22 @@ cat /proc/sys/vm/nr_hugepages && free -h
 
 > 完整自动化部署清单也可直接查看 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)。
 
-### 1. 一键安装自包含 CUDA 13 + `cuBLAS 13.11` 运行时并构建纯 C++ 单二进制
+### 1. 一键安装自包含 CUDA 13 + `cuBLAS 13.11` 运行时与预编译单二进制
 
 - **硬件**：NVIDIA DRIVE Thor（Blackwell `sm_110a`，64 GiB 统一内存，原厂 DRIVE OS 内核即可，**无需升级系统 CUDA 驱动**）
-- **零 Python 运行时依赖**：`build/pico-qwen4` 单进程内置 CUDA 推理引擎、HTTP/SSE API 服务、分词器、视觉预处理、Prometheus `/metrics` 与 Web 监控/测速面板，运行期无需 Python / FastAPI / `tiktoken` / Pillow。
+- **零编译、零 Python 开箱直跑**：Release `v0.6.0` 提供自包含用户态运行包 `pico-thor-cuda13-runtime-v0.6.0.tar.gz`（含 CUDA 13.2 `compat` + `cuBLAS 13.11.0.59` + `libcudart.so.13` + 预编译 `v0.6.0` Wave-6 纯 C++ 单二进制 `pico-qwen4`），纯新车机**无需 `nvcc`、`g++` 或任何 Python 依赖**。
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# 拉取离线 CUDA 13.2 compat + cuBLAS 13.11 + nvcc 13.2（自动校验 SHA256）
-./scripts/setup_cuda13_thor.sh --with-toolkit
-
-# 从源码编译最新 Wave-6 + 纯 C++ HTTP 服务单二进制（自动探测 ./cuda13/ 并写入相对 RPATH）
-make -j$(nproc)
+# 拉取 Release v0.6.0 离线 CUDA 13 + cuBLAS 13.11 运行时与预编译单二进制（自动校验 SHA256）
+./scripts/setup_cuda13_thor.sh
+# 可选：若机器上有 g++ 且需要从源码重新编译，加 --with-toolkit（额外拉取 72 MiB 离线 nvcc 13.2）再执行 make -j$(nproc)
+# ./scripts/setup_cuda13_thor.sh --with-toolkit && make -j$(nproc)
 ```
 
-*（如处离线/内网车机环境，可先下载 Release 的压缩包和 `SHA256SUMS.txt` 后执行 `./scripts/setup_cuda13_thor.sh --with-toolkit --offline-dir /path/to/assets`；国内拉取加速可设 `PICO_GH_MIRROR="https://gh-proxy.com/"`。）*
+*（如处离线/内网车机环境，可先下载 Release `v0.6.0` 的压缩包和 `SHA256SUMS.txt` 后执行 `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`；国内拉取加速可设 `PICO_GH_MIRROR="https://gh-proxy.com/"`。）*
 
 ### 2. 下载原始 HF Safetensors 权重（零格式转换）
 
