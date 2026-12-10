@@ -155,7 +155,7 @@ function toolsView(d) {
   const tools = d.tools || [];
   if (!tools.length) return `<p class="mon-note">${esc(BTI18N.t('monitor.tools.noneOffered'))}</p>`;
   return `<div class="mon-tools">${tools.map(t => `<section><h3>${esc(t.name)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ""}
-    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
+    ${(t.params || []).length ? `<dl>${(t.params || []).map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
 }
 
 function rawView(d) {
@@ -225,7 +225,8 @@ async function refresh() {
   clearTimeout(timer);
   try {
     const m = await get("api/monitor");
-    records = m.requests; capacity = m.capacity; inFlight = m.in_flight;
+    records = Array.isArray(m.requests) ? m.requests : Array.isArray(m.records) ? m.records : [];
+    capacity = m.capacity ?? 0; inFlight = m.in_flight ?? 0;
     if (selected && !records.some(r => r.id === selected)) { selected = null; detail = null; }
     if (!picked && records.length) { picked = true; if (!phone()) selected = records[0].id; }
     drawList(); drawFoot();

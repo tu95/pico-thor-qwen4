@@ -235,7 +235,7 @@ function drawGpuHero(hw, st, eng, totals) {
     + `</div>`
     + cells([
       [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
-      [esc(BTI18N.t('gpu.dflash')), eng.dflash2 ? "DFlash2 FP8" : esc(BTI18N.t('gpu.off'))],
+      [esc(BTI18N.t('gpu.dflash')), eng.dflash2 ? "DFlash2 + DDTree" : esc(BTI18N.t('gpu.off'))],
       [esc(BTI18N.t('gpu.vision')), eng.vision ? "27L ViT" : esc(BTI18N.t('gpu.off'))],
       [esc(BTI18N.t('gpu.precision')), esc(prec)],
       [esc(BTI18N.t('gpu.cacheHit')), esc(hitPct)],
@@ -299,18 +299,14 @@ const ACC_NOTE = BTI18N.t('ui.draftAcceptanceNote');
 const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
 // a slot's requests; a request the server did not place in a slot ran in the only one
 const mine = (reqs, s) => reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
-function slotRows(rows, series, all = rows) {
-  if (all === rows && rows.length > 4) {   // past 4 slots, two columns of compact rows
-    const h = Math.ceil(rows.length / 2);
-    return `<div class="sl2">${slotRows(rows.slice(0, h), series, all)}${slotRows(rows.slice(h), series, all)}</div>`;
-  }
-  const dense = all.length > 4, max = nice(Math.max(20, ...rows.flatMap(s => series[s.id].filter(num))));
-  let h = `<div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1" title="${esc(BTI18N.t('slots.idleFiguresTitle'))}">${esc(BTI18N.t('slots.slot'))}</span><span class="e" style="grid-column:2">${esc(BTI18N.t('slots.tokS'))}</span><span class="sk" style="grid-column:3">${esc(BTI18N.t('slots.last60s'))}</span><span class="e" style="grid-column:4">${esc(BTI18N.t('slots.outputTok'))}</span><span class="e cx" style="grid-column:5">${esc(BTI18N.t('slots.context'))}</span><span class="e" style="grid-column:6" title="${esc(ACC_NOTE)}">${esc(BTI18N.t('slots.accept'))}</span></div>`;
+function slotRows(rows, series) {
+  const dense = rows.length > 4, max = nice(Math.max(20, ...rows.flatMap(s => (series[s.id] || []).filter(num))));
+  let h = `<div class="sl-wrap"><div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1" title="${esc(BTI18N.t('slots.idleFiguresTitle'))}">${esc(BTI18N.t('slots.slot'))}</span><span class="e" style="grid-column:2">${esc(BTI18N.t('slots.tokS'))}</span><span class="sk" style="grid-column:3">${esc(BTI18N.t('slots.last60s'))}</span><span class="e" style="grid-column:4">${esc(BTI18N.t('slots.outputTok'))}</span><span class="e cx" style="grid-column:5">${esc(BTI18N.t('slots.context'))}</span><span class="e" style="grid-column:6" title="${esc(ACC_NOTE)}">${esc(BTI18N.t('slots.accept'))}</span></div>`;
   rows.forEach(s => {
-    const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
+    const a = series[s.id] || [], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
     const rate = !run ? "-" : pre ? (num(s.prefill_done) && s.prompt_tokens ? `${Math.min(100, Math.round(s.prefill_done / s.prompt_tokens * 100))}%` : "…") : fmt(s.tok_s);
-    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}">${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(api)}</span>` : ""}</span>`
+    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}">${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(run ? (api || slotWord(s)) : BTI18N.t('slots.idle'))}</span>` : ""}</span>`
       + `<span class="p rate e" style="grid-column:2">${rate}</span>${spark(a, max)}`
       + `<span class="p e" style="grid-column:4">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
       + `<span class="p e cx" style="grid-column:5">${kn(s.ctx_used || 0)}<span class="u">/${kn(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
@@ -321,7 +317,7 @@ function slotRows(rows, series, all = rows) {
         + `<span class="s e cx" style="grid-column:5">${hit != null ? esc(BTI18N.t('slots.hitPct', { pct: hit })) : ""}</span>`
         + `<span class="s e" style="grid-column:6">${num(s.draft_len) ? esc(BTI18N.t('slots.draftLen', { n: s.draft_len.toFixed(1) })) : ""}</span>`) + `</div>`;
   });
-  return h + `</div>`;
+  return h + `</div></div>`;
 }
 const seg = parts => `<div class="sbar">${parts.map(p => `<i style="width:${(clamp(p[1], 0, 1) * 100).toFixed(2)}%;background:${p[0]}"></i>`).join("")}</div>`;
 const ep = p => String(p || "-").replace("/v1/", "").replace("chat/completions", "chat");
@@ -419,14 +415,21 @@ function slotsDown(total) {
     + `<section><h4>${esc(BTI18N.t('slots.context'))}</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
-// with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
+// always show all slots so KV context usage and prefix cache remain inspectable even when idle
 function drawSlots(all, allSeries, reqs, total) {
-  const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
+  const series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
-  const n = slots.length;
-  if (!all.length) return html($("#p-slots"), slotsDown(total));
-  if (!n) return html($("#p-slots"), `<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
-  if (n > 4) return html($("#p-slots"), slotRows(slots, series));
+  const n = all.length;
+  if (!n) return html($("#p-slots"), slotsDown(total));
+  if (n > 4) {
+    const wrap = $("#p-slots .sl-wrap");
+    const sl = wrap ? wrap.scrollLeft : 0;
+    html($("#p-slots"), slotRows(all, series));
+    const wrap2 = $("#p-slots .sl-wrap");
+    if (wrap2 && sl) wrap2.scrollLeft = sl;
+    return;
+  }
+  const slots = all;
   // the strips' axis covers each card's number too, so an idle strip's axis is not under it
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
@@ -512,9 +515,25 @@ function sessionList(t) {
       + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div>`
-    + `<div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
-    + `<div class="rq-side fixed">${sessionList(M.totals)}</div></div>`);
+  const root = $("#p-req");
+  if (!root.querySelector(".rq")) {
+    root.innerHTML = `<div class="rq"><div class="rq-main"><div class="rq-q"></div><div class="rq-rec"></div></div>`
+      + `<div class="rq-side chart"></div><div class="rq-side fixed rq-last"></div><div class="rq-side fixed rq-totals"></div></div>`;
+  }
+  html(root.querySelector(".rq-q"), `<h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`);
+  const recEl = root.querySelector(".rq-rec");
+  const prevWrap = recEl.querySelector(".rq-tbl-wrap");
+  const st = prevWrap ? prevWrap.scrollTop : 0, sl = prevWrap ? prevWrap.scrollLeft : 0;
+  const recHtml = `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3><div class="rq-tbl-wrap">${requestsPane(live, reqs, total > 1)}</div>`;
+  if (drawn.get(recEl) !== recHtml) {
+    recEl.innerHTML = recHtml;
+    drawn.set(recEl, recHtml);
+    const nextWrap = recEl.querySelector(".rq-tbl-wrap");
+    if (nextWrap) { nextWrap.scrollTop = st; nextWrap.scrollLeft = sl; }
+  }
+  html(root.querySelector(".rq-side.chart"), ctxHistory(reqs));
+  html(root.querySelector(".rq-last"), `${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}`);
+  html(root.querySelector(".rq-totals"), sessionList(M.totals));
 }
 
 /* ---- Hardware: 1-2 cards get the rich columns, 3-4 the compact ones, 5+ a table; the System column at the right ---- */
@@ -954,7 +973,7 @@ function openPricing() {
     d = document.createElement("dialog"); d.id = "pricing-dlg"; d.className = "price";
     const field = (id, label, ph = "") => `<label class="price-f"><span>${label}</span><span class="price-in"><i>$</i>`
       + `<input id="${id}" type="number" inputmode="decimal" step="any" min="0" placeholder="${ph}" autocomplete="off"></span></label>`;
-    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3>${esc(BTI18N.t('pricing.title'))}</h3><p>${esc(BTI18N.t('pricing.lede'))}</p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", esc(BTI18N.t('pricing.input')), "0")}${field("p-out", esc(BTI18N.t('pricing.output')), "0")}${field("p-cw", esc(BTI18N.t('pricing.cacheWrite')))}${field("p-ch", esc(BTI18N.t('pricing.cacheHit')))}<div class="price-note">${esc(BTI18N.t('pricing.note'))}</div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset">${esc(BTI18N.t('pricing.resetTotals'))}</button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close">${esc(BTI18N.t('pricing.cancel'))}</button><button type="button" class="price-save">${esc(BTI18N.t('pricing.save'))}</button></div></form>`;
+    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3>${esc(BTI18N.t('pricing.title'))}</h3><p>${esc(BTI18N.t('pricing.lede'))}</p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", esc(BTI18N.t('pricing.input')), "0")}${field("p-out", esc(BTI18N.t('pricing.output')), "0")}${field("p-cw", esc(BTI18N.t('pricing.cacheWrite')))}${field("p-ch", esc(BTI18N.t('pricing.cacheHit')))}<div class="price-note">${esc(BTI18N.t('pricing.note'))}</div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset">${esc(BTI18N.t('pricing.resetTotals'))}</button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close">${esc(BTI18N.t('pricing.cancel'))}</button><button type="submit" class="price-save">${esc(BTI18N.t('pricing.save'))}</button></div></form>`;
     document.body.append(d);
     $("#p-form").onsubmit = e => { e.preventDefault(); savePricing(); };
     $("#p-close").onclick = () => d.close();

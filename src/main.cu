@@ -732,6 +732,9 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[%s] PICO_BATCH_BLK unset -> defaulting to blk=%s (override via PICO_BATCH_BLK=auto|1|4|6|8)\n",
                     tag, std::getenv("PICO_BATCH_BLK"));
         }
+        if (std::getenv("PICO_DDTREE") == nullptr && eng.config().enable_dflash) {
+            ::setenv("PICO_DDTREE", "8", 0);
+        }
         // Up to 8 DISTINCT prompts to verify 100% cross-slot isolation & measure real batched throughput!
         std::vector<std::vector<int32_t>> all_prompts = {
             {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,

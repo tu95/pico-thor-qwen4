@@ -620,7 +620,9 @@
     if (!state.root) return;
     const box = state.root.querySelector("#bn-res");
     if (!box) return;
+    const st = box.scrollTop;
     box.innerHTML = renderResultsHtml();
+    box.scrollTop = st;
     const copyBtn = box.querySelector("#bn-copy");
     if (copyBtn) copyBtn.onclick = () => copyText(buildShareText(state.activeJob));
   }
