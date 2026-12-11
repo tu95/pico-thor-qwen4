@@ -408,8 +408,11 @@ private:
                 mono_gap_sum_ += gap;
                 const int32_t total_span = end_tok - mono_start_tok_ + 1;
                 const int32_t avg_gap = (mono_streak_ > 1) ? (mono_gap_sum_ / (mono_streak_ - 1)) : gap;
-                // Require substantial span (>=40 tokens) so short array literals [1,2,3..10] never trip!
-                if (mono_streak_ >= 8 && total_span >= 40 && (val >= 100 || avg_gap <= 14)) {
+                // Large IDs (>=100, e.g. T1402..T1409): trigger at streak >= 8 & span >= 40.
+                // Small human list numbers (<100, e.g. 1..15 checklists): require runaway streak >= 18 & tight gap <= 12!
+                const bool high_id_loop = (val >= 100 && mono_streak_ >= 8 && total_span >= 40);
+                const bool low_num_loop = (val < 100 && mono_streak_ >= 18 && avg_gap <= 12 && total_span >= 72);
+                if (high_id_loop || low_num_loop) {
                     prev_num_val_ = val;
                     prev_num_end_ = end_tok;
                     return true;

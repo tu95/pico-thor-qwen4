@@ -303,6 +303,25 @@ static void test_zero_false_positives(MockVocab& mv) {
         }
         CHECK(!tripped, "Normal 12-step technical essay must NOT trigger");
     }
+
+    // 4. Concise 12-point numbered outline (10 tokens/item — real-world checklist false-positive guard)
+    {
+        ThinkLoopGuard g;
+        g.reset(true, MockVocab::kThinkO, MockVocab::kThinkC, 0, true, 4096, 256);
+        bool tripped = false;
+        int comp = 0;
+        for (int step = 1; step <= 12; ++step) {
+            std::vector<std::string> toks = {"\n", std::to_string(step), ".", " Check"};
+            for (int w = 0; w < 7; ++w) {
+                toks.push_back("item_" + std::to_string(step) + "_" + std::to_string(w));
+            }
+            for (int32_t t : mv.encode_pieces(toks)) {
+                ++comp;
+                if (g.observe_token(t, comp, &mv.tbl)) tripped = true;
+            }
+        }
+        CHECK(!tripped, "Concise 12-point numbered checklist (1..12) must NOT trigger");
+    }
 }
 
 int main() {
