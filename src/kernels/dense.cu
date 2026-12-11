@@ -5006,65 +5006,85 @@ __global__ void k_apply_penalties_batch_f32(float* __restrict__ logits,
     const float pp = meta->presence_penalty[b];
     const float fp = meta->frequency_penalty[b];
     const float rp = meta->repetition_penalty[b];
-    if (pp == 0.0f && fp == 0.0f && rp == 1.0f) return;
+    const int n_dry = (k == 0) ? meta->dry_count[b] : 0;
+    if (pp == 0.0f && fp == 0.0f && rp == 1.0f && n_dry == 0) return;
 
-    const int n_pen = meta->pen_count[b];
-    const int32_t* pids   = meta->pen_ids[b];
-    const int32_t* pfreqs = meta->pen_freqs[b];
     float* row_logits = logits + (size_t)row * V;
+    const bool has_pfr = (pp != 0.0f || fp != 0.0f || rp != 1.0f);
 
-    // Collect unique preceding draft tokens [1..k] for speculative row k > 0
-    __shared__ int32_t sm_dtok[kDfBlock];
-    __shared__ int32_t sm_dcnt[kDfBlock];
-    __shared__ int32_t sm_dfound[kDfBlock];
-    __shared__ int32_t sm_nd;
+    if (has_pfr) {
+        const int n_pen = meta->pen_count[b];
+        const int32_t* pids   = meta->pen_ids[b];
+        const int32_t* pfreqs = meta->pen_freqs[b];
 
-    if (threadIdx.x == 0) {
-        int nd = 0;
-        if (verify_ids && k > 0) {
-            const int32_t* vbase = verify_ids + b * blk;
-            const bool use_tree = (meta->is_tree != 0);
-            const uint16_t amask = use_tree ? meta->tree_anc_mask[b][k] : 0u;
-            for (int d = 1; d <= k; ++d) {
-                if (use_tree && ((amask & (uint16_t)(1u << d)) == 0u)) continue;
-                int32_t tok = vbase[d];
-                if (tok < 0 || tok >= V) continue;
-                int found = -1;
+        // Collect unique preceding draft tokens [1..k] for speculative row k > 0
+        __shared__ int32_t sm_dtok[kDfBlock];
+        __shared__ int32_t sm_dcnt[kDfBlock];
+        __shared__ int32_t sm_dfound[kDfBlock];
+        __shared__ int32_t sm_nd;
+
+        if (threadIdx.x == 0) {
+            int nd = 0;
+            if (verify_ids && k > 0) {
+                const int32_t* vbase = verify_ids + b * blk;
+                const bool use_tree = (meta->is_tree != 0);
+                const uint16_t amask = use_tree ? meta->tree_anc_mask[b][k] : 0u;
+                for (int d = 1; d <= k; ++d) {
+                    if (use_tree && ((amask & (uint16_t)(1u << d)) == 0u)) continue;
+                    int32_t tok = vbase[d];
+                    if (tok < 0 || tok >= V) continue;
+                    int found = -1;
+                    for (int u = 0; u < nd; ++u) {
+                        if (sm_dtok[u] == tok) { found = u; break; }
+                    }
+                    if (found >= 0) {
+                        sm_dcnt[found] += 1;
+                    } else if (nd < kDfBlock) {
+                        sm_dtok[nd]   = tok;
+                        sm_dcnt[nd]   = 1;
+                        sm_dfound[nd] = 0;
+                        ++nd;
+                    }
+                }
+            }
+            sm_nd = nd;
+        }
+        __syncthreads();
+
+        const int nd = sm_nd;
+        if (pids && pfreqs && n_pen > 0) {
+            for (int i = threadIdx.x; i < n_pen; i += blockDim.x) {
+                const int32_t tid = __ldg(pids + i);
+                if (tid < 0 || tid >= V) continue;
+                const int32_t raw_cnt = __ldg(pfreqs + i);
+                int32_t comp_cnt = (raw_cnt > 0) ? raw_cnt : 0;
+                bool seen_any = (raw_cnt != 0);
                 for (int u = 0; u < nd; ++u) {
-                    if (sm_dtok[u] == tok) { found = u; break; }
+                    if (sm_dtok[u] == tid) {
+                        comp_cnt += sm_dcnt[u];
+                        seen_any = true;
+                        sm_dfound[u] = 1;
+                        break;
+                    }
                 }
-                if (found >= 0) {
-                    sm_dcnt[found] += 1;
-                } else if (nd < kDfBlock) {
-                    sm_dtok[nd]   = tok;
-                    sm_dcnt[nd]   = 1;
-                    sm_dfound[nd] = 0;
-                    ++nd;
+                float l = row_logits[tid];
+                if (rp != 1.0f && seen_any) {
+                    l = (l > 0.0f) ? (l / rp) : (l * rp);
                 }
+                if (comp_cnt > 0) {
+                    l -= pp + fp * (float)comp_cnt;
+                }
+                row_logits[tid] = l;
             }
         }
-        sm_nd = nd;
-    }
-    __syncthreads();
+        __syncthreads();
 
-    const int nd = sm_nd;
-    if (pids && pfreqs && n_pen > 0) {
-        for (int i = threadIdx.x; i < n_pen; i += blockDim.x) {
-            const int32_t tid = __ldg(pids + i);
-            if (tid < 0 || tid >= V) continue;
-            const int32_t raw_cnt = __ldg(pfreqs + i);
-            int32_t comp_cnt = (raw_cnt > 0) ? raw_cnt : 0;
-            bool seen_any = (raw_cnt != 0);
-            for (int u = 0; u < nd; ++u) {
-                if (sm_dtok[u] == tid) {
-                    comp_cnt += sm_dcnt[u];
-                    seen_any = true;
-                    sm_dfound[u] = 1;
-                    break;
-                }
-            }
+        // Apply penalty to draft tokens that were not yet in committed pen_ids
+        if (threadIdx.x < nd && sm_dfound[threadIdx.x] == 0) {
+            const int32_t tid      = sm_dtok[threadIdx.x];
+            const int32_t comp_cnt = sm_dcnt[threadIdx.x];
             float l = row_logits[tid];
-            if (rp != 1.0f && seen_any) {
+            if (rp != 1.0f) {
                 l = (l > 0.0f) ? (l / rp) : (l * rp);
             }
             if (comp_cnt > 0) {
@@ -5072,21 +5092,19 @@ __global__ void k_apply_penalties_batch_f32(float* __restrict__ logits,
             }
             row_logits[tid] = l;
         }
+        __syncthreads();
     }
-    __syncthreads();
 
-    // Apply penalty to draft tokens that were not yet in committed pen_ids
-    if (threadIdx.x < nd && sm_dfound[threadIdx.x] == 0) {
-        const int32_t tid      = sm_dtok[threadIdx.x];
-        const int32_t comp_cnt = sm_dcnt[threadIdx.x];
-        float l = row_logits[tid];
-        if (rp != 1.0f) {
-            l = (l > 0.0f) ? (l / rp) : (l * rp);
+    // Exact GPU DRY (Don't Repeat Yourself) sequence penalty on root row k==0
+    if (n_dry > 0 && meta->dry_ids[b] && meta->dry_penalties[b]) {
+        const int32_t* dids  = meta->dry_ids[b];
+        const float*   dpens = meta->dry_penalties[b];
+        for (int i = threadIdx.x; i < n_dry; i += blockDim.x) {
+            const int32_t tid = __ldg(dids + i);
+            if (tid >= 0 && tid < V) {
+                row_logits[tid] -= __ldg(dpens + i);
+            }
         }
-        if (comp_cnt > 0) {
-            l -= pp + fp * (float)comp_cnt;
-        }
-        row_logits[tid] = l;
     }
 }
 

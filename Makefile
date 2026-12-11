@@ -56,7 +56,7 @@ OBJS := $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CU_SRCS)) \
 
 TARGET := $(BUILD_DIR)/pico-qwen4
 
-.PHONY: all clean dirs test-loader
+.PHONY: all clean dirs test-loader test-antiloop
 
 all: dirs $(TARGET)
 
@@ -88,6 +88,11 @@ $(TARGET): $(OBJS)
 test-loader: dirs $(SRC_DIR)/safetensors.cpp $(SRC_DIR)/test_loader.cpp
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) $(SRC_DIR)/safetensors.cpp $(SRC_DIR)/test_loader.cpp -o $(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_loader
+
+# Host-only unit test for Option 3 Anti-Loop Guardrails (DRY + ThinkLoopGuard)
+test-antiloop: dirs $(SRC_DIR)/antiloop.hpp tests/test_antiloop.cpp
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) tests/test_antiloop.cpp -o $(BUILD_DIR)/test_antiloop
+	./$(BUILD_DIR)/test_antiloop
 
 clean:
 	rm -rf $(BUILD_DIR)

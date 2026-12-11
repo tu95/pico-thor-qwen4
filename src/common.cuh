@@ -76,8 +76,10 @@ constexpr int kPleConvDil    = 3;
 constexpr int kPleStateLen   = (kPleConvK - 1) * kPleConvDil; // 9
 constexpr int kPleNumShards  = 128;
 constexpr int kPleShardRows  = 1250028;
-constexpr int kEosTokenId    = 248044;
-constexpr int kImEndTokenId  = 248046;
+constexpr int kEosTokenId        = 248044;
+constexpr int kImEndTokenId      = 248046;
+constexpr int kThinkOpenTokenId  = 248068;
+constexpr int kThinkCloseTokenId = 248069;
 
 // DFlash2 Speculative Drafter
 constexpr int kDfLayers      = 5;
@@ -222,6 +224,10 @@ struct BatchStepMeta {
     int32_t pen_count[kMaxSlots];
     const int32_t* pen_ids[kMaxSlots];   // [kMaxPenaltyToks] unique seen token IDs
     const int32_t* pen_freqs[kMaxSlots]; // [kMaxPenaltyToks] >0 completion count, -1 prompt-only (for rep_pen)
+    // Per-slot GPU DRY (Don't Repeat Yourself) sequence penalties (root row k==0; 0 = fast no-op!)
+    int32_t        dry_count[kMaxSlots];
+    const int32_t* dry_ids[kMaxSlots];       // [kMaxDryPenalties]
+    const float*   dry_penalties[kMaxSlots]; // [kMaxDryPenalties]
 
     // Uniform random draws [0, 1) uploaded once per step (zero host RNG stall inside GPU verify!)
     float   u_acc[kMaxSlots][kDfBlock];

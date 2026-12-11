@@ -44,6 +44,64 @@ double default_presence_penalty() {
     return 1.0;
 }
 
+double default_dry_multiplier() {
+    const char* raw = std::getenv("PICO_DEFAULT_DRY_MULTIPLIER");
+    if (raw && *raw) {
+        char* end = nullptr;
+        double v = std::strtod(raw, &end);
+        if (end != raw && std::isfinite(v)) return std::clamp(v, 0.0, 5.0);
+    }
+    return 0.8;
+}
+
+double default_dry_base() {
+    const char* raw = std::getenv("PICO_DEFAULT_DRY_BASE");
+    if (raw && *raw) {
+        char* end = nullptr;
+        double v = std::strtod(raw, &end);
+        if (end != raw && std::isfinite(v)) return std::clamp(v, 1.0, 4.0);
+    }
+    return 1.75;
+}
+
+int32_t default_dry_allowed_length() {
+    const char* raw = std::getenv("PICO_DEFAULT_DRY_ALLOWED_LENGTH");
+    if (raw && *raw) {
+        char* end = nullptr;
+        long v = std::strtol(raw, &end, 10);
+        if (end != raw) return static_cast<int32_t>(std::clamp<long>(v, 1, 16));
+    }
+    return 3;
+}
+
+int32_t default_dry_last_n() {
+    const char* raw = std::getenv("PICO_DEFAULT_DRY_LAST_N");
+    if (raw && *raw) {
+        char* end = nullptr;
+        long v = std::strtol(raw, &end, 10);
+        if (end != raw) return static_cast<int32_t>(std::clamp<long>(v, 64, 8192));
+    }
+    return 4096;
+}
+
+int32_t default_reasoning_budget() {
+    const char* raw = std::getenv("PICO_DEFAULT_REASONING_BUDGET");
+    if (raw && *raw) {
+        char* end = nullptr;
+        long v = std::strtol(raw, &end, 10);
+        if (end != raw && v >= 0) return static_cast<int32_t>(v);
+    }
+    return 0;
+}
+
+bool default_think_loop_guard() {
+    const char* raw = std::getenv("PICO_DEFAULT_THINK_LOOP_GUARD");
+    if (raw && *raw) {
+        return !(std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0);
+    }
+    return true;
+}
+
 uint64_t pick_seed(const ojson& body, float temperature) {
     if (body.contains("seed") && body["seed"].is_number_integer()) {
         return static_cast<uint64_t>(body["seed"].get<int64_t>());
@@ -231,6 +289,8 @@ ojson build_timings_json(const GenEndStats& st) {
         {"predicted_per_second", std::round(dec_tps * 10.0) / 10.0},
         {"cache_n", st.cached_tokens},
         {"verify_steps", st.verify_steps},
+        {"think_loop_trigger", st.think_loop_trigger},
+        {"think_tokens_forced_at", st.think_tokens_forced_at},
     };
 }
 
@@ -285,7 +345,11 @@ std::string format_req_log(const char* path, bool stream, const GenEndStats& st,
                       path, stream ? 1 : 0, p, st.cached_tokens, st.completion_tokens,
                       st.prefill_ms, st.decode_ms, fin.c_str(), wall_s);
     }
-    return buf;
+    std::string out(buf);
+    if (!st.think_loop_trigger.empty()) {
+        out += " think_guard=" + st.think_loop_trigger + "@" + std::to_string(st.think_tokens_forced_at);
+    }
+    return out;
 }
 
 }  // namespace
@@ -459,6 +523,30 @@ GenRequest PicoHttpServer::Impl::build_gen_request(
     gr.presence_penalty = opt_float(body, "presence_penalty", def_pres);
     gr.frequency_penalty = opt_float(body, "frequency_penalty", 0.0f);
     gr.repetition_penalty = opt_float(body, "repetition_penalty", 1.0f);
+
+    // Option 3 zero-precision-loss anti-loop guardrails: active by default ONLY for stochastic T > 0
+    // so greedy T = 0 stays 100% bit-exact unless explicitly requested by the client.
+    const float def_dry = (gr.temperature > 0.0f) ? static_cast<float>(default_dry_multiplier()) : 0.0f;
+    gr.dry_multiplier = std::clamp(opt_float(body, "dry_multiplier", def_dry), 0.0f, 5.0f);
+    gr.dry_base = std::clamp(opt_float(body, "dry_base", static_cast<float>(default_dry_base())), 1.0f, 4.0f);
+    gr.dry_allowed_length = std::clamp(opt_int(body, "dry_allowed_length", default_dry_allowed_length()), 1, 16);
+    gr.dry_penalty_last_n = std::clamp(opt_int(body, "dry_penalty_last_n", default_dry_last_n()), 64, 8192);
+
+    int32_t def_rb = (gr.temperature > 0.0f) ? default_reasoning_budget() : 0;
+    int32_t rb = opt_int(body, "reasoning_budget", opt_int(body, "thinking_budget", -1));
+    if (rb < 0 && body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const auto& ckw = body["chat_template_kwargs"];
+        rb = opt_int(ckw, "reasoning_budget", opt_int(ckw, "thinking_budget", -1));
+    }
+    gr.reasoning_budget = (rb >= 0) ? rb : def_rb;
+
+    const bool def_guard = (gr.temperature > 0.0f) ? default_think_loop_guard() : false;
+    gr.think_loop_guard = opt_bool(body, "think_loop_guard", def_guard);
+    const int32_t def_reserve = (gr.think_loop_guard && gr.reasoning_budget == 0 && gr.max_tokens >= 256)
+                                    ? std::min<int32_t>(256, gr.max_tokens / 5)
+                                    : 0;
+    gr.think_answer_reserve = std::max<int32_t>(0, opt_int(body, "think_answer_reserve", def_reserve));
+
     gr.seed = pick_seed(body, gr.temperature);
     gr.stop_token_ids = {TOK_IM_END, TOK_ENDOFTEXT};
     if (body.contains("stop_token_ids") && body["stop_token_ids"].is_array()) {
@@ -2890,6 +2978,12 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"queued", static_cast<int>(tel.queue.size())},
             {"default_temperature", default_temperature()},
             {"default_presence_penalty", default_presence_penalty()},
+            {"default_dry_multiplier", default_dry_multiplier()},
+            {"default_dry_base", default_dry_base()},
+            {"default_dry_allowed_length", default_dry_allowed_length()},
+            {"default_dry_last_n", default_dry_last_n()},
+            {"default_reasoning_budget", default_reasoning_budget()},
+            {"default_think_loop_guard", default_think_loop_guard()},
         });
     });
 
@@ -3177,6 +3271,11 @@ PicoHttpServer::PicoHttpServer(EngineRunner& runner, HttpServerConfig cfg)
       metrics_(runner.info(), !cfg_.api_key.empty()),
       impl_(std::make_unique<Impl>()) {
     tok_.load(cfg_.model_dir);
+    tok_class_tbl_.init(tok_.vocab_size());
+    for (int32_t tid = 0; tid < tok_.vocab_size(); ++tid) {
+        tok_class_tbl_.classify_token(tid, tok_.decode_token_bytes(tid), tok_.is_special_id(tid));
+    }
+    runner_.set_token_class_table(&tok_class_tbl_);
 
     // Resolve web_dir: try explicit path, then ./web, then binary-adjacent ../web
     std::filesystem::path wd(cfg_.web_dir);

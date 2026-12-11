@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../antiloop.hpp"
 #include "vision_prep.hpp"
 
 #include <atomic>
@@ -30,6 +31,14 @@ struct GenRequest {
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
+    // Option 3 zero-precision-loss anti-loop guardrails (all OFF when T=0 unless explicitly set)
+    float dry_multiplier = 0.0f;
+    float dry_base = 1.75f;
+    int32_t dry_allowed_length = 3;
+    int32_t dry_penalty_last_n = 4096;
+    int32_t reasoning_budget = 0;
+    bool think_loop_guard = false;
+    int32_t think_answer_reserve = 0;
     std::vector<int32_t> stop_token_ids = {TOK_IM_END, TOK_ENDOFTEXT};
 };
 
@@ -43,6 +52,8 @@ struct GenEndStats {
     std::string finish_reason = "stop";  // "stop" | "length" | "cancelled" | "error"
     int32_t slot_id = 0;
     std::string error_msg;
+    std::string think_loop_trigger;
+    int32_t think_tokens_forced_at = 0;
 };
 
 // Lock-light per-request token channel between GPU engine worker thread and HTTP handler thread.
@@ -202,6 +213,7 @@ public:
     virtual void submit(GenRequest req, std::shared_ptr<GenStream> stream) = 0;
     virtual void flush_cache() = 0;
     virtual EngineTelemetry telemetry() const = 0;
+    virtual void set_token_class_table(const pico::TokenClassTable*) {}
 };
 
 }  // namespace pico_http

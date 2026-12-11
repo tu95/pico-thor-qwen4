@@ -266,6 +266,8 @@ void PicoEngineRunner::worker_loop() {
                 es.decode_ms = j.sess.stats.decode_ms;
                 es.finish_reason = j.stream->is_cancelled() ? "cancelled" : j.sess.stats.finish_reason;
                 es.slot_id = j.sess.slot_id;
+                es.think_loop_trigger = j.sess.stats.think_loop_trigger;
+                es.think_tokens_forced_at = j.sess.stats.think_tokens_forced_at;
                 j.stream->finish(std::move(es));
                 eng_.free_slot(j.sess.slot_id);
                 running.erase(running.begin() + static_cast<ptrdiff_t>(i));
@@ -379,6 +381,13 @@ void PicoEngineRunner::worker_loop() {
             job->sess.params.presence_penalty = pj.req.presence_penalty;
             job->sess.params.frequency_penalty = pj.req.frequency_penalty;
             job->sess.params.repetition_penalty = pj.req.repetition_penalty;
+            job->sess.params.dry_multiplier = pj.req.dry_multiplier;
+            job->sess.params.dry_base = pj.req.dry_base;
+            job->sess.params.dry_allowed_length = pj.req.dry_allowed_length;
+            job->sess.params.dry_penalty_last_n = pj.req.dry_penalty_last_n;
+            job->sess.params.reasoning_budget = pj.req.reasoning_budget;
+            job->sess.params.think_loop_guard = pj.req.think_loop_guard;
+            job->sess.params.think_answer_reserve = pj.req.think_answer_reserve;
             job->sess.params.stop_token_ids = std::move(pj.req.stop_token_ids);
 
             RunningJob* raw_job = job.get();

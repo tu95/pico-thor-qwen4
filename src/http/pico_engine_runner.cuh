@@ -29,6 +29,7 @@ public:
     void submit(GenRequest req, std::shared_ptr<GenStream> stream) override;
     void flush_cache() override;
     EngineTelemetry telemetry() const override;
+    void set_token_class_table(const pico::TokenClassTable* tbl) override { eng_.set_token_class_table(tbl); }
 
 private:
     struct PendingJob {

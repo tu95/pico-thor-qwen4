@@ -3,6 +3,7 @@
 // direct HF safetensors, exact GDN/QSA/PLE/HC4/NVFP4 MoE, and overlapped DFlash2 speculation!
 
 #include "common.cuh"
+#include "antiloop.hpp"
 #include "weights.cuh"
 #include "kv_l2_cache.cuh"
 #include "kernels/dense.cuh"
@@ -74,10 +75,21 @@ struct SamplingParams {
     float presence_penalty   = 0.0f;    // OpenAI standard (completion tokens)
     float frequency_penalty  = 0.0f;    // OpenAI standard (completion tokens)
     float repetition_penalty = 1.0f;    // HF/vLLM standard (>1.0 discourages prompt+completion repeats)
+    // Option 3 zero-precision-loss anti-loop guardrails (all OFF by default for T=0 bit-exact parity)
+    float dry_multiplier       = 0.0f;  // llama.cpp DRY multiplier (0.0 = disabled)
+    float dry_base             = 1.75f; // DRY exponential base
+    int   dry_allowed_length   = 3;     // minimum matching suffix length before penalizing
+    int   dry_penalty_last_n   = 4096;  // DRY sliding lookback window
+    int   reasoning_budget     = 0;     // hard <think> token cap (0 = unlimited)
+    bool  think_loop_guard     = false; // real-time <think> cycle & monotonic-enum breaker
+    int   think_answer_reserve = 0;     // reserve final N tokens of max_tokens for post-</think> answer (0 = disabled)
     std::vector<int32_t> stop_token_ids = {kImEndTokenId, kEosTokenId};
 
+    bool has_dry() const {
+        return dry_multiplier > 0.0f && dry_base >= 1.0f && dry_allowed_length >= 1;
+    }
     bool has_penalties() const {
-        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f || has_dry();
     }
 };
 
@@ -89,6 +101,8 @@ struct GenerateStats {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     std::string finish_reason = "length"; // "stop" | "length" | "cancelled" | "error"
+    std::string think_loop_trigger;       // empty unless ThinkLoopGuard/budget forced </think> closure
+    int think_tokens_forced_at = 0;
 };
 
 constexpr int kSlotTipCkpts    = 2; // Full state + DFlash2 KV ring (71.6 MiB each)
@@ -135,6 +149,8 @@ struct SlotState {
     GpuBuf df_qrows;        // [kDfDrafts * kDfSelTopK] FP32 = 448 B (persistent GPU draft q_rows)
     GpuBuf pen_ids;         // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token IDs)
     GpuBuf pen_freqs;       // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token freqs)
+    GpuBuf dry_ids;         // [kMaxDryPenalties] I32 = 512 B (per-slot GPU DRY token IDs)
+    GpuBuf dry_penalties;   // [kMaxDryPenalties] FP32 = 512 B (per-slot GPU DRY penalties)
 
     // In-slot bit-exact prefix cache metadata & GPU checkpoints
     std::vector<int32_t>        cached_tokens;
@@ -203,11 +219,15 @@ public:
         int  ple_chunk_len = 0;
         bool ple_ready = false;
 
-        // Per-session penalty token tracking (zero overhead when !params.has_penalties())
+        // Per-session penalty & Option 3 anti-loop state (zero overhead when disabled)
         std::unordered_map<int32_t, int32_t> pen_freq_map;
         std::vector<int32_t> h_pen_ids;
         std::vector<int32_t> h_pen_freqs;
         bool pen_dirty = false;
+        DryTracker           dry_tracker;
+        std::vector<int32_t> h_dry_ids;
+        std::vector<float>   h_dry_pens;
+        ThinkLoopGuard       think_guard;
 
         // Per-session multimodal vision inputs & transient prefill-only GPU buffers
         // (encoded_images & d_mrope_pos3 are freed immediately once prefill finishes -> 0 decode VRAM!)
@@ -230,6 +250,13 @@ public:
             h_pen_ids.clear();
             h_pen_freqs.clear();
             pen_dirty = false;
+            dry_tracker.reset(params.dry_penalty_last_n);
+            h_dry_ids.clear();
+            h_dry_pens.clear();
+            const bool starts_in_think = (!prompt_ids.empty() && prompt_ids.back() == kThinkOpenTokenId);
+            think_guard.reset(starts_in_think, kThinkOpenTokenId, kThinkCloseTokenId,
+                              params.reasoning_budget, params.think_loop_guard,
+                              params.max_tokens, params.think_answer_reserve);
             if (params.repetition_penalty != 1.0f && !prompt_ids.empty()) {
                 const int L = (int)prompt_ids.size();
                 const int start = std::max(0, L - 2048);
@@ -243,14 +270,19 @@ public:
             }
         }
         void record_pen_token(int32_t tok) {
-            if (!params.has_penalties() || tok < 0 || tok >= kVocab) return;
-            auto it = pen_freq_map.find(tok);
-            if (it != pen_freq_map.end()) {
-                it->second = (it->second < 0) ? 1 : (it->second + 1);
-            } else if ((int)pen_freq_map.size() < kMaxPenaltyToks) {
-                pen_freq_map.emplace(tok, 1);
+            if (tok < 0 || tok >= kVocab) return;
+            if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f || params.repetition_penalty != 1.0f) {
+                auto it = pen_freq_map.find(tok);
+                if (it != pen_freq_map.end()) {
+                    it->second = (it->second < 0) ? 1 : (it->second + 1);
+                } else if ((int)pen_freq_map.size() < kMaxPenaltyToks) {
+                    pen_freq_map.emplace(tok, 1);
+                }
+                pen_dirty = true;
             }
-            pen_dirty = true;
+            if (params.has_dry()) {
+                dry_tracker.push(tok);
+            }
         }
 
         ActiveSession() = default;
@@ -277,6 +309,8 @@ public:
     void run_profile(int prefill_len);
 
     void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
+    void set_token_class_table(const TokenClassTable* tbl) { tok_class_tbl_ = tbl; }
+    const TokenClassTable* token_class_table() const { return tok_class_tbl_; }
     const EngineConfig& config() const { return cfg_; }
     const ModelWeights& weights() const { return weights_; }
     KvL2Stats l2_cache_stats() const { return l2_cache_.stats(); }
@@ -474,6 +508,7 @@ private:
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB
     float*    h_uni_pinned_ = nullptr;               // [kMaxSlots * 7] FP32
+    const TokenClassTable* tok_class_tbl_ = nullptr; // optional read-only vocab class table for DRY / ThinkLoopGuard
 };
 
 } // namespace pico

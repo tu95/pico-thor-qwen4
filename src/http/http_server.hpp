@@ -48,6 +48,7 @@ private:
     EngineRunner& runner_;
     HttpServerConfig cfg_;
     Qwen4Tokenizer tok_;
+    pico::TokenClassTable tok_class_tbl_;
     MetricsStore metrics_;
     std::atomic<bool> stopping_{false};
     std::unique_ptr<Impl> impl_;

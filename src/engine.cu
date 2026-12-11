@@ -497,6 +497,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         }
         sl.pen_ids.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
         sl.pen_freqs.alloc((size_t)kMaxPenaltyToks * sizeof(int32_t));
+        sl.dry_ids.alloc((size_t)kMaxDryPenalties * sizeof(int32_t));
+        sl.dry_penalties.alloc((size_t)kMaxDryPenalties * sizeof(float));
         // Pre-allocate in-slot GPU prefix cache checkpoints (Tip with DFlash2 ring + Anchor without ring)
         for (int c = 0; c < slot_total_ckpts_; ++c) {
             PrefixCheckpoint& ck = sl.ckpts[c];
@@ -1392,6 +1394,9 @@ void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_i
         m.pen_count[b]          = 0;
         m.pen_ids[b]            = sl.pen_ids.as<int32_t>();
         m.pen_freqs[b]          = sl.pen_freqs.as<int32_t>();
+        m.dry_count[b]          = 0;
+        m.dry_ids[b]            = sl.dry_ids.as<int32_t>();
+        m.dry_penalties[b]      = sl.dry_penalties.as<float>();
         for (int gi = 0; gi < kGdnLayers; ++gi) {
             m.gdn_S[gi][b]     = sl.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
             m.gdn_conv[gi][b]  = sl.gdn_conv.as<__nv_bfloat16>() + (size_t)gi * 3 * kGdnQKVDim;
@@ -2160,6 +2165,7 @@ void Engine::clear_batch_penalties(int B) {
         h_batch_meta_->frequency_penalty[b]  = 0.0f;
         h_batch_meta_->repetition_penalty[b] = 1.0f;
         h_batch_meta_->pen_count[b]          = 0;
+        h_batch_meta_->dry_count[b]          = 0;
     }
 }
 
@@ -2169,6 +2175,7 @@ void Engine::sync_session_penalties(ActiveSession& s, int b) {
         h_batch_meta_->frequency_penalty[b]  = 0.0f;
         h_batch_meta_->repetition_penalty[b] = 1.0f;
         h_batch_meta_->pen_count[b]          = 0;
+        h_batch_meta_->dry_count[b]          = 0;
         return;
     }
     SlotState& slot = slots_[s.slot_id];
@@ -2196,6 +2203,27 @@ void Engine::sync_session_penalties(ActiveSession& s, int b) {
     h_batch_meta_->pen_count[b]          = (int32_t)s.h_pen_ids.size();
     h_batch_meta_->pen_ids[b]            = slot.pen_ids.as<int32_t>();
     h_batch_meta_->pen_freqs[b]          = slot.pen_freqs.as<int32_t>();
+
+    if (s.params.has_dry()) {
+        if (s.dry_tracker.dirty()) {
+            s.dry_tracker.compute(s.params.dry_multiplier, s.params.dry_base,
+                                  s.params.dry_allowed_length, s.params.dry_penalty_last_n,
+                                  kVocab, tok_class_tbl_, s.h_dry_ids, s.h_dry_pens);
+            const size_t nd = s.h_dry_ids.size();
+            if (nd > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(slot.dry_ids.ptr, s.h_dry_ids.data(), nd * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream_main_));
+                CUDA_CHECK(cudaMemcpyAsync(slot.dry_penalties.ptr, s.h_dry_pens.data(), nd * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream_main_));
+            }
+            s.dry_tracker.clear_dirty();
+        }
+        h_batch_meta_->dry_count[b]     = (int32_t)s.h_dry_ids.size();
+        h_batch_meta_->dry_ids[b]       = slot.dry_ids.as<int32_t>();
+        h_batch_meta_->dry_penalties[b] = slot.dry_penalties.as<float>();
+    } else {
+        h_batch_meta_->dry_count[b] = 0;
+    }
 }
 
 int32_t Engine::sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
@@ -3420,6 +3448,12 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     if (s.ple_th.joinable()) s.ple_th.join();
     int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng, &s);
     s.release_vision_prefill_buffers();
+    if (s.think_guard.observe_token(first_tok, 1, tok_class_tbl_)) {
+        s.think_guard.mark_closed();
+        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+        first_tok = kThinkCloseTokenId;
+    }
     s.record_pen_token(first_tok);
     auto t_pf1 = std::chrono::steady_clock::now();
     s.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - s.t_pf0).count();
@@ -3565,6 +3599,12 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             update_prev_tokens(slot.prev_tokens, &cur_toks[b], 1);
             slot.seq_len += 1;
             int32_t next_tok = h_next[b];
+            if (s.think_guard.observe_token(next_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                s.think_guard.mark_closed();
+                s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                next_tok = kThinkCloseTokenId;
+            }
             slot.pending_token = next_tok;
             s.record_pen_token(next_tok);
             s.stats.completion_tokens += 1;
@@ -3713,7 +3753,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 walk_ddtree_accept(s.h_tree, tree_N, h_sampled_flat + (size_t)b * tree_N,
                                    n_accept, bonus_tok, commit_paths[b], committed_toks);
 
-                const int n_commit = n_accept + 1;
+                int n_commit = n_accept + 1;
                 s.stats.verify_steps += 1;
                 s.has_tree   = false;
                 s.tree_N     = 0;
@@ -3723,6 +3763,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 s.ema_al     = 0.7f * s.ema_al + 0.3f * (float)n_commit;
 
                 bool stopped = false;
+                bool forced_close_draft = false;
                 for (int k = 1; k <= n_accept; ++k) {
                     int32_t tok = committed_toks[k];
                     s.record_pen_token(tok);
@@ -3737,8 +3778,24 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                         stopped = true;
                         break;
                     }
+                    if (s.think_guard.observe_token(tok, s.stats.completion_tokens, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        n_commit = k + 1; // commit committed_toks[0..k], then replace bonus_tok with </think>
+                        bonus_tok = kThinkCloseTokenId;
+                        forced_close_draft = true;
+                        break;
+                    }
                 }
                 if (!stopped) {
+                    if (!forced_close_draft &&
+                        s.think_guard.observe_token(bonus_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        bonus_tok = kThinkCloseTokenId;
+                    }
                     s.record_pen_token(bonus_tok);
                     s.stats.completion_tokens += 1;
                     if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
@@ -3934,7 +3991,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             bonus_tok = h_verify_res_[b].bonus_tok;
         }
 
-        const int n_commit = n_accept + 1;
+        int n_commit = n_accept + 1;
         s.stats.verify_steps += 1;
         s.has_draft  = false;
         s.draft_len  = 0;
@@ -3946,6 +4003,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
         s.ema_al = 0.7f * s.ema_al + 0.3f * obs_al;
 
         bool stopped = false;
+        bool forced_close_draft = false;
         for (int k = 0; k < n_accept; ++k) {
             int32_t tok = s.h_draft[k];
             s.record_pen_token(tok);
@@ -3960,8 +4018,24 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 stopped = true;
                 break;
             }
+            if (s.think_guard.observe_token(tok, s.stats.completion_tokens, tok_class_tbl_)) {
+                s.think_guard.mark_closed();
+                s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                n_commit = k + 2; // commit verify_flat[0..k+1], then replace bonus_tok with </think>
+                bonus_tok = kThinkCloseTokenId;
+                forced_close_draft = true;
+                break;
+            }
         }
         if (!stopped) {
+            if (!forced_close_draft &&
+                s.think_guard.observe_token(bonus_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                s.think_guard.mark_closed();
+                s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                bonus_tok = kThinkCloseTokenId;
+            }
             s.record_pen_token(bonus_tok);
             s.stats.completion_tokens += 1;
             if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
@@ -5648,16 +5722,22 @@ bool Engine::run_kernel_selftests() {
             };
             std::vector<int32_t> h_pids   = {10, 20, 40};
             std::vector<int32_t> h_pfreqs = {2, -1, 1}; // 10: comp=2; 20: prompt-only(-1); 40: comp=1
-            GpuBuf d_log, d_vids, d_pids, d_pfreqs, d_meta;
+            std::vector<int32_t> h_dids   = {40, 77};
+            std::vector<float>   h_dpens  = {1.4f, 3.25f};
+            GpuBuf d_log, d_vids, d_pids, d_pfreqs, d_dids, d_dpens, d_meta;
             d_log.alloc(h_log.size() * 4);
             d_vids.alloc(h_vids.size() * 4);
             d_pids.alloc(h_pids.size() * 4);
             d_pfreqs.alloc(h_pfreqs.size() * 4);
+            d_dids.alloc(h_dids.size() * 4);
+            d_dpens.alloc(h_dpens.size() * 4);
             d_meta.alloc(sizeof(BatchStepMeta));
             CUDA_CHECK(cudaMemcpy(d_log.ptr,    h_log.data(),    d_log.bytes,    cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_vids.ptr,   h_vids.data(),   d_vids.bytes,   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_pids.ptr,   h_pids.data(),   d_pids.bytes,   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_pfreqs.ptr, h_pfreqs.data(), d_pfreqs.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_dids.ptr,   h_dids.data(),   d_dids.bytes,   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_dpens.ptr,  h_dpens.data(),  d_dpens.bytes,  cudaMemcpyHostToDevice));
             BatchStepMeta hm{};
             hm.presence_penalty[0]   = 0.5f;
             hm.frequency_penalty[0]  = 0.25f;
@@ -5665,10 +5745,14 @@ bool Engine::run_kernel_selftests() {
             hm.pen_count[0]          = (int32_t)h_pids.size();
             hm.pen_ids[0]            = d_pids.as<int32_t>();
             hm.pen_freqs[0]          = d_pfreqs.as<int32_t>();
+            hm.dry_count[0]          = (int32_t)h_dids.size();
+            hm.dry_ids[0]            = d_dids.as<int32_t>();
+            hm.dry_penalties[0]      = d_dpens.as<float>();
             hm.presence_penalty[1]   = 0.0f;
             hm.frequency_penalty[1]  = 0.0f;
             hm.repetition_penalty[1] = 1.0f;
             hm.pen_count[1]          = 0;
+            hm.dry_count[1]          = 0;
             CUDA_CHECK(cudaMemcpy(d_meta.ptr, &hm, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
             gpu_apply_penalties_batch_f32(d_log.as<float>(), d_vids.as<int32_t>(), d_meta.as<BatchStepMeta>(), B, blk, V, 0);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -5690,6 +5774,9 @@ bool Engine::run_kernel_selftests() {
                     if (kv.second != 0) l = (l > 0.0f) ? (l / 1.2f) : (l * 1.2f);
                     if (kv.second > 0)  l -= 0.5f + 0.25f * (float)kv.second;
                 }
+                if (k == 0) {
+                    for (size_t i = 0; i < h_dids.size(); ++i) ref[h_dids[i]] -= h_dpens[i];
+                }
             }
             float max_e = 0.0f;
             for (size_t i = 0; i < ref.size(); ++i) max_e = std::max(max_e, std::fabs(got[i] - ref[i]));
@@ -5698,7 +5785,7 @@ bool Engine::run_kernel_selftests() {
                 cublasDestroy(cb);
                 return false;
             }
-            fprintf(stderr, "  [PASS] gpu_apply_penalties_batch_f32 (B=2, blk=4, pres/freq/rep+spec) exact vs CPU ref (max_err=%g)!\n", max_e);
+            fprintf(stderr, "  [PASS] gpu_apply_penalties_batch_f32 (B=2, blk=4, pres/freq/rep/DRY+spec) exact vs CPU ref (max_err=%g)!\n", max_e);
         }
         // Test 15: HC4 Decode V2 (T=1, 4, 8, 16, 32: 1-wave v2 M=1 + 2-wave splits_injw + fused v8 up_mix) vs exact CPU FP32 ref!
         {
