@@ -24,6 +24,21 @@ namespace {
 
 constexpr const char* kPromContentType = "text/plain; version=0.0.4; charset=utf-8";
 
+bool env_is_set(const char* name) {
+    const char* raw = std::getenv(name);
+    return raw && *raw;
+}
+
+int32_t env_nonneg_int(const char* name, int32_t def) {
+    const char* raw = std::getenv(name);
+    if (raw && *raw) {
+        char* end = nullptr;
+        long v = std::strtol(raw, &end, 10);
+        if (end != raw && v >= 0) return static_cast<int32_t>(v);
+    }
+    return def;
+}
+
 double default_temperature() {
     const char* raw = std::getenv("PICO_DEFAULT_TEMPERATURE");
     if (raw && *raw) {
@@ -41,7 +56,9 @@ double default_presence_penalty() {
         double v = std::strtod(raw, &end);
         if (end != raw && std::isfinite(v)) return std::clamp(v, 0.0, 2.0);
     }
-    return 1.0;
+    // Safe default for code/tool/agent verbatim copying (0.0); when explicitly > 0,
+    // completion counts still reset cleanly at </think> so thinking never poisons tool calls.
+    return 0.0;
 }
 
 double default_dry_multiplier() {
@@ -51,7 +68,8 @@ double default_dry_multiplier() {
         double v = std::strtod(raw, &end);
         if (end != raw && std::isfinite(v)) return std::clamp(v, 0.0, 5.0);
     }
-    return 0.8;
+    // OFF by default: DRY with short allowed_length corrupts single-token digits/hex/IPs/UUIDs.
+    return 0.0;
 }
 
 double default_dry_base() {
@@ -69,9 +87,9 @@ int32_t default_dry_allowed_length() {
     if (raw && *raw) {
         char* end = nullptr;
         long v = std::strtol(raw, &end, 10);
-        if (end != raw) return static_cast<int32_t>(std::clamp<long>(v, 1, 16));
+        if (end != raw) return static_cast<int32_t>(std::clamp<long>(v, 1, 32));
     }
-    return 3;
+    return 12;
 }
 
 int32_t default_dry_last_n() {
@@ -85,13 +103,50 @@ int32_t default_dry_last_n() {
 }
 
 int32_t default_reasoning_budget() {
-    const char* raw = std::getenv("PICO_DEFAULT_REASONING_BUDGET");
-    if (raw && *raw) {
-        char* end = nullptr;
-        long v = std::strtol(raw, &end, 10);
-        if (end != raw && v >= 0) return static_cast<int32_t>(v);
+    return env_nonneg_int("PICO_DEFAULT_REASONING_BUDGET", 8192);
+}
+
+int32_t default_effort_budget_low() {
+    return env_nonneg_int("PICO_EFFORT_BUDGET_LOW", 6144);
+}
+
+int32_t default_effort_budget_high() {
+    return env_nonneg_int("PICO_EFFORT_BUDGET_HIGH", 16384);
+}
+
+int32_t default_effort_budget_xhigh() {
+    return env_nonneg_int("PICO_EFFORT_BUDGET_XHIGH", 32768);
+}
+
+int32_t resolve_default_reasoning_budget(const std::string& eff) {
+    if (eff == "off") return 0;
+    const bool global_override = env_is_set("PICO_DEFAULT_REASONING_BUDGET");
+    const int32_t global_cap = default_reasoning_budget();
+
+    int32_t eff_cap = 0;
+    bool eff_override = false;
+    if (eff == "low") {
+        eff_cap = default_effort_budget_low();
+        eff_override = env_is_set("PICO_EFFORT_BUDGET_LOW");
+    } else if (eff == "high") {
+        eff_cap = default_effort_budget_high();
+        eff_override = env_is_set("PICO_EFFORT_BUDGET_HIGH");
+    } else if (eff == "xhigh") {
+        eff_cap = default_effort_budget_xhigh();
+        eff_override = env_is_set("PICO_EFFORT_BUDGET_XHIGH");
     }
-    return 0;
+
+    // Explicit PICO_DEFAULT_REASONING_BUDGET=0 disables default caps unless an effort override is set.
+    if (global_override && global_cap == 0) {
+        return eff_override ? eff_cap : 0;
+    }
+    if (eff_cap > 0) {
+        if (global_override && global_cap > 0 && !eff_override) {
+            return std::min(global_cap, eff_cap);
+        }
+        return eff_cap;
+    }
+    return global_cap;
 }
 
 bool default_think_loop_guard() {
@@ -529,20 +584,38 @@ GenRequest PicoHttpServer::Impl::build_gen_request(
     const float def_dry = (gr.temperature > 0.0f) ? static_cast<float>(default_dry_multiplier()) : 0.0f;
     gr.dry_multiplier = std::clamp(opt_float(body, "dry_multiplier", def_dry), 0.0f, 5.0f);
     gr.dry_base = std::clamp(opt_float(body, "dry_base", static_cast<float>(default_dry_base())), 1.0f, 4.0f);
-    gr.dry_allowed_length = std::clamp(opt_int(body, "dry_allowed_length", default_dry_allowed_length()), 1, 16);
+    gr.dry_allowed_length = std::clamp(opt_int(body, "dry_allowed_length", default_dry_allowed_length()), 1, 32);
     gr.dry_penalty_last_n = std::clamp(opt_int(body, "dry_penalty_last_n", default_dry_last_n()), 64, 8192);
 
-    int32_t def_rb = (gr.temperature > 0.0f) ? default_reasoning_budget() : 0;
+    std::string req_eff;
+    try {
+        auto [en_think, eff] = Qwen4ChatEncoder::resolve_thinking_from_body(body);
+        (void)en_think;
+        req_eff = eff;
+    } catch (...) {
+        req_eff.clear();
+    }
+    const int32_t def_rb = (gr.temperature > 0.0f) ? resolve_default_reasoning_budget(req_eff) : 0;
     int32_t rb = opt_int(body, "reasoning_budget", opt_int(body, "thinking_budget", -1));
     if (rb < 0 && body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
         const auto& ckw = body["chat_template_kwargs"];
         rb = opt_int(ckw, "reasoning_budget", opt_int(ckw, "thinking_budget", -1));
     }
+    if (rb < 0 && body.contains("thinking") && body["thinking"].is_object()) {
+        const auto& tk = body["thinking"];
+        const std::string ttype = opt_str(tk, "type");
+        if (ttype.empty() || ttype == "enabled") {
+            const int32_t bt = opt_int(tk, "budget_tokens", -1);
+            if (bt > 0) rb = bt;
+        }
+    }
     gr.reasoning_budget = (rb >= 0) ? rb : def_rb;
 
     const bool def_guard = (gr.temperature > 0.0f) ? default_think_loop_guard() : false;
     gr.think_loop_guard = opt_bool(body, "think_loop_guard", def_guard);
-    const int32_t def_reserve = (gr.think_loop_guard && gr.reasoning_budget == 0 && gr.max_tokens >= 256)
+    // Keep answer_reserve active even when reasoning_budget > 0 so short max_tokens requests
+    // (e.g., max_tokens=1024 with reasoning_budget=6144) still reserve headroom for the final answer.
+    const int32_t def_reserve = (gr.think_loop_guard && gr.max_tokens >= 256)
                                     ? std::min<int32_t>(256, gr.max_tokens / 5)
                                     : 0;
     gr.think_answer_reserve = std::max<int32_t>(0, opt_int(body, "think_answer_reserve", def_reserve));
@@ -2983,6 +3056,9 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"default_dry_allowed_length", default_dry_allowed_length()},
             {"default_dry_last_n", default_dry_last_n()},
             {"default_reasoning_budget", default_reasoning_budget()},
+            {"default_effort_budget_low", default_effort_budget_low()},
+            {"default_effort_budget_high", default_effort_budget_high()},
+            {"default_effort_budget_xhigh", default_effort_budget_xhigh()},
             {"default_think_loop_guard", default_think_loop_guard()},
         });
     });

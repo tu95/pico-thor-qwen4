@@ -326,6 +326,7 @@ void build_qwen4_mrope_positions(int prompt_len,
 void SlotState::clear_prefix_cache() {
     cached_tokens.clear();
     cached_images.clear();
+    reuse_hits = 0;
     for (int c = 0; c < kSlotTotalCkpts; ++c) {
         ckpts[c].pos = 0;
         ckpts[c].mrope_delta = 0;
@@ -2998,6 +2999,7 @@ int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
     if (best_s >= 0 && best_busy_pos < best_pos + 512) {
         slots_[best_s].in_use = true;
         slots_[best_s].last_used_seq = ++cache_lru_clock_;
+        if (best_pos >= 512) slots_[best_s].reuse_hits += 1;
         return best_s;
     }
     // 2) Prefer a completely EMPTY idle slot (never evict a hot cached session needlessly!)
@@ -3005,20 +3007,29 @@ int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
         if (!slots_[s].in_use && slots_[s].cached_tokens.empty()) {
             slots_[s].in_use = true;
             slots_[s].last_used_seq = ++cache_lru_clock_;
+            slots_[s].reuse_hits = 1;
             return s;
         }
     }
-    // 3) Length-aware 3-tier eviction protection: NEVER let a short request evict a 16K-128K hot cache
-    //    when any shorter-cached idle slot (<4K, then 4K..16K) is available! Break ties by LRU.
+    // 3) Cost-weighted recency-decayed eviction:
+    //    Protects active multi-turn long sessions (e.g. 40K-187K main agent) against short 1-shot
+    //    sessions (aside/curator) WITHOUT letting dead/finished long sessions zombify GPU slots!
+    //    score(s) = max(1, cached_pos) * (reuse_hits >= 2 ? 2.5 : 1.0) / (age * age)
+    uint64_t ref_seq = cache_lru_clock_;
+    for (int s = 0; s < cfg_.max_slots; ++s) {
+        if (slots_[s].last_used_seq > ref_seq) ref_seq = slots_[s].last_used_seq;
+    }
     int victim_s = -1;
-    int best_tier = 99;
+    double min_score = 1e300;
     uint64_t min_lru = UINT64_MAX;
     for (int s = 0; s < cfg_.max_slots; ++s) {
         if (slots_[s].in_use) continue;
-        const int mp = slot_max_ckpt_pos(slots_[s]);
-        const int tier = (mp < 4096) ? 0 : ((mp < 16384) ? 1 : 2);
-        if (tier < best_tier || (tier == best_tier && slots_[s].last_used_seq < min_lru)) {
-            best_tier = tier;
+        const double mp = static_cast<double>(std::max(1, slot_max_ckpt_pos(slots_[s])));
+        const double age = static_cast<double>(ref_seq + 1 - slots_[s].last_used_seq);
+        const double multi_turn_bonus = (slots_[s].reuse_hits >= 2) ? 2.5 : 1.0;
+        const double score = (mp * multi_turn_bonus) / (age * age);
+        if (score < min_score || (score == min_score && slots_[s].last_used_seq < min_lru)) {
+            min_score = score;
             min_lru = slots_[s].last_used_seq;
             victim_s = s;
         }
@@ -3026,6 +3037,7 @@ int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids,
     if (victim_s >= 0) {
         slots_[victim_s].in_use = true;
         slots_[victim_s].last_used_seq = ++cache_lru_clock_;
+        slots_[victim_s].reuse_hits = 1;
     }
     return victim_s;
 }
@@ -7187,13 +7199,14 @@ bool Engine::run_prefix_cache_selftest() {
         fprintf(stderr, "  [PASS] Cross-slot D2D clone (sid %d -> %d while busy): cached=%d/%zu max_logit_diff=%.6f (100%% BIT-EXACT)!\n",
                 sid0, sid1, cloned_cached, p_dense2.size(), f_maxd);
 
-        // TEST G: 3-tier eviction protection (short unrelated prompt must evict short-cached slot, NOT long-cached slot!)
+        // TEST G: Cost-weighted eviction protection (short unrelated prompt must evict short-cached slot, NOT long-cached slot!)
         clear_all_prefix_caches();
         for (int i = 0; i < cfg_.max_slots; ++i) {
             slots_[i].cached_tokens.assign(i == 0 ? 20000 : 128, 100 + i);
             slots_[i].ckpts[0].pos = (i == 0) ? 20000 : 128;
             slots_[i].seq_len = slots_[i].ckpts[0].pos;
-            slots_[i].last_used_seq = (i == 0) ? 1 : (10 + i); // slot 0 is OLDEST LRU, but Tier 2 (20K)!
+            slots_[i].last_used_seq = (i == 0) ? 1 : (10 + i); // slot 0 is OLDEST LRU, but 20K!
+            slots_[i].reuse_hits = (i == 0) ? 3 : 1;
         }
         std::vector<int32_t> tiny_unrelated = {9991, 9992, 9993, 9994};
         int ev_sid = alloc_slot_for_prompt(tiny_unrelated);
@@ -7202,7 +7215,48 @@ bool Engine::run_prefix_cache_selftest() {
             fprintf(stderr, "  [FAIL] Eviction protection: short prompt evicted 20K slot 0 instead of 128-tok slot!\n");
             return false;
         }
-        fprintf(stderr, "  [PASS] 3-tier eviction protection: short prompt chose slot %d (128 tok), preserving 20K slot 0!\n", ev_sid);
+        fprintf(stderr, "  [PASS] Cost-weighted eviction protection: short prompt chose slot %d (128 tok), preserving 20K slot 0!\n", ev_sid);
+
+        // TEST J: Multi-turn 80K protection vs 1-hit 18K aside + zombie-slot reclamation for dead 80K
+        {
+            clear_all_prefix_caches();
+            const uint64_t base_seq = cache_lru_clock_ + 100;
+            cache_lru_clock_ = base_seq;
+            // Part 1: Active multi-turn 80K (age=4, hits=5) vs 1-hit 18K aside (age=2, hits=1)
+            for (int i = 0; i < cfg_.max_slots; ++i) {
+                const bool is_long = (i == 0);
+                slots_[i].cached_tokens.assign(is_long ? 80000 : 18000, 200 + i);
+                slots_[i].ckpts[0].pos = is_long ? 80000 : 18000;
+                slots_[i].seq_len = slots_[i].ckpts[0].pos;
+                slots_[i].last_used_seq = is_long ? (base_seq - 3) : (base_seq - 1);
+                slots_[i].reuse_hits = is_long ? 5 : 1;
+            }
+            int ev1 = alloc_slot_for_prompt(tiny_unrelated);
+            free_slot(ev1);
+            if (ev1 == 0) {
+                fprintf(stderr, "  [FAIL] TEST J1: active multi-turn 80K slot 0 evicted instead of 1-hit 18K aside!\n");
+                return false;
+            }
+            // Part 2: Dead zombie 80K (age=60, hits=5) vs active 24K (age=2, hits=3) -> MUST reclaim zombie slot 0!
+            clear_all_prefix_caches();
+            const uint64_t base_seq2 = cache_lru_clock_ + 100;
+            cache_lru_clock_ = base_seq2;
+            for (int i = 0; i < cfg_.max_slots; ++i) {
+                const bool is_zombie = (i == 0);
+                slots_[i].cached_tokens.assign(is_zombie ? 80000 : 24000, 300 + i);
+                slots_[i].ckpts[0].pos = is_zombie ? 80000 : 24000;
+                slots_[i].seq_len = slots_[i].ckpts[0].pos;
+                slots_[i].last_used_seq = is_zombie ? (base_seq2 - 59) : (base_seq2 - 1);
+                slots_[i].reuse_hits = is_zombie ? 5 : 3;
+            }
+            int ev2 = alloc_slot_for_prompt(tiny_unrelated);
+            free_slot(ev2);
+            if (ev2 != 0) {
+                fprintf(stderr, "  [FAIL] TEST J2: dead zombie 80K slot 0 was NOT reclaimed (evicted active slot %d instead)!\n", ev2);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] Cost-weighted recency-decayed eviction (TEST J): active 80K protected over 1-hit 18K (ev=%d), dead zombie 80K reclaimed (ev=%d)!\n", ev1, ev2);
+        }
 
         // TEST H: Sticky [8K..32K] system+tools anchor protection (must survive 48K -> 64K -> 80K -> 96K regardless of slot index!)
         if (slot_anchor_ckpts_ >= 2) {

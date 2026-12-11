@@ -156,6 +156,7 @@ struct SlotState {
     std::vector<int32_t>        cached_tokens;
     std::vector<CachedImageTag> cached_images;
     uint64_t                    last_used_seq = 0;
+    uint32_t                    reuse_hits = 0;
     PrefixCheckpoint            ckpts[kSlotTotalCkpts];
 
     void reset(cudaStream_t st);
@@ -271,6 +272,27 @@ public:
         }
         void record_pen_token(int32_t tok) {
             if (tok < 0 || tok >= kVocab) return;
+            // Reset thinking-phase penalties at </think> boundary so <think> tokens NEVER
+            // suppress or corrupt verbatim IP/UUID/flag/code copying in tool calls or final answers!
+            if (tok == kThinkCloseTokenId) {
+                if (params.has_dry()) {
+                    dry_tracker.clear_history();
+                    h_dry_ids.clear();
+                    h_dry_pens.clear();
+                }
+                if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f) {
+                    if (params.repetition_penalty == 1.0f) {
+                        pen_freq_map.clear();
+                    } else {
+                        for (auto it = pen_freq_map.begin(); it != pen_freq_map.end(); ) {
+                            if (it->second > 0) it = pen_freq_map.erase(it);
+                            else ++it;
+                        }
+                    }
+                    pen_dirty = true;
+                }
+                return;
+            }
             if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f || params.repetition_penalty != 1.0f) {
                 auto it = pen_freq_map.find(tok);
                 if (it != pen_freq_map.end()) {

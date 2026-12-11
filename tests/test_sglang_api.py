@@ -493,9 +493,13 @@ def main():
         assert st == 200
         si = json.loads(raw)
         assert abs(si.get("default_temperature", -1) - 1.0) < 1e-6, si
-        assert abs(si.get("default_presence_penalty", -1) - 1.0) < 1e-6, si
+        assert abs(si.get("default_presence_penalty", -1) - 0.0) < 1e-6, si
+        assert abs(si.get("default_dry_multiplier", -1) - 0.0) < 1e-6, si
+        assert si.get("default_reasoning_budget", -1) >= 0, si
+        assert si.get("default_effort_budget_low", -1) == 6144, si
+        assert si.get("default_think_loop_guard") is True, si
 
-        # Default sampling request (omits temperature & presence_penalty -> T=1.0, presence_penalty=1.0)
+        # Default sampling request (omits temperature -> T=1.0, dry=0.0, presence=0.0, loop_guard=True)
         st, _, raw = http_req("POST", "/v1/chat/completions", {
             "model": MODEL,
             "messages": [{"role": "user", "content": "Say hello in one short sentence."}],

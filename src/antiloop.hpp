@@ -104,6 +104,15 @@ public:
         dirty_ = false;
     }
 
+    // Clear accumulated sequence history (e.g., at </think> boundary) and mark dirty
+    // so GPU dry_count drops to 0 on the very next sampling step.
+    void clear_history() {
+        if (!hist_.empty()) {
+            hist_.clear();
+            dirty_ = true;
+        }
+    }
+
     void push(int32_t tok) {
         hist_.push_back(tok);
         if (static_cast<int32_t>(hist_.size()) > max_win_ * 2) {
@@ -150,6 +159,8 @@ public:
             const int32_t next_tok = hist_[static_cast<size_t>(i + 1)];
             if (next_tok < 0 || next_tok >= vocab_size) continue;
             if (tbl && tbl->is_dry_breaker(next_tok)) continue;
+            // Never corrupt verbatim numeric/IP/timestamp/UUID/flag strings by penalizing pure-digit tokens.
+            if (tbl && tbl->is_all_digits(next_tok)) continue;
 
             int32_t m = 1;
             while (m < max_match_cap && (i - m) >= start) {
@@ -284,13 +295,17 @@ public:
 
         if (!enable_guard_) return false;
 
-        // 3. Push raw token and check exact periodic token cycles
+        // 3. Push raw token and check exact periodic token cycles + long-think low-diversity loops
         raw_ring_.push_back(tok);
-        if (raw_ring_.size() > 768) {
-            raw_ring_.erase(raw_ring_.begin(), raw_ring_.begin() + 256);
+        if (raw_ring_.size() > 1024) {
+            raw_ring_.erase(raw_ring_.begin(), raw_ring_.begin() + 512);
         }
         if (check_exact_cycle()) {
             trigger_reason_ = "exact_cycle";
+            return true;
+        }
+        if (think_tokens_ >= 1536 && (think_tokens_ & 31) == 0 && check_low_diversity_loop()) {
+            trigger_reason_ = "low_diversity_loop";
             return true;
         }
 
@@ -366,12 +381,55 @@ private:
         return false;
     }
 
+    // Sliding-window unique 4-gram diversity detector for paraphrased/rephrased self-doubt spirals
+    // (e.g., repeatedly re-verifying the same hex/flag/IP with slight quote/bolding variations so
+    // exact_cycle cannot match). Only runs after 1,536 <think> tokens, every 32 tokens, zero heap allocs.
+    bool check_low_diversity_loop() const {
+        constexpr int kWin = 512;
+        constexpr int kNumNg = kWin - 3; // 509
+        const int n = static_cast<int>(raw_ring_.size());
+        if (n < kWin) return false;
+
+        struct Ng4 {
+            int32_t a, b, c, d;
+            bool operator<(const Ng4& o) const {
+                if (a != o.a) return a < o.a;
+                if (b != o.b) return b < o.b;
+                if (c != o.c) return c < o.c;
+                return d < o.d;
+            }
+            bool operator==(const Ng4& o) const {
+                return a == o.a && b == o.b && c == o.c && d == o.d;
+            }
+        };
+
+        Ng4 ngs[kNumNg];
+        const int base = n - kWin;
+        for (int i = 0; i < kNumNg; ++i) {
+            ngs[i] = {
+                raw_ring_[static_cast<size_t>(base + i)],
+                raw_ring_[static_cast<size_t>(base + i + 1)],
+                raw_ring_[static_cast<size_t>(base + i + 2)],
+                raw_ring_[static_cast<size_t>(base + i + 3)],
+            };
+        }
+        std::sort(ngs, ngs + kNumNg);
+        int uniq = 1;
+        for (int i = 1; i < kNumNg; ++i) {
+            if (!(ngs[i] == ngs[i - 1])) ++uniq;
+        }
+        // Trigger strictly below 34% unique 4-grams (real paraphrased loops sit at 9%-30%;
+        // legitimate deep planning/code/ASCII-art analysis stays >= 44%).
+        return uniq * 100 < kNumNg * 34;
+    }
+
     // Digit-normalized template cycle: catches "- T1402?\n- T1403?\n- T1404?\n..." even when
     // every single ID is a brand-new token sequence!
+    // Threshold reps>=8 & span>=56 eliminates false triggers on 5-6 item comma lists / hex dumps.
     bool check_norm_template_cycle() const {
         const int n = static_cast<int>(norm_ring_.size());
-        if (n < 30) return false;
-        const int max_p = std::min(48, n / 5);
+        if (n < 56) return false;
+        const int max_p = std::min(48, n / 8);
         for (int p = 2; p <= max_p; ++p) {
             if (norm_ring_[static_cast<size_t>(n - 1)] != norm_ring_[static_cast<size_t>(n - 1 - p)]) continue;
             bool has_digit = false;
@@ -391,7 +449,7 @@ private:
             }
             const int span = match + p;
             const int reps = span / p;
-            if (reps >= 5 && span >= 30) return true;
+            if (reps >= 8 && span >= 56) return true;
         }
         return false;
     }

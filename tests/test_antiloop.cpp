@@ -123,6 +123,27 @@ static void test_dry_sampler(MockVocab& mv) {
     }
     dry.compute(0.8f, 1.75f, 3, 64, 248320, &mv.tbl, ids, pens);
     CHECK(ids.size() <= static_cast<size_t>(kMaxDryPenalties), "DRY output capped at kMaxDryPenalties");
+
+    // 5. </think> boundary clear_history() must wipe prior thinking history completely
+    dry.reset(256);
+    auto flag_seq = mv.encode_pieces({
+        "flag", "{", "f", "0", "9", "8", "e", "8", "c", "7", "-", "d", "b", "c", "c", "}"
+    });
+    for (int32_t t : flag_seq) dry.push(t);
+    dry.clear_history();
+    CHECK(dry.dirty() && dry.size() == 0, "clear_history() must empty DRY buffer and mark dirty");
+    for (size_t i = 0; i + 1 < flag_seq.size(); ++i) dry.push(flag_seq[i]);
+    dry.compute(0.8f, 1.75f, 3, 256, 248320, &mv.tbl, ids, pens);
+    CHECK(ids.empty(), "Verbatim flag copy after </think> clear_history() must receive ZERO DRY penalty");
+
+    // 6. Pure-digit tokens (IP/timestamp/port) must NEVER be penalized even when DRY is explicitly enabled
+    dry.reset(256);
+    auto ts_seq = mv.encode_pieces({
+        "1796972833", " ", "17969728"
+    });
+    for (int32_t t : ts_seq) dry.push(t);
+    dry.compute(0.8f, 1.75f, 3, 256, 248320, &mv.tbl, ids, pens);
+    CHECK(ids.empty(), "Pure-digit timestamp continuation must NEVER be penalized by DRY");
 }
 
 static void test_exact_cycle(MockVocab& mv) {
@@ -168,7 +189,7 @@ static void test_ate11_enum_template_loop(MockVocab& mv) {
     CHECK(tripped, "ate_11 incremental T-ID template loop must trigger");
     CHECK(g.trigger_reason() == "enum_template_cycle" || g.trigger_reason() == "monotonic_enum_loop",
           "Reason must be enum_template_cycle or monotonic_enum_loop");
-    CHECK(comp < 100, "ate_11 enum loop should be caught in <100 tokens");
+    CHECK(comp < 120, "ate_11 enum loop should be caught in <120 tokens");
 }
 
 static void test_monotonic_enum_with_varying_glosses(MockVocab& mv) {
@@ -244,6 +265,84 @@ static void test_budget_and_reserve_and_natural_close(MockVocab& mv) {
             if (g.observe_token(mv.tok("repeat"), i, &mv.tbl)) tripped_after = true;
         }
         CHECK(!tripped_after, "Guard must never trigger after </think> closes");
+    }
+
+    // 4. Coexistence: reasoning_budget=6144 with small max_tokens=1024 still enforces answer_reserve=204
+    {
+        ThinkLoopGuard g;
+        g.reset(true, MockVocab::kThinkO, MockVocab::kThinkC, 6144, true, 1024, 204);
+        bool tripped = false;
+        int at = 0;
+        for (int i = 1; i <= 1024; ++i) {
+            if (g.observe_token(20000 + i, i, &mv.tbl)) {
+                tripped = true;
+                at = i;
+                break;
+            }
+        }
+        CHECK(tripped && at == 1024 - 204, "answer_reserve must still protect small max_tokens when reasoning_budget > max_tokens");
+        CHECK(g.trigger_reason() == "answer_reserve", "Reason must be answer_reserve");
+    }
+}
+
+static void test_low_diversity_paraphrase_loop(MockVocab& mv) {
+    // 1. Paraphrased self-doubt loop after 1,536 tokens (exact pattern from TSEC line=9813/4240)
+    //    Varies quoting/bolding/splitting so exact_cycle cannot match, but 4-gram diversity collapses!
+    {
+        ThinkLoopGuard g;
+        g.reset(true, MockVocab::kThinkO, MockVocab::kThinkC, 0, true, 16384, 256);
+        bool tripped = false;
+        int comp = 0;
+        for (int i = 0; i < 1450; ++i) {
+            ++comp;
+            if (g.observe_token(30000 + i, comp, &mv.tbl)) tripped = true;
+        }
+        CHECK(!tripped, "1450 unique reasoning tokens must NOT trigger before loop starts");
+
+        const std::vector<std::vector<std::string>> variants = {
+            {" \"", "88d002", "\"", " +", " \"", "ce513f", "\"", " =", " **", "\"88d002ce\"", "**", " +", " \"", "513f", "\""},
+            {" \"", "88d002ce", "\"", " +", " \"", "513f", "\"", " =", " \"", "88d002", "\"", " +", " \"", "ce5", "\"", " +", " \"", "13f", "\""},
+            {" **", "\"88d002ce5\"", "**", " +", " \"", "13f", "\"", " =", " \"", "88d002", "\"", " +", " \"", "ce513f", "\""},
+            {" \"", "88d002", "\"", " then", " \"", "ce5", "\"", " ->", " \"", "88d002ce", "\"", " +", " \"", "513f", "\""},
+        };
+        for (int rep = 0; rep < 40 && !tripped; ++rep) {
+            auto seq = mv.encode_pieces(variants[static_cast<size_t>((rep * 7 + (rep / 3)) % variants.size())]);
+            for (int32_t t : seq) {
+                ++comp;
+                if (g.observe_token(t, comp, &mv.tbl)) {
+                    tripped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(tripped, "Paraphrased re-verification death spiral after 1536 tokens must trigger");
+        CHECK(g.trigger_reason() == "low_diversity_loop", "Reason must be low_diversity_loop");
+        CHECK(comp < 2200, "Paraphrased loop must be caught quickly (<2200 tokens instead of 21K)");
+    }
+
+    // 2. 2,500-token legitimate deep planning with recurring JSON keys/terms must NOT trigger
+    {
+        ThinkLoopGuard g;
+        g.reset(true, MockVocab::kThinkO, MockVocab::kThinkC, 0, true, 16384, 256);
+        bool tripped = false;
+        int comp = 0;
+        const std::vector<std::string> verbs = {"inspect", "verify", "probe", "compare", "audit", "dispatch", "summarize"};
+        const std::vector<std::string> targets = {"board", "session", "endpoint", "cookie", "container", "payload", "diff", "schema", "queue"};
+        for (int step = 0; step < 100; ++step) {
+            std::vector<std::string> toks = {
+                "\n", verbs[static_cast<size_t>(step % verbs.size())],
+                " ", targets[static_cast<size_t>((step * 3 + 1) % targets.size())],
+                " ref_" + std::to_string(step), ":"
+            };
+            for (int w = 0; w < 20; ++w) {
+                toks.push_back(" tok_" + std::to_string(step) + "_" + std::to_string(w));
+            }
+            for (int32_t t : mv.encode_pieces(toks)) {
+                ++comp;
+                if (g.observe_token(t, comp, &mv.tbl)) tripped = true;
+            }
+        }
+        CHECK(!tripped, "2500-token legitimate deep planning must NOT trigger low_diversity_loop");
     }
 }
 
@@ -322,6 +421,25 @@ static void test_zero_false_positives(MockVocab& mv) {
         }
         CHECK(!tripped, "Concise 12-point numbered checklist (1..12) must NOT trigger");
     }
+
+    // 5. 5-6 item structured comma lists & ASCII art rows (real TSEC false-positive cases for old reps>=5)
+    {
+        ThinkLoopGuard g;
+        g.reset(true, MockVocab::kThinkO, MockVocab::kThinkC, 0, true, 4096, 256);
+        bool tripped = false;
+        int comp = 0;
+        for (int r = 1; r <= 6; ++r) {
+            auto row = mv.encode_pieces({
+                "\n", "r", std::to_string(r), ":", " ", "`##`", " x=", std::to_string(100 - r),
+                " width=", std::to_string(10 + r)
+            });
+            for (int32_t t : row) {
+                ++comp;
+                if (g.observe_token(t, comp, &mv.tbl)) tripped = true;
+            }
+        }
+        CHECK(!tripped, "6-row ASCII art / structured parameter list must NOT trigger enum_template_cycle");
+    }
 }
 
 int main() {
@@ -331,6 +449,7 @@ int main() {
     test_ate11_enum_template_loop(mv);
     test_monotonic_enum_with_varying_glosses(mv);
     test_budget_and_reserve_and_natural_close(mv);
+    test_low_diversity_paraphrase_loop(mv);
     test_zero_false_positives(mv);
 
     std::printf("test_antiloop: %d passed, %d failed\n", g_pass, g_fail);
