@@ -105,7 +105,8 @@ bool dense_linear(cublasHandle_t cublas,
                   cudaStream_t stream,
                   bool accumulate = false,
                   bool skip_row_scale = false,
-                  bool precomputed_amax = false);
+                  bool precomputed_amax = false,
+                  bool out_padded16 = false);
 
 // Fast FP8 small-M (M <= 32) linear with fused epilogue Y = silu((X @ W^T) * 0.25) for hc.down [256, 8192].
 // Returns true if executed with fused silu(x/4); false if caller should fall back to dense_linear + silu.
@@ -176,7 +177,8 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
                                __nv_bfloat16* Y,
                                cudaStream_t stream,
                                bool accumulate = false,
-                               bool skip_row_scale = false);
+                               bool skip_row_scale = false,
+                               bool out_padded16 = false);
 
 // On-the-fly rowwise BF16 -> NVFP4 (E2M1 codes [N, K/2] + linear UE4M3 scales [N, K/16] + F32 row_s2 [N]).
 // Used by ModelWeights::load (DFlash2 + shadow drafter lm_head) and kernel self-tests.

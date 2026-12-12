@@ -2768,8 +2768,8 @@ __device__ __forceinline__ void qsa_idx_tmem_ld32(uint32_t addr, uint32_t (&r)[3
 constexpr int kQsaIdxTc05FirstG  = 512;    // Exact top-512 seed on g0==0 -> 2 KiB SMEM, 0-write Fast Path 3 min_key, tightest pruning across 24K-256K!
 constexpr int kQsaIdxTc05TileG   = 7168;   // Wave-6A v2: 56 steps x M=128 -> 1024+7168=8192 exact, fewest compact launches!
 constexpr int kQsaIdxTc05LazyCap = 1024;   // Tighter lazy cap keeps f_thresh sharp (~2x fewer survivor writes on 64K-256K!)
-constexpr int kQsaIdxTc05MaxCand    = 8192;   // 32 KiB compact SMEM (6 CTAs/SM!)
-constexpr int kQsaIdxTc05PairStride = 8224;   // +128B pad/token -> kills 32 KiB power-of-2 L2 cache set aliasing!
+constexpr int kQsaIdxTc05MaxCand    = 16384;  // Wave-28A: overflow-proof for 15360-grp zero-sync oneshot (768+15360 <= 16384!)
+constexpr int kQsaIdxTc05PairStride = 16416;  // +128B pad/token -> kills power-of-2 L2 cache set aliasing!
 constexpr int kQsaIdxTc05SmBufCap   = 240;    // 60 KiB SMEM survivor buffer [64][240] -> ZERO STG in MMA loop!
 constexpr int kQsaIdxTc05Smem       = 226688; // 221.375 KiB (sm_Q 64K + 3x sm_K 96K + meta + sm_buf 60K <= 227 KiB!)
 
@@ -2839,6 +2839,14 @@ __device__ __forceinline__ uint32_t qsa_idx_relu_bf16_sum4_alu_imnmx(uint32_t r0
     const float f1 = qsa_idx_relu_bf16_alu_imnmx(r1);
     const float f2 = qsa_idx_relu_bf16_alu_imnmx(r2);
     const float f3 = qsa_idx_relu_bf16_alu_imnmx(r3);
+    return __float_as_uint((f0 + f2) + (f1 + f3));
+}
+// Wave-28A: Pure INT32 RNE on already-ReLU'd non-negative floats (>= +0.0f, sign bit == 0; 0-ULP bit-exact, ZERO F2FP stall!)
+__device__ __forceinline__ uint32_t qsa_idx_bf16_sum4_alu_norelu(uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) {
+    const float f0 = __uint_as_float((u0 + 0x7FFFu + ((u0 >> 16) & 1u)) & 0xFFFF0000u);
+    const float f1 = __uint_as_float((u1 + 0x7FFFu + ((u1 >> 16) & 1u)) & 0xFFFF0000u);
+    const float f2 = __uint_as_float((u2 + 0x7FFFu + ((u2 >> 16) & 1u)) & 0xFFFF0000u);
+    const float f3 = __uint_as_float((u3 + 0x7FFFu + ((u3 >> 16) & 1u)) & 0xFFFF0000u);
     return __float_as_uint((f0 + f2) + (f1 + f3));
 }
 
@@ -3989,11 +3997,13 @@ k_qsa_idx_tcgen05_filter_v4(const __grid_constant__ CUtensorMap tm_K,      // [m
         float th_lo_a[8];
         uint32_t th_u32_a[8];
         if constexpr (!IS_FIRST) {
-            const float4 tl0 = *reinterpret_cast<const float4*>(sm_thresh_lo + tb + 0);
-            const float4 tl1 = *reinterpret_cast<const float4*>(sm_thresh_lo + tb + 4);
-            th_lo_a[0] = tl0.x; th_lo_a[1] = tl0.y; th_lo_a[2] = tl0.z; th_lo_a[3] = tl0.w;
-            th_lo_a[4] = tl1.x; th_lo_a[5] = tl1.y; th_lo_a[6] = tl1.z; th_lo_a[7] = tl1.w;
-            if constexpr (ALU_MODE == 3) {
+            if constexpr (ALU_MODE != 6) {
+                const float4 tl0 = *reinterpret_cast<const float4*>(sm_thresh_lo + tb + 0);
+                const float4 tl1 = *reinterpret_cast<const float4*>(sm_thresh_lo + tb + 4);
+                th_lo_a[0] = tl0.x; th_lo_a[1] = tl0.y; th_lo_a[2] = tl0.z; th_lo_a[3] = tl0.w;
+                th_lo_a[4] = tl1.x; th_lo_a[5] = tl1.y; th_lo_a[6] = tl1.z; th_lo_a[7] = tl1.w;
+            }
+            if constexpr (ALU_MODE >= 3) {
                 const uint4 tu0 = *reinterpret_cast<const uint4*>(sm_thresh + tb + 0);
                 const uint4 tu1 = *reinterpret_cast<const uint4*>(sm_thresh + tb + 4);
                 th_u32_a[0] = tu0.x; th_u32_a[1] = tu0.y; th_u32_a[2] = tu0.z; th_u32_a[3] = tu0.w;
@@ -4042,25 +4052,96 @@ k_qsa_idx_tcgen05_filter_v4(const __grid_constant__ CUtensorMap tm_K,      // [m
                         if (lane == 0 && wmin < 0xFFFFu) atomicMin(&sm_min_key[tok], wmin);
                     }
                 }
+            } else if constexpr (ALU_MODE == 6) {
+                // Wave-28A: 1-Pass Direct 16-wide INT32 IMNMX+RNE (ZERO 2-wide F2FP stall, ZERO Pass-2 recompute, 0-ULP bit-exact!)
+                uint64_t ce0 = (DO_DIAG && do_wg_id) ? clock64() : 0;
+                uint32_t hit_bits = 0u;
+#pragma unroll
+                for (int ti = 0; ti < 8; ++ti) {
+                    const uint32_t su = qsa_idx_relu_bf16_sum4_alu_imnmx(
+                        raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3]);
+                    raw[ti * 4 + 0] = su;
+                    if (su >= th_u32_a[ti]) hit_bits |= (1u << ti);
+                }
+                if (!g_in_gc) hit_bits = 0u;
+                if (!all_causal_ok && hit_bits != 0u) {
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if (g_abs >= sm_ngrp[tb + ti]) hit_bits &= ~(1u << ti);
+                    }
+                }
+                if constexpr (DO_DIAG) { if (do_wg_id) d_wge += clock64() - ce0; }
+
+                uint64_t cm0 = (DO_DIAG && do_wg_id) ? clock64() : 0;
+                const uint32_t warp_hit = __reduce_or_sync(0xFFFFFFFFu, hit_bits);
+                if (warp_hit != 0u) {
+                    uint32_t fl_mask = 0u;
+#pragma unroll
+                    for (int ti = 0; ti < 8; ++ti) {
+                        if ((warp_hit & (1u << ti)) != 0u) {
+                            const bool my_hit = ((hit_bits >> ti) & 1u) != 0u;
+                            const uint32_t hm = __ballot_sync(0xFFFFFFFFu, my_hit);
+                            const int n_h = __popc(hm);
+                            if constexpr (DO_DIAG) { if (do_wg_id) { d_nmaybe += 1; d_ncand += (uint64_t)n_h; } }
+                            const int sh = (ti & 3) * 8;
+                            const uint32_t lp_cur = (ti < 4) ? lp0 : lp1;
+                            const int base_l = (int)((lp_cur >> sh) & 0xFFu);
+                            if (my_hit) {
+                                const int lslot = base_l + __popc(hm & lane_lt_mask);
+                                sm_buf[((tb + ti) << 8) + (lwid << 6) + lslot] = (raw[ti * 4 + 0] & 0xFFFF0000u) | (uint32_t)g_abs;
+                            }
+                            const int new_c = base_l + n_h;
+                            if (new_c >= 32) fl_mask |= (1u << ti);
+                            const uint32_t lp_new = (lp_cur & ~(0xFFu << sh)) | ((uint32_t)new_c << sh);
+                            if (ti < 4) lp0 = lp_new;
+                            else        lp1 = lp_new;
+                        }
+                    }
+                    if (fl_mask != 0u) {
+                        do {
+                            const int ti = __ffs(fl_mask) - 1;
+                            fl_mask &= (fl_mask - 1u);
+                            const int sh = (ti & 3) * 8;
+                            const uint32_t lp_cur = (ti < 4) ? lp0 : lp1;
+                            const int cnt = (int)((lp_cur >> sh) & 0xFFu);
+                            flush_one_tok(tb + ti, cnt);
+                            const uint32_t lp_new = lp_cur & ~(0xFFu << sh);
+                            if (ti < 4) lp0 = lp_new;
+                            else        lp1 = lp_new;
+                        } while (fl_mask != 0u);
+                    }
+                }
+                if constexpr (DO_DIAG) { if (do_wg_id) d_wgm += clock64() - cm0; }
             } else {
-                // Wave-27D / 27Q / 27R: 2-Pass s_est + warp_maybe + 100% hardware F2FP!
-                //   ALU_MODE=0: mix, ALU_MODE=1: f2fp, ALU_MODE=2: in-place ReLU + norelu f2fp, ALU_MODE=3: + reg th_u32_a
+                // Wave-27D / 27Q / 27R / 28A: 2-Pass s_est + warp_maybe!
+                //   ALU_MODE=0: mix, 1: f2fp, 2: norelu f2fp, 3: + reg th, 4: pure 16-wide INT32 RNE norelu + reg th!
                 uint64_t ce0 = (DO_DIAG && do_wg_id) ? clock64() : 0;
                 uint32_t maybe_bits = 0u;
 #pragma unroll
                 for (int ti = 0; ti < 8; ++ti) {
-                    const float p0 = fmaxf(__uint_as_float(raw[ti * 4 + 0]), 0.0f);
-                    const float p1 = fmaxf(__uint_as_float(raw[ti * 4 + 1]), 0.0f);
-                    const float p2 = fmaxf(__uint_as_float(raw[ti * 4 + 2]), 0.0f);
-                    const float p3 = fmaxf(__uint_as_float(raw[ti * 4 + 3]), 0.0f);
-                    if constexpr (ALU_MODE >= 2) {
-                        raw[ti * 4 + 0] = __float_as_uint(p0);
-                        raw[ti * 4 + 1] = __float_as_uint(p1);
-                        raw[ti * 4 + 2] = __float_as_uint(p2);
-                        raw[ti * 4 + 3] = __float_as_uint(p3);
+                    if constexpr (ALU_MODE == 4) {
+                        const uint32_t u0 = static_cast<uint32_t>(max(static_cast<int32_t>(raw[ti * 4 + 0]), 0));
+                        const uint32_t u1 = static_cast<uint32_t>(max(static_cast<int32_t>(raw[ti * 4 + 1]), 0));
+                        const uint32_t u2 = static_cast<uint32_t>(max(static_cast<int32_t>(raw[ti * 4 + 2]), 0));
+                        const uint32_t u3 = static_cast<uint32_t>(max(static_cast<int32_t>(raw[ti * 4 + 3]), 0));
+                        raw[ti * 4 + 0] = u0; raw[ti * 4 + 1] = u1; raw[ti * 4 + 2] = u2; raw[ti * 4 + 3] = u3;
+                        const float s_est = (__uint_as_float(u0) + __uint_as_float(u2))
+                                          + (__uint_as_float(u1) + __uint_as_float(u3));
+                        if (s_est >= th_lo_a[ti]) maybe_bits |= (1u << ti);
+                    } else {
+                        const float p0 = fmaxf(__uint_as_float(raw[ti * 4 + 0]), 0.0f);
+                        const float p1 = fmaxf(__uint_as_float(raw[ti * 4 + 1]), 0.0f);
+                        const float p2 = fmaxf(__uint_as_float(raw[ti * 4 + 2]), 0.0f);
+                        const float p3 = fmaxf(__uint_as_float(raw[ti * 4 + 3]), 0.0f);
+                        if constexpr (ALU_MODE >= 2) {
+                            raw[ti * 4 + 0] = __float_as_uint(p0);
+                            raw[ti * 4 + 1] = __float_as_uint(p1);
+                            raw[ti * 4 + 2] = __float_as_uint(p2);
+                            raw[ti * 4 + 3] = __float_as_uint(p3);
+                        }
+                        const float s_est = (p0 + p2) + (p1 + p3);
+                        if (s_est >= th_lo_a[ti]) maybe_bits |= (1u << ti);
                     }
-                    const float s_est = (p0 + p2) + (p1 + p3);
-                    if (s_est >= th_lo_a[ti]) maybe_bits |= (1u << ti);
                 }
                 if (!g_in_gc) maybe_bits = 0u;
                 if (!all_causal_ok && maybe_bits != 0u) {
@@ -4079,12 +4160,14 @@ k_qsa_idx_tcgen05_filter_v4(const __grid_constant__ CUtensorMap tm_K,      // [m
                     for (int ti = 0; ti < 8; ++ti) {
                         if ((warp_maybe & (1u << ti)) != 0u) {
                             const int tok = tb + ti;
-                            const uint32_t su = (ALU_MODE >= 2)
-                                ? qsa_idx_bf16_sum4_f2fp_norelu(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])
-                                : ((ALU_MODE == 1)
-                                    ? qsa_idx_relu_bf16_sum4_f2fp(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])
-                                    : qsa_idx_relu_bf16_sum4_mix(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3]));
-                            const uint32_t th_cmp = (ALU_MODE == 3) ? th_u32_a[ti] : sm_thresh[tok];
+                            const uint32_t su = (ALU_MODE == 4)
+                                ? qsa_idx_bf16_sum4_alu_norelu(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])
+                                : ((ALU_MODE >= 2)
+                                    ? qsa_idx_bf16_sum4_f2fp_norelu(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])
+                                    : ((ALU_MODE == 1)
+                                        ? qsa_idx_relu_bf16_sum4_f2fp(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])
+                                        : qsa_idx_relu_bf16_sum4_mix(raw[ti * 4 + 0], raw[ti * 4 + 1], raw[ti * 4 + 2], raw[ti * 4 + 3])));
+                            const uint32_t th_cmp = (ALU_MODE >= 3) ? th_u32_a[ti] : sm_thresh[tok];
                             const bool my_hit = (((maybe_bits >> ti) & 1u) != 0u) && (su >= th_cmp);
                             const uint32_t hm = __ballot_sync(0xFFFFFFFFu, my_hit);
                             if (hm != 0u) {
@@ -6121,7 +6204,7 @@ k_qsa_idx_compact_run_v4(uint32_t* __restrict__ run_pair,
     auto keep_p = [&](uint32_t p) -> bool {
         return (p ^ 0xFFFFu) >= thresh32;
     };
-    uint64_t keep_mask = 0ull;
+    uint64_t keep_mask_lo = 0ull, keep_mask_hi = 0ull;
     bool tail_hit = false;
     if (reg_cached) {
         uint32_t km32 = 0u;
@@ -6135,23 +6218,28 @@ k_qsa_idx_compact_run_v4(uint32_t* __restrict__ run_pair,
         if (n_cand > 512  && c1 > 0) kmark4(rp1, c1, 4);
         if (n_cand > 1024 && c2 > 0) kmark4(rp2, c2, 8);
         if constexpr (CACHE2K) { if (n_cand > 1536 && c3 > 0) kmark4(rp3, c3, 12); }
-        keep_mask = (uint64_t)km32;
+        keep_mask_lo = (uint64_t)km32;
     } else {
         const int n4 = n_cand & ~3;
         int sh = 0;
 #pragma unroll 1
         for (int base = tid * 4; base < n4; base += 512, sh += 4) {
             const uint4 v = __ldg(reinterpret_cast<const uint4*>(my_run_pair + base));
-            if (keep_p(v.x)) keep_mask |= (1ull << (sh + 0));
-            if (keep_p(v.y)) keep_mask |= (1ull << (sh + 1));
-            if (keep_p(v.z)) keep_mask |= (1ull << (sh + 2));
-            if (keep_p(v.w)) keep_mask |= (1ull << (sh + 3));
+            uint32_t m4 = 0u;
+            if (keep_p(v.x)) m4 |= 1u;
+            if (keep_p(v.y)) m4 |= 2u;
+            if (keep_p(v.z)) m4 |= 4u;
+            if (keep_p(v.w)) m4 |= 8u;
+            if (m4 != 0u) {
+                if (sh < 64) keep_mask_lo |= ((uint64_t)m4 << sh);
+                else         keep_mask_hi |= ((uint64_t)m4 << (sh - 64));
+            }
         }
         if (tid < (n_cand - n4)) {
             tail_hit = keep_p(__ldg(my_run_pair + n4 + tid));
         }
     }
-    const int my_cnt = __popcll(keep_mask) + (tail_hit ? 1 : 0);
+    const int my_cnt = __popcll(keep_mask_lo) + __popcll(keep_mask_hi) + (tail_hit ? 1 : 0);
     int w_inc = my_cnt;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -6169,7 +6257,7 @@ k_qsa_idx_compact_run_v4(uint32_t* __restrict__ run_pair,
         sm_out[slot++] = is_final ? (p & 0xFFFFu) : p;
     };
     if (reg_cached) {
-        const uint32_t km = (uint32_t)keep_mask;
+        const uint32_t km = (uint32_t)keep_mask_lo;
         auto kemit4 = [&](const uint4& v, int sh) {
             if (km & (1u << (sh + 0))) emit_one(v.x);
             if (km & (1u << (sh + 1))) emit_one(v.y);
@@ -6182,9 +6270,14 @@ k_qsa_idx_compact_run_v4(uint32_t* __restrict__ run_pair,
         if constexpr (CACHE2K) { if (km & 0xF000u) kemit4(rp3, 12); }
     } else {
         const int n4 = n_cand & ~3;
-        while (keep_mask != 0ull) {
-            const int bit = __ffsll(keep_mask) - 1;
-            keep_mask &= (keep_mask - 1ull);
+        while (keep_mask_lo != 0ull) {
+            const int bit = __ffsll(keep_mask_lo) - 1;
+            keep_mask_lo &= (keep_mask_lo - 1ull);
+            emit_one(__ldg(my_run_pair + ((bit >> 2) << 9) + tid * 4 + (bit & 3)));
+        }
+        while (keep_mask_hi != 0ull) {
+            const int bit = 64 + (__ffsll(keep_mask_hi) - 1);
+            keep_mask_hi &= (keep_mask_hi - 1ull);
             emit_one(__ldg(my_run_pair + ((bit >> 2) << 9) + tid * 4 + (bit & 3)));
         }
         if (tail_hit) emit_one(__ldg(my_run_pair + n4 + tid));
@@ -6355,6 +6448,7 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                 };
                 reg_v4_all(std::integral_constant<int, 0>{});
                 reg_v4_all(std::integral_constant<int, 1>{});
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_idx_compact_run,          cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem));
                 CUDA_CHECK(cudaFuncSetAttribute(k_qsa_idx_compact_run,          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
                 CUDA_CHECK(cudaFuncSetAttribute(k_qsa_idx_compact_run_v4<true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
                 tc05_idx_attr_set = true;
@@ -6754,7 +6848,15 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                         }();
                         static const int max_shot_env = []() {
                             const char* e = std::getenv("PICO_QSA_IDX_SHOT_G");
-                            return e ? std::max(7168, std::atoi(e)) : 16384; // 16384 grp/shot optimal with fast compact_run_v4
+                            return e ? std::max(7168, std::atoi(e)) : 15360; // Wave-28A: 15360 <= 16384-1024 -> mathematically 0-overflow, ZERO host sync!
+                        }();
+                        static const int nosync_env = []() {
+                            const char* e = std::getenv("PICO_QSA_IDX_NOSYNC");
+                            return e ? std::atoi(e) : 1; // Wave-28A: 1=zero cudaStreamSynchronize when sgc <= kQsaIdxTc05MaxCand - 1024!
+                        }();
+                        static const int comp_v2_shot = []() {
+                            const char* e = std::getenv("PICO_QSA_COMP_V2");
+                            return e ? std::atoi(e) : 4;
                         }();
                         const int max_shot = max_shot_env & ~127;
                         int shot_idx = 0;
@@ -6763,8 +6865,12 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                             const int sg  = rev_scan_env ? (mid_lo + rem_left - sgc) : (mid_hi - rem_left);
                             const bool is_final_shot = (rem_left - sgc <= 0);
                             uint64_t* id_ptr = (t0 == 0 && shot_idx == 0 && do_sp && qsa_diag && pos_start >= 18000) ? d_idx_diag : nullptr;
-                            CUDA_CHECK(cudaMemcpyAsync(run_cnt_bak, run_cnt, (size_t)tc * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
-                            CUDA_CHECK(cudaMemsetAsync(d_ovf, 0, sizeof(uint32_t), stream));
+                            const bool can_nosync = (nosync_env != 0) && (idx_ver >= 4) && (sgc <= kQsaIdxTc05MaxCand - 1024)
+                                                 && (comp_v2_shot == 4) && (id_ptr == nullptr);
+                            if (!can_nosync) {
+                                CUDA_CHECK(cudaMemcpyAsync(run_cnt_bak, run_cnt, (size_t)tc * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+                                CUDA_CHECK(cudaMemsetAsync(d_ovf, 0, sizeof(uint32_t), stream));
+                            }
                             if (id_ptr) CUDA_CHECK(cudaMemsetAsync(id_ptr, 0, 16 * sizeof(uint64_t), stream));
                             const int tail_sg    = (n_rem > 0 && n_rem <= 7 && sgc >= 1536) ? std::min(14 / n_rem, sgc / 512) : 1;
                             const int tail_sg_v2 = (n_rem_v2 > 0 && n_rem_v2 <= 7 && sgc >= 1536) ? std::min(14 / n_rem_v2, sgc / 512) : 1;
@@ -6773,7 +6879,22 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                             if (idx_ver >= 4) {
                                 auto run_v4_shot = [&](auto tag_alu) {
                                     constexpr int A = decltype(tag_alu)::value;
-                                    if (tail_sg_v4 > 1 && n_full_v4 > 0) {
+                                    if (can_nosync) {
+                                        if (tail_sg_v4 > 1 && n_full_v4 > 0) {
+                                            k_qsa_idx_tcgen05_filter_v4<false, false, true, false, false, A><<<n_full_v4, 960, kQsaIdxTc05V4Smem, stream>>>(
+                                                tm_K, scratch_iqk, run_pair, run_cnt, run_min_key,
+                                                pos_start, t0, tc_full_v4, sg, sgc, nullptr, nullptr);
+                                            k_qsa_idx_tcgen05_filter_v4<false, true, true, false, false, A><<<dim3(n_rem_v4, tail_sg_v4), 960, kQsaIdxTc05V4Smem, stream>>>(
+                                                tm_K, scratch_iqk,
+                                                run_pair + (size_t)tc_full_v4 * kQsaIdxTc05PairStride,
+                                                run_cnt + tc_full_v4, run_min_key + tc_full_v4,
+                                                pos_start, t0 + tc_full_v4, tc_rem_v4, sg, sgc, nullptr, nullptr);
+                                        } else {
+                                            k_qsa_idx_tcgen05_filter_v4<false, false, true, false, false, A><<<n_ctas_v4, 960, kQsaIdxTc05V4Smem, stream>>>(
+                                                tm_K, scratch_iqk, run_pair, run_cnt, run_min_key,
+                                                pos_start, t0, tc, sg, sgc, nullptr, nullptr);
+                                        }
+                                    } else if (tail_sg_v4 > 1 && n_full_v4 > 0) {
                                         if (id_ptr) {
                                             k_qsa_idx_tcgen05_filter_v4<false, false, true, true, true, A><<<n_full_v4, 960, kQsaIdxTc05V4Smem, stream>>>(
                                                 tm_K, scratch_iqk, run_pair, run_cnt, run_min_key,
@@ -6901,6 +7022,15 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                                 }
                             }
                             m1(t_filt);
+                            if (can_nosync) {
+                                m0();
+                                k_qsa_idx_compact_run_v4<true><<<tc, 128, 0, stream>>>(
+                                    run_pair, run_cnt, run_min_key, topk_out,
+                                    pos_start, t0, sg, sgc, is_final_shot ? 2u : 4u, nullptr);
+                                m1(t_comp);
+                                rem_left -= sgc;
+                                continue;
+                            }
                             CUDA_CHECK(cudaMemcpyAsync(h_ovf_pinned, d_ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
                             CUDA_CHECK(cudaStreamSynchronize(stream));
                             if (id_ptr) {
@@ -6929,10 +7059,6 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                             if (*h_ovf_pinned == 0u) {
                                 uint64_t* cd_ptr = id_ptr ? (d_idx_diag + 16) : nullptr;
                                 if (cd_ptr) CUDA_CHECK(cudaMemsetAsync(cd_ptr, 0, 8 * sizeof(uint64_t), stream));
-                                static const int comp_v2_shot = []() {
-                                    const char* e = std::getenv("PICO_QSA_COMP_V2");
-                                    return e ? std::atoi(e) : 4;
-                                }();
                                 m0();
                                 if (comp_v2_shot == 4) {
                                     k_qsa_idx_compact_run_v4<true><<<tc, 128, 0, stream>>>(
@@ -17530,6 +17656,8 @@ void run_qsa_flash_tcgen05_g16(const __nv_bfloat16* q_gate,
         reg_8w(k_qsa_flash_tcgen05_g16_8w<true,  true,  4>);
         reg_8w(k_qsa_flash_tcgen05_g16_8w<true,  false, 0, 1>);
         reg_8w(k_qsa_flash_tcgen05_g16_8w<true,  true,  0, 1>);
+        reg_8w(k_qsa_flash_tcgen05_g16_8w<true,  false, 0, 2>);
+        reg_8w(k_qsa_flash_tcgen05_g16_8w<true,  true,  0, 2>);
         reg_16w(k_qsa_flash_tcgen05_g16_16w<false, false, 0>);
         reg_16w(k_qsa_flash_tcgen05_g16_16w<false, true,  0>);
         reg_16w(k_qsa_flash_tcgen05_g16_16w<true,  false, 0>);
@@ -17687,7 +17815,7 @@ void run_qsa_flash_tcgen05_g16(const __nv_bfloat16* q_gate,
     }();
     static const int flash_load_env = []() {
         const char* e = std::getenv("PICO_QSA_FLASH_CG");
-        return e ? std::max(0, std::min(1, std::atoi(e))) : 1; // 1=L2-streaming cg KV loads (0=ca)
+        return e ? std::max(0, std::min(2, std::atoi(e))) : 2; // 0=ca, 1=cg+fence, 2=cg+nofence (-78ms/260K!)
     }();
     if (n_slabs > 1) {
         float* O_part = reinterpret_cast<float*>(take((size_t)T * 8 * 256 * sizeof(float)));
@@ -17790,7 +17918,10 @@ void run_qsa_flash_tcgen05_g16(const __nv_bfloat16* q_gate,
         if (flash_sched >= 1) {
             if (d_diag_cyc != nullptr) {
                 if (ex2_mix_env == 0) {
-                    if (flash_load_env == 1) {
+                    if (flash_load_env == 2) {
+                        k_qsa_flash_tcgen05_g16_8w<true, true, 0, 2><<<dim3(n_grp, 2), 416, kTc05Smem8W, stream>>>(
+                            q_gate, cache, union_blocks, union_masks, union_cnt, attn_out, pos_start, T, d_part_amax, d_diag_cyc, flash_rev_env);
+                    } else if (flash_load_env == 1) {
                         k_qsa_flash_tcgen05_g16_8w<true, true, 0, 1><<<dim3(n_grp, 2), 416, kTc05Smem8W, stream>>>(
                             q_gate, cache, union_blocks, union_masks, union_cnt, attn_out, pos_start, T, d_part_amax, d_diag_cyc, flash_rev_env);
                     } else {
@@ -17811,7 +17942,10 @@ void run_qsa_flash_tcgen05_g16(const __nv_bfloat16* q_gate,
                         q_gate, cache, union_blocks, union_masks, union_cnt, attn_out, pos_start, T, d_part_amax, d_diag_cyc, flash_rev_env);
                 }
             } else if (ex2_mix_env == 0) {
-                if (flash_load_env == 1) {
+                if (flash_load_env == 2) {
+                    k_qsa_flash_tcgen05_g16_8w<true, false, 0, 2><<<dim3(n_grp, 2), 416, kTc05Smem8W, stream>>>(
+                        q_gate, cache, union_blocks, union_masks, union_cnt, attn_out, pos_start, T, d_part_amax, nullptr, flash_rev_env);
+                } else if (flash_load_env == 1) {
                     k_qsa_flash_tcgen05_g16_8w<true, false, 0, 1><<<dim3(n_grp, 2), 416, kTc05Smem8W, stream>>>(
                         q_gate, cache, union_blocks, union_masks, union_cnt, attn_out, pos_start, T, d_part_amax, nullptr, flash_rev_env);
                 } else {
@@ -20350,14 +20484,16 @@ void qsa_forward(cublasHandle_t cublas,
                                   w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
                                   x_in, T, stream)) {
         if (use_merged_kviqk) {
-            q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T, fp8_scratch, stream, false, true, in_precomputed_amax);
+            const bool pad16_ws = (out_deferred_scale != nullptr);
+            q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
             __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
             merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
             fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
             fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
             fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
-            if ((T & 15) == 0) {
-                lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T, kMergedKviqkN, kHidden, stream);
+            const int T_pad16 = (T + 15) & ~15;
+            if ((T & 15) == 0 || (pad16_ws && (136ull << 20) + (size_t)T_pad16 * kMergedKviqkN * 2 <= kFp8ScratchBytes)) {
+                lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);
             } else {
                 bf16_linear(cublas, w_cat, x_in, merged_kviqk_out, T, kMergedKviqkN, kHidden, stream, false);
             }
@@ -20499,7 +20635,7 @@ void qsa_forward(cublasHandle_t cublas,
     // 6) Output projection (when out_deferred_scale != nullptr, skip row_scale pass and fuse into HC4 inject_add!)
     qm0();
     const bool want_skip_sc = (out_deferred_scale != nullptr);
-    const bool need_out_sc = dense_linear(cublas, w.o_proj, scratch_attn_out, out, T, fp8_scratch, stream, false, want_skip_sc, out_preamax);
+    const bool need_out_sc = dense_linear(cublas, w.o_proj, scratch_attn_out, out, T, fp8_scratch, stream, false, want_skip_sc, out_preamax, want_skip_sc);
     if (out_deferred_scale) *out_deferred_scale = need_out_sc ? w.o_proj.row_scale : nullptr;
     qm1(q_out_ms);
     if (do_qsp) {

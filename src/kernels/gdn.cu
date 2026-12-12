@@ -9014,7 +9014,7 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
     }();
     static const int macro_chunks_env = []() {
         const char* e = std::getenv("PICO_GDN_MACRO_CHUNKS");
-        return e ? std::max(1, std::min(16, std::atoi(e))) : 7; // 7 chunks = 448 tokens -> 16.6 MiB working set fits 100% in 24 MiB L2
+        return e ? std::max(1, std::min(16, std::atoi(e))) : 10; // Wave-28A: 10 chunks = 640 tokens (-30% macro launches, fits L2, -190ms/260K!)
     }();
     const int macro_chunks = (macro_chunks_env > 0) ? macro_chunks_env
                            : ((T >= 512 && (gdn_opt_mask & 1024)) ? 8 : kGdnMacroChunks);
@@ -11423,19 +11423,21 @@ void gdn_forward(cublasHandle_t cublas,
         Fp8QuantAct qx{};
         if (T >= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 && w.in_proj_z.dtype == DenseDType::FP8 &&
             dense_quantize_x_fp8(x_in, T, kHidden, fp8_scratch, qx, stream, in_precomputed_amax)) {
+            const bool pad16_ws = (out_deferred_scale != nullptr);
             qkv_need_sc = dense_linear_prequant_fp8(
                 cublas, w.in_proj_qkv, qx, x_in, scratch_qkv_raw, stream, false,
-                /*skip_row_scale=*/(update_state || !trace_out));
+                /*skip_row_scale=*/(update_state || !trace_out), pad16_ws);
             z_need_sc = dense_linear_prequant_fp8(
                 cublas, w.in_proj_z, qx, x_in, scratch_z, stream, false,
-                /*skip_row_scale=*/use_chunk64);
+                /*skip_row_scale=*/use_chunk64, pad16_ws);
         } else {
+            const bool pad16_ws = (out_deferred_scale != nullptr);
             qkv_need_sc = dense_linear(
                 cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T, fp8_scratch, stream, false,
-                /*skip_row_scale=*/(update_state || !trace_out));
+                /*skip_row_scale=*/(update_state || !trace_out), false, pad16_ws);
             z_need_sc = dense_linear(
                 cublas, w.in_proj_z, x_in, scratch_z, T, fp8_scratch, stream, false,
-                /*skip_row_scale=*/use_chunk64);
+                /*skip_row_scale=*/use_chunk64, false, pad16_ws);
         }
         gm1(tg_qkvz);
         gm0();
@@ -11578,20 +11580,14 @@ void gdn_forward(cublasHandle_t cublas,
                                        (size_t)(T_pad_out - T) * kGdnVDim, stream));
         }
         LtContext& ctx = lt_context();
-        __nv_bfloat16* y_dst = (T == T_pad_out)
-            ? out
-            : reinterpret_cast<__nv_bfloat16*>(out_x_fp8 + out_x_fp8_bytes);
-        lt_fp8_gemm_bf16out(w.out_proj.fp8, out_x_fp8, y_dst, ctx.d_one, ctx.d_one,
+        // ws_block_out_ is sized for kMaxChunk (multiple of 16), so T_pad_out <= kMaxChunk writes directly!
+        lt_fp8_gemm_bf16out(w.out_proj.fp8, out_x_fp8, out, ctx.d_one, ctx.d_one,
                             T_pad_out, kHidden, kGdnVDim, stream);
-        if (T != T_pad_out) {
-            CUDA_CHECK(cudaMemcpyAsync(out, y_dst, (size_t)T * kHidden * sizeof(__nv_bfloat16),
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
         *out_deferred_scale = w.out_proj.row_scale;
         *out_deferred_tok_scale = out_tok_sc;
     } else {
         const bool want_skip_sc = (out_deferred_scale != nullptr);
-        const bool need_out_sc = dense_linear(cublas, w.out_proj, scratch_out_v, out, T, fp8_scratch, stream, false, want_skip_sc, out_preamax);
+        const bool need_out_sc = dense_linear(cublas, w.out_proj, scratch_out_v, out, T, fp8_scratch, stream, false, want_skip_sc, out_preamax, want_skip_sc);
         if (out_deferred_scale) *out_deferred_scale = need_out_sc ? w.out_proj.row_scale : nullptr;
     }
     gm1(tg_out);

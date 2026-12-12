@@ -4606,7 +4606,7 @@ void lt_nvfp4_grouped_gemm_bf16out(int slot,
 bool dense_linear(cublasHandle_t cublas,
                   const DenseMat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
                   int M, __nv_bfloat16* fp8_dequant_scratch, cudaStream_t stream,
-                  bool accumulate, bool skip_row_scale, bool precomputed_amax) {
+                  bool accumulate, bool skip_row_scale, bool precomputed_amax, bool out_padded16) {
     if (M <= 0) return false;
     if (W.dtype == DenseDType::BF16) {
         bf16_linear(cublas, W.bf16, X, Y, M, W.N, W.K, stream, accumulate);
@@ -4645,7 +4645,7 @@ bool dense_linear(cublasHandle_t cublas,
     if (use_lt_fp8 && fp8_dequant_scratch != nullptr) {
         const int M_pad = (M + 15) & ~15;
         const size_t x_fp8_bytes = ((size_t)M_pad * W.K + 255ull) & ~255ull;
-        const bool direct_out = (M == M_pad) && !accumulate;
+        const bool direct_out = ((M == M_pad) || out_padded16) && !accumulate;
         const size_t y_tmp_bytes = direct_out ? 0ull : ((size_t)M_pad * W.N * 2);
         // Fits comfortably in 192 MiB ws_fp8_dequant_!
         if (x_fp8_bytes + y_tmp_bytes <= kFp8ScratchBytes) {
@@ -4725,7 +4725,8 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
                                __nv_bfloat16* Y,
                                cudaStream_t stream,
                                bool accumulate,
-                               bool skip_row_scale) {
+                               bool skip_row_scale,
+                               bool out_padded16) {
     if (qx.M <= 0) return false;
     static const int dense_fp8_preq_smallw = []() {
         const char* e = std::getenv("PICO_DENSE_FP8_SMALLW");
@@ -4736,7 +4737,7 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
         (((size_t)W.N * (size_t)W.K >= (size_t)2048 * 2048) || (skip_row_scale && W.N >= 2048) ||
          (dense_fp8_preq_smallw && qx.M >= 512 && W.N >= 256));
     if (use_lt_fp8 && W.dtype == DenseDType::FP8 && qx.x_fp8 != nullptr && W.K == qx.K) {
-        const bool direct_out = (qx.M == qx.M_pad) && !accumulate;
+        const bool direct_out = ((qx.M == qx.M_pad) || out_padded16) && !accumulate;
         const size_t y_tmp_bytes = direct_out ? 0ull : ((size_t)qx.M_pad * W.N * 2);
         if (y_tmp_bytes <= qx.tail_bytes) {
             LtContext& ctx = lt_context();
@@ -4752,7 +4753,7 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
             return false;
         }
     }
-    return dense_linear(cublas, W, X_bf16_fallback, Y, qx.M, qx.tail_scratch, stream, accumulate, skip_row_scale);
+    return dense_linear(cublas, W, X_bf16_fallback, Y, qx.M, qx.tail_scratch, stream, accumulate, skip_row_scale, false, out_padded16);
 }
 
 bool dense_linear_silu_div4_smallm(const DenseMat& W,
