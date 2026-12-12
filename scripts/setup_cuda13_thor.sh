@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${PICO_GH_REPO:-tu95/pico-thor-qwen4}"
-VERSION="${PICO_RELEASE_TAG:-v0.7.0}"
+VERSION="${PICO_RELEASE_TAG:-v0.8.0}"
 MIRROR="${PICO_GH_MIRROR:-}"
 WITH_TOOLKIT=0
 KEEP_BINARY=0
@@ -36,7 +36,7 @@ Options:
 
 Environment overrides:
   PICO_GH_REPO         GitHub repository (default: tu95/pico-thor-qwen4)
-  PICO_RELEASE_TAG     Release tag (default: v0.7.0)
+  PICO_RELEASE_TAG     Release tag (default: v0.8.0)
   PICO_GH_MIRROR       Optional URL prefix (e.g. https://gh-proxy.com/)
 EOF
 }
@@ -231,7 +231,7 @@ if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
 fi
 echo ""
 echo "Next steps:"
-echo "  1) Verify 63 sm_110a kernels (zero env vars required):"
+echo "  1) Verify 77 sm_110a kernels (zero env vars required):"
 echo "       ./build/pico-qwen4 --test-kernels"
 if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
     echo "  2) Optional rebuild from source:"

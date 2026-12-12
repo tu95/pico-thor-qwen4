@@ -13,9 +13,9 @@ A scratch-built pure CUDA C++20 / PTX single-binary inference engine and product
 
 Strictly enforces **zero precision loss beyond NVFP4** (exact BF16 sparse indexer, FP32 accumulation, 100% bit-exact greedy parity), with built-in OpenAI / Anthropic / SGLang APIs, live GPU dashboard, and an in-browser benchmark suite.
 
-| Cold Prefill (`24K → 256K`) | Solo / 6-Slot Decode | Real Coding Agent Gains (`v0.7.0`) | Pure C++20 Single Binary |
+| Cold Prefill (`24K → 256K`) | Solo / 6-Slot Decode | Multi-Agent Mixed Concurrency (`v0.8.0`) | Pure C++20 Single Binary |
 | :---: | :---: | :---: | :---: |
-| **`8,966 → 8,089 tok/s`**<br>256K in `32.16s` · 10/10 needles | **`176.2 tok/s`** solo code<br>**`296.3 tok/s`** 6-agent agg | Concurrent prefill **`+51.0%`**<br>Stochastic solo **`+35.3%`** · 4-way **`+15.8%`** | **Zero Python · Zero IPC**<br>Built-in Web UI & Bench |
+| **`8,966 → 8,133 tok/s`**<br>256K in `32.16s` · 10/10 needles | **`176.2 tok/s`** solo code<br>**`296.3 tok/s`** 6-agent agg | 4×Tool+2×Dec **`2.42×`** · TTFT **`2.97×`**<br>6× Dec max ITL **`-69.4%`** · 10-sess **`11.8×`** | **Zero Python · Zero IPC**<br>Anti-Loop Guardrails + Web UI |
 
 ---
 
@@ -57,7 +57,7 @@ Follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.
 ### Manual 3-Step Setup
 
 ```bash
-# 1. Clone + install self-contained CUDA 13.2 compat / cuBLAS 13.11 runtime + prebuilt v0.7.0 binary (zero compile)
+# 1. Clone + install self-contained CUDA 13.2 compat / cuBLAS 13.11 runtime + prebuilt v0.8.0 binary (zero compile)
 git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
 ./scripts/setup_cuda13_thor.sh
 # (Optional: pass --with-toolkit && make -j$(nproc) to rebuild from source)
@@ -75,7 +75,7 @@ PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
 PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 ./install_service.sh
 ```
 
-> **Optional L2 GPU-RAM Prefix Cache (OFF by default, zero disk wear)**: When active sessions exceed slot count and spare unified RAM is available, opt in via `--kv-ram-cache-gb 4` (`PICO_KV_RAM_CACHE_GB=4`). Uses a fixed 16 MiB GPU block pool (0% fragmentation, 0 disk writes), cutting evicted-session return TTFT from `4.33s → 0.10s` (`42×`).
+> **Optional L2 GPU-RAM Prefix Cache (OFF by default, zero disk wear, zero host RAM cost)**: Under `6×262K` multi-agent churn, opt in via `--kv-ram-cache-gb 3.0` (`PICO_KV_RAM_CACHE_GB=3.0`) using spare GPU carveout only. Uses a fixed 16 MiB GPU block pool (0% fragmentation, 0 disk writes), boosting 10-session/6-slot Round-2 hit rate from `0% → 96.4%` and cutting TTFT from `2,859ms → 242.9ms` (**`11.8×`**).
 
 ```bash
 # OpenAI API or Claude Code directly
@@ -88,22 +88,24 @@ claude
 
 ---
 
-## `v0.7.0` Benchmarks (NVIDIA DRIVE Thor · `6 × 262K` · 100% Lossless)
+## `v0.8.0` Benchmarks (NVIDIA DRIVE Thor · `6 × 262K` · 100% Lossless)
 
 ![pico-thor-qwen4 benchmark overview](assets/benchmarks-en.png)
 
-### 1. Real Coding Agent A/B Gains (Same Thor `6×262K`: `v0.6.0 → v0.7.0`)
+### 1. `v0.8.0` Single-Thor Multi-Agent Mixed Concurrency & Anti-Loop Guardrails (`6×262K`)
 
-`v0.7.0` ships **DFlash2 + Pairwise-DDTree tree speculation**, **adaptive concurrent prefill chunking & decode interleave**, **6-slot 3-anchor sticky `[8K..32K]` system+tools prefix protection**, **256-bit `v8` + 12-bit 2-pass exact Top-512 sparse indexing**, and **optional zero-disk-wear L2 RAM prefix caching**:
+Built for concurrent tool-calling agents and heavy multi-session churn on a single Thor with **zero precision loss beyond NVFP4**, `v0.8.0` introduces **unified varlen packed Prefill+Decode**, a **persistent 12-thread PLE I/O pool with DFlash2 root-PLE overlap**, **`MT=1` NVFP4 MoE up to `T≤64` + calibrated DDTree EMA cutoffs**, **`-720 MiB` pinned host PLE RAM reduction + `2+2` ChatML sticky checkpoints**, **cost-decayed 6-slot eviction**, and **hardened anti-loop guardrails** (safe `DRY=0/presence=0` defaults that never corrupt IPs/flags, `</think>` boundary reset, low-diversity loop detection, and `reasoning_effort` budgets):
 
-| Real Agent Workload (Live Thor `6×262K`) | `v0.6.0` | `v0.7.0` | Gain |
+| Multi-Agent Concurrency Workload (Live Thor `6×262K`) | `v0.7.0` Baseline | `v0.8.0` | Gain |
 | --- | ---: | ---: | ---: |
-| **Concurrent 57K Cold Prefill** (while 2 slots decode) | TTFT `13.57s` (`4,227 tok/s`) | **TTFT `8.91s` (`6,385 tok/s`)** | **`+51.0%` throughput** |
-| └─ Concurrent 2× active decode speed | `23.7 tok/s` / slot | **`27.7 tok/s` / slot** | **`+17.0%`** |
-| **Stochastic Solo** (`temp=1.0`, thinking + tool calls) | `82.2 tok/s` | **`111.2 tok/s`** | **`+35.3%`** |
-| **Stochastic 4-Way** (`temp=1.0`, thinking + tool calls) | `204.1 agg` (`51.0`/slot) | **`236.3 agg` (`59.1`/slot)** | **`+15.8%`** |
-| **6-Slot Sticky Prefix Protection** (after session grows to 141K) | `0%` hit · TTFT `6.31s` | **`40.4%` (`22.5K`) · TTFT `3.91s`** | **`-38.0%` TTFT** |
-| **8-Session Rotation over 6 Slots** (opt-in `--kv-ram-cache-gb 4`, 0 disk writes) | `0%` hit · TTFT `4.33s` | **`99.9%` (`37.3K`) · TTFT `0.102s`** | **`42.4×` faster** |
+| **`W2` Mixed Burst (4× tool return + 2× active decode) wall** | `4.074 s` | **`1.684 s`** | **`2.42×`** |
+| ├─ Mean 4× tool TTFT / active decode speed | `2,225.5 ms` / `36.6 tok/s` | **`750.0 ms`** / **`55.8 tok/s`** | **`2.97×`** / **`+52.5%`** |
+| └─ Active decode P99 ITL / Max ITL (anti-stall) | `727.3` / `787.4 ms` | **`197.8`** / **`403.7 ms`** | **`-72.8%`** / **`-48.7%`** |
+| **`W1` 6-Slot Concurrent Decode** (aggregate / max ITL) | `192.3 tok/s` · `540.2 ms` | **`222.4 tok/s`** · **`165.2 ms`** | **`+15.7%`** · **`-69.4%`** |
+| **`W3` Heavy Mixed (4× decode + 2×12K cold prefill)** | P99 `533.5` / Max `638.2 ms` | **P99 `313.5` / Max `339.1 ms`** | **`-41.2%`** / **`-46.9%`** |
+| **`W4` 4-Way Cold Prefill Burst (4×1.6K)** | `4,795 tok/s` (`1.358 s`) | **`6,648–6,835 tok/s`** (step **`8,008`**) | **`+42.5%`** |
+| **`W5` 6-Agent × 4-Turn Multi-Turn** | — | **`10.595 s`** · **`89.2%`** hit (`99.7%` max) | TTFT `633.8 ms` |
+| **`W6` 10 Heavy Sessions / 6 Slots** (`--kv-ram-cache-gb 3.0`, 0 OS RAM) | `17.449 s` · `0%` · TTFT `2,859 ms` | **`9.775 s` · `96.4%` · TTFT `242.9 ms`** | **`1.79×`** · **`11.8×` TTFT** |
 
 ### 2. Core Decode, Concurrency, `2 × 146K` & Multimodal Vision
 
@@ -132,9 +134,10 @@ claude
 | Check | Verified Result |
 | --- | --- |
 | **OpenAI HumanEval (164)** & **GSM8K (100)** | **`93.90% Pass@1`** (`154/164`) · **`97.0% EM`** (`97/100`) |
-| **Kernel & Parity Tests** (`--test-kernels` / `--test-parity` / `--test-batch4`) | **70/70 kernels PASS** (131K Top-512 `0 mismatch`, `1.80×` faster) · 100% bit-exact greedy solo & 4-way |
-| **Prefix & L2 RAM Cache** (`--test-prefix-cache`) | **9/9 PASS** (incl. 6-slot 3-anchor sticky & L2-RAM round-trip **`max_logit_diff = 0.000000`**) |
-| **API & Web UI Regression** (`tests/test_sglang_api.py` + headless Chrome) | **11/11 API PASS** + 4 viewports × 5 tabs + `/api-monitor` zero errors |
+| **Kernel & Parity Tests** (`--test-kernels` / `parity` / `batch4,8` / `mixed-agent`) | **77/77 kernels PASS** · 100% bit-exact solo, 4-way, 8-way & varlen packed (`0.000000`) |
+| **Prefix & L2 RAM Cache** (`--test-prefix-cache`) | **ALL PASS** (incl. `2+2` ChatML sticky & L2-RAM `3.0 GiB` round-trip **`max_logit_diff = 0.000000`**) |
+| **Anti-Loop Guardrails** (`test_antiloop` + 3,440 live agent turns) | **38/38 ASan/UBSan PASS** · `7/7` paraphrased loop kills · **`0/3,433` false positives** |
+| **API & Web UI Regression** (`tests/test_sglang_api.py` + headless Chrome) | **12/12 API PASS** (incl. `/api/bench`) + 4 viewports × 5 tabs + `/api-monitor` zero errors |
 
 ---
 
@@ -149,7 +152,7 @@ On DRIVE OS RT kernels (`58.68 GiB` usable unified RAM, `2 MiB` pages), reserve 
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
 | Single User | `1 × 262K` | `16384` | `32.0 GiB` | `2 Tip + 4 Anchor` | `~27.5 GiB` | `~4.5 GiB` | `2048` |
 | **Sweet Spot (Default)** | **`4 × 262K`** | **`21760`** | **`42.5 GiB`** | `2 Tip + 4 Anchor` | `~36.9 GiB` | **`~5.6 GiB`** | `2048` |
-| **Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.0 GiB`** | **`1 Tip + 3 Anchor`** | **`42.37 GiB`** | **`5.63 GiB`** | `1024` |
+| **Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.0 GiB`** | **`2 Tip + 2 Anchor`** | **`42.56 GiB`** (`+L2 3G`: `45.56`) | **`5.44 GiB`** (`+L2`: `2.44`) | `1024` |
 | Max Concurrency | `8 × 262K` | `24576` | `48.0 GiB` | `1 Tip + 1 Anchor` | `47.41 GiB` | `0.59 GiB` | `1024` |
 
 - **Optional L2 Compact GPU-RAM Prefix Cache**: Enable with `--kv-ram-cache-gb <N>` (`PICO_KV_RAM_CACHE_GB=<N>`, default `0`/OFF). Allocates a fixed `16 MiB` GPU block pool for evicted conversations with **zero disk writes, zero fragmentation, and bit-exact (`0.000000`) restore**.

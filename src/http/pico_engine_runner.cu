@@ -27,7 +27,7 @@ PicoEngineRunner::PicoEngineRunner(pico::Engine& eng, std::string alias)
     const auto& cfg = eng_.config();
     info_.model_dir = cfg.target_dir;
     info_.alias = std::move(alias);
-    info_.version = "0.7.0-cpp";
+    info_.version = "0.8.0-cpp";
     info_.max_slots = cfg.max_slots;
     info_.max_context = cfg.max_context;
     info_.enable_dflash = cfg.enable_dflash && eng_.weights().dflash2.loaded;
