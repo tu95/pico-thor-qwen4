@@ -721,6 +721,12 @@ int main(int argc, char** argv) {
         if (std::getenv("PICO_DDTREE") == nullptr && eng.config().enable_dflash) {
             ::setenv("PICO_DDTREE", "8", 0);
         }
+        // --test-batch4/8 compares greedy decode parity bit-for-bit against solo T=37..40 generate_one():
+        // keep solo prefill (PICO_MIXED_BATCH=0) so prefill stays on the same T<=64 kernel path as ref
+        // (varlen packed prefill+decode parity is verified separately by --test-mixed-agent).
+        if (std::getenv("PICO_MIXED_BATCH") == nullptr) {
+            ::setenv("PICO_MIXED_BATCH", "0", 0);
+        }
         // Up to 8 DISTINCT prompts to verify 100% cross-slot isolation & measure real batched throughput!
         std::vector<std::vector<int32_t>> all_prompts = {
             {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
