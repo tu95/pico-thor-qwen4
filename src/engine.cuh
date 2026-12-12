@@ -446,6 +446,7 @@ private:
     int  pick_tip_ckpt_slot(const SlotState& slot, int new_pos = 0, bool is_sticky_sys = false) const;
     int  pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const;
     void join_bg_ple();
+    void join_dec_ple();
 
     int32_t sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
                                    ActiveSession* sess = nullptr);
@@ -580,6 +581,10 @@ private:
     int         ple_bg_count_ = 0;
     int         ple_bg_buf_   = 0;
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
+    std::thread dec_ple_bg_th_;
+    int         dec_ple_bg_B_ = 0;
+    int         dec_ple_bg_sids_[kMaxSlots] = {};
+    int32_t     dec_ple_bg_toks_[kMaxSlots] = {};
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB
     float*    h_uni_pinned_ = nullptr;               // [kMaxSlots * 7] FP32

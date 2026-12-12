@@ -1,6 +1,7 @@
 #include "engine.cuh"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -381,6 +382,7 @@ void SlotState::reset(cudaStream_t st) {
 
 Engine::~Engine() {
     join_bg_ple();
+    join_dec_ple();
     if (stream_main_) cudaStreamSynchronize(stream_main_);
     if (stream_commit_) cudaStreamSynchronize(stream_commit_);
     for (int s = 0; s < kMaxSlots; ++s) {
@@ -1714,12 +1716,30 @@ void Engine::launch_target_batch_graph(int B, const int* slot_ids, const int32_t
     }
 
     // 2) Batched deduplicated LBA-sorted PLE lookup on CPU overlapped concurrently with GPU Layer 0!
-    int32_t prev_arr[kMaxSlots][2];
-    for (int b = 0; b < B; ++b) {
-        prev_arr[b][0] = slots_[slot_ids[b]].prev_tokens[0];
-        prev_arr[b][1] = slots_[slot_ids[b]].prev_tokens[1];
+    static const bool dec_trace = (std::getenv("PICO_DEC_TRACE") && std::atoi(std::getenv("PICO_DEC_TRACE")) != 0);
+    auto t_ple0 = dec_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool hit_dec_bg = (blk == 1 && dec_ple_bg_B_ == B);
+    if (hit_dec_bg) {
+        for (int b = 0; b < B; ++b) {
+            if (dec_ple_bg_sids_[b] != slot_ids[b] || dec_ple_bg_toks_[b] != h_tokens_flat[b]) {
+                hit_dec_bg = false;
+                break;
+            }
+        }
     }
-    weights_.ple_disk.lookup_bf16_batch(B, prev_arr, h_tokens_flat, blk, h_ple_dec_pinned_);
+    join_dec_ple();
+    if (!hit_dec_bg) {
+        int32_t prev_arr[kMaxSlots][2];
+        for (int b = 0; b < B; ++b) {
+            prev_arr[b][0] = slots_[slot_ids[b]].prev_tokens[0];
+            prev_arr[b][1] = slots_[slot_ids[b]].prev_tokens[1];
+        }
+        weights_.ple_disk.lookup_bf16_batch(B, prev_arr, h_tokens_flat, blk, h_ple_dec_pinned_);
+    }
+    if (dec_trace) {
+        double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
+        if (pms >= 0.3) fprintf(stderr, "[DEC_PLE] B=%d blk=%d hit=%d ple_cpu=%.2fms\n", B, blk, (int)hit_dec_bg, pms);
+    }
 
     // 3) Upload PLE embeddings & launch Layers 1..39 + LM head + argmax/verify/sample static graph!
     CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)T_tot * kPleEmbedDim * 2,
@@ -1787,6 +1807,9 @@ void Engine::launch_target_tree_batch_graph(int B, const int* slot_ids, const in
     }
 
     // Tree-aware batched deduplicated PLE lookup overlapped concurrently with GPU Layer 0!
+    join_dec_ple();
+    static const bool dec_trace = (std::getenv("PICO_DEC_TRACE") && std::atoi(std::getenv("PICO_DEC_TRACE")) != 0);
+    auto t_ple0 = dec_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int32_t prev_arr[kMaxSlots][2];
     for (int b = 0; b < B; ++b) {
         prev_arr[b][0] = slots_[slot_ids[b]].prev_tokens[0];
@@ -1794,6 +1817,10 @@ void Engine::launch_target_tree_batch_graph(int B, const int* slot_ids, const in
     }
     weights_.ple_disk.lookup_bf16_tree_batch(B, prev_arr, h_tokens_flat,
                                              h_batch_meta_->tree_parent, tree_N, h_ple_dec_pinned_);
+    if (dec_trace) {
+        double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
+        if (pms >= 0.3) fprintf(stderr, "[DEC_TREE_PLE] B=%d N=%d ple_cpu=%.2fms\n", B, tree_N, pms);
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_dec_pinned_, (size_t)T_tot * kPleEmbedDim * 2,
                                cudaMemcpyHostToDevice, stream_main_));
@@ -3198,6 +3225,11 @@ void Engine::join_bg_ple() {
     ple_bg_count_ = 0;
 }
 
+void Engine::join_dec_ple() {
+    if (dec_ple_bg_th_.joinable()) dec_ple_bg_th_.join();
+    dec_ple_bg_B_ = 0;
+}
+
 int Engine::pick_tip_ckpt_slot(const SlotState& slot, int new_pos, bool is_sticky_sys) const {
     for (int c = 0; c < slot_tip_ckpts_; ++c) {
         if (slot.ckpts[c].pos == new_pos && new_pos > 0) return c;
@@ -3507,6 +3539,7 @@ void Engine::flush_pending_commits() {
 
 void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache) {
     flush_pending_commits();
+    join_dec_ple();
     if (has_bg_ple_for_slot(slot_id)) join_bg_ple();
     s.slot_id = slot_id;
     s.prefill_off = 0;
@@ -3744,6 +3777,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
 }
 
 void Engine::cancel_session(ActiveSession& s) {
+    join_dec_ple();
     if (has_bg_ple_for_slot(s.slot_id)) join_bg_ple();
     if (s.ple_th.joinable()) s.ple_th.join();
     s.ple_ready = false;
@@ -4012,18 +4046,18 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             bool probe_due = false;
             for (ActiveSession* s : list) {
                 sum_al += s->ema_al;
-                if (s->blk1_steps >= 24) probe_due = true;
+                if (s->blk1_steps >= 16) probe_due = true;
             }
             const float mean_al = sum_al / (float)K;
-            // Empirically calibrated Thor sm_110a cutoffs (with FP8 DFlash2 + cuBLASLt M>=48):
-            //   K=3..4: DEC1=19.4ms, VER4+DF4=35.0ms (1.80x), VER8+DF8~60ms  -> blk1 < 1.65, blk8 >= 6.50
-            //   K=5..6: DEC1~22.5ms, VER4+DF4~51ms   (2.25x), VER8+DF8~71ms  -> blk1 < 2.25, blk8 >= 4.60
-            //   K=7..8: DEC1=26.0ms, VER4+DF4=66.8ms (2.57x), VER8+DF8~86ms  -> blk1 < 2.60, blk8 >= 4.30
+            // Empirically calibrated Thor sm_110a cutoffs (with FP8 DFlash2 + MT=1 MoE + overlapped PLE):
+            //   K=3..4: DEC1~18.5ms, TREE4+DF4~38ms (2.05x) -> keep DDTree N=4 unless mean_al < 1.65!
+            //   K=5..6: DEC1~23.0ms, TREE4+DF4~56ms (2.43x) -> cut_k6 = 2.55 (env PICO_BLK1_CUT_K6)
+            //   K=7..8: DEC1=26.0ms, VER4+DF4~66ms  (2.54x) -> low_cut = 3.10
             static const float cut_k6 = []() {
                 const char* e = std::getenv("PICO_BLK1_CUT_K6");
-                return (e && e[0]) ? (float)std::atof(e) : 3.10f;
+                return (e && e[0]) ? (float)std::atof(e) : 2.55f;
             }();
-            const float low_cut  = (K <= 4) ? 1.85f : (K <= 6 ? cut_k6 : 3.30f);
+            const float low_cut  = (K <= 4) ? 1.65f : (K <= 6 ? cut_k6 : 3.10f);
             const float high_cut = (K <= 4) ? 6.50f : (K <= 6 ? 4.60f : 4.30f);
             if (mean_al < low_cut) {
                 if (probe_due) {
@@ -4064,6 +4098,8 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
     // Path A: Pure Batched Decode (blk == 1) — Static Split CUDA Graph + GPU Sampling!
     // ------------------------------------------------------------------------
     if (desired_blk == 1 && (!use_df2 || ddtree_mode() <= 1 || pick_ddtree_N(B, min_hr_all) < 4)) {
+        static const bool dec_trace = (std::getenv("PICO_DEC_TRACE") && std::atoi(std::getenv("PICO_DEC_TRACE")) != 0);
+        auto td0 = dec_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         flush_pending_commits();
         int     slot_ids[kMaxSlots];
         int     pos_starts[kMaxSlots];
@@ -4150,6 +4186,43 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 ws_aux_concat_.as<__nv_bfloat16>(),
                 ws_fp8_dequant_.as<__nv_bfloat16>(),
                 n_ctx, /*verify_blk=*/1, ctx_bidx, ctx_pos, ctx_ntok, stream_main_);
+            cudaStreamQuery(stream_main_);
+        }
+        // Kick background PLE prefetch for next BLK1 step's tokens (overlaps ctx_kv + SSE + telemetry + L0!)
+        int n_next = 0;
+        int next_sids[kMaxSlots];
+        int32_t next_toks[kMaxSlots];
+        std::array<std::array<int32_t, 2>, kMaxSlots> next_prev{};
+        for (int b = 0; b < B; ++b) {
+            ActiveSession& s = *decs[b];
+            if (s.phase == ActiveSession::Phase::DECODE) {
+                SlotState& slot = slots_[s.slot_id];
+                next_sids[n_next]    = s.slot_id;
+                next_toks[n_next]    = slot.pending_token;
+                next_prev[n_next][0] = slot.prev_tokens[0];
+                next_prev[n_next][1] = slot.prev_tokens[1];
+                ++n_next;
+            }
+        }
+        if (n_next >= 2) {
+            join_dec_ple();
+            dec_ple_bg_B_ = n_next;
+            for (int i = 0; i < n_next; ++i) {
+                dec_ple_bg_sids_[i] = next_sids[i];
+                dec_ple_bg_toks_[i] = next_toks[i];
+            }
+            dec_ple_bg_th_ = std::thread([this, n_next, next_prev]() {
+                int32_t pa[kMaxSlots][2];
+                for (int i = 0; i < n_next; ++i) {
+                    pa[i][0] = next_prev[i][0];
+                    pa[i][1] = next_prev[i][1];
+                }
+                weights_.ple_disk.lookup_bf16_batch(n_next, pa, dec_ple_bg_toks_, 1, h_ple_dec_pinned_);
+            });
+        }
+        if (dec_trace) {
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            fprintf(stderr, "[DEC_STEP] mode=BLK1 B=%d tot=%.2fms\n", B, ms);
         }
         return;
     }
@@ -4168,14 +4241,21 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
         const float mean_al_c = sum_al_c / (float)B;
         const int tree_N = pick_ddtree_N(B, min_hr, mean_al_c);
         if (tree_N >= 4) {
+            static const bool dec_trace = (std::getenv("PICO_DEC_TRACE") && std::atoi(std::getenv("PICO_DEC_TRACE")) != 0);
+            auto td0 = dec_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int want_N) {
                 const int K = (int)list.size();
                 if (K <= 0 || want_N < 4) return;
                 int d_sids[kMaxSlots];
+                int32_t root_prev[kMaxSlots][2];
+                int32_t root_toks[kMaxSlots];
                 for (int b = 0; b < K; ++b) {
                     ActiveSession& s = *list[b];
                     SlotState& slot  = slots_[s.slot_id];
                     d_sids[b] = s.slot_id;
+                    root_prev[b][0] = slot.prev_tokens[0];
+                    root_prev[b][1] = slot.prev_tokens[1];
+                    root_toks[b]    = slot.pending_token;
                     const bool g = (s.params.temperature <= 0.0f);
                     h_batch_meta_->pos_start[b]    = slot.seq_len;
                     h_batch_meta_->anchor_token[b] = slot.pending_token;
@@ -4188,6 +4268,8 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 DfTreePack tmp_trees[kMaxSlots];
                 CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
                                            cudaMemcpyDeviceToHost, stream_main_));
+                cudaStreamQuery(stream_main_); // Flush DFlash2 GPU draft (~4..6ms) so CPU hides root PLE I/O!
+                weights_.ple_disk.warm_cache_roots(K, root_prev, root_toks);
                 CUDA_CHECK(cudaStreamSynchronize(stream_main_));
                 for (int b = 0; b < K; ++b) {
                     list[b]->h_tree    = tmp_trees[b];
@@ -4274,7 +4356,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 s.has_draft  = false;
                 s.draft_len  = 0;
                 s.blk1_steps = 0;
-                s.ema_al     = 0.7f * s.ema_al + 0.3f * (float)n_commit;
+                s.ema_al     = 0.8f * s.ema_al + 0.2f * (float)n_commit;
 
                 bool stopped = false;
                 bool forced_close_draft = false;
@@ -4370,6 +4452,12 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active, false) > 1)) {
                     run_tree_draft_for(still_active, next_N);
                 }
+            }
+            if (dec_trace) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                int sc = 0; for (int b = 0; b < B; ++b) sc += (commit_n[b] > 0 ? commit_n[b] : 1);
+                fprintf(stderr, "[DEC_STEP] mode=TREE B=%d N=%d tot=%.2fms avg_commit=%.2f ema=%.2f\n",
+                        B, tree_N, ms, (double)sc / B, mean_al_c);
             }
             return;
         }
@@ -4613,6 +4701,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         if (!decs.empty()) step_decode_batch(decs);
         return 0;
     }
+    join_dec_ple();
 
     static const bool mixed_enabled = []() {
         const char* e = std::getenv("PICO_MIXED_BATCH");
@@ -4710,10 +4799,15 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         const int K = (int)list.size();
         if (K <= 0 || want_N < 4) return;
         int d_sids[kMaxSlots];
+        int32_t root_prev[kMaxSlots][2];
+        int32_t root_toks[kMaxSlots];
         for (int b = 0; b < K; ++b) {
             ActiveSession& s = *list[b];
             SlotState& slot  = slots_[s.slot_id];
             d_sids[b] = s.slot_id;
+            root_prev[b][0] = slot.prev_tokens[0];
+            root_prev[b][1] = slot.prev_tokens[1];
+            root_toks[b]    = slot.pending_token;
             const bool g = (s.params.temperature <= 0.0f);
             h_batch_meta_->pos_start[b]    = slot.seq_len;
             h_batch_meta_->anchor_token[b] = slot.pending_token;
@@ -4726,6 +4820,8 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         DfTreePack tmp_trees[kMaxSlots];
         CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
                                    cudaMemcpyDeviceToHost, stream_main_));
+        cudaStreamQuery(stream_main_);
+        weights_.ple_disk.warm_cache_roots(K, root_prev, root_toks);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
         for (int b = 0; b < K; ++b) {
             list[b]->h_tree    = tmp_trees[b];
@@ -5409,7 +5505,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 s.has_draft  = false;
                 s.draft_len  = 0;
                 s.blk1_steps = 0;
-                s.ema_al     = 0.7f * s.ema_al + 0.3f * (float)n_commit;
+                s.ema_al     = 0.8f * s.ema_al + 0.2f * (float)n_commit;
 
                 bool stopped = false;
                 bool forced_close_draft = false;
@@ -8326,6 +8422,7 @@ void Engine::run_profile(int prefill_len) {
             fprintf(stderr, ")\n");
         };
         if (cfg_.max_slots >= 4) profile_batch_pure(4);
+        if (cfg_.max_slots >= 6) profile_batch_pure(6);
         if (cfg_.max_slots >= 8) profile_batch_pure(8);
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));
@@ -8456,6 +8553,7 @@ void Engine::run_profile(int prefill_len) {
                 Bp, Bp * 8, bv8g, Bp * 8, bv8s, bv8s - bv8g, bdf8, Bp, bcom);
         };
         if (cfg_.max_slots >= 4) profile_batch_spec(4);
+        if (cfg_.max_slots >= 6) profile_batch_spec(6);
         if (cfg_.max_slots >= 8) profile_batch_spec(8);
 
         CUDA_CHECK(cudaEventDestroy(e0));

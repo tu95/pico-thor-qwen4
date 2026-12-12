@@ -3263,8 +3263,9 @@ static inline void launch_moe_nosmem_gu_dn(const MoeWeights& w, MoeWorkspace& ws
         }();
         // With 256 experts top-8, avg cnt/expert at T=16..64 is only 1.1..2.3 (>99% have cnt <= 8!).
         // MT=1 uses 2-stage ping-pong Gate/Up + fused single-X load + 4x parallel Down v8 loads + 2x higher occupancy!
-        if (force_mt == 1 || (force_mt == 0 && T <= 32))      launch_pair.template operator()<1>();
-        else if (force_mt == 2 || (force_mt == 0 && T <= 64)) launch_pair.template operator()<2>();
+        // Empirically verified on Thor sm_110a: MT=1 beats MT=2 across ALL T <= 64 (-5.6ms @ T=36, -7.5ms @ T=48)!
+        if (force_mt == 1 || (force_mt == 0 && T <= 64))      launch_pair.template operator()<1>();
+        else if (force_mt == 2)                                launch_pair.template operator()<2>();
         else                                                   launch_pair.template operator()<4>();
         return;
     }

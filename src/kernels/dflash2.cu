@@ -62,6 +62,66 @@ __global__ void k_df_ctx_kv_store(const __nv_bfloat16* __restrict__ k_in,    // 
     v_dst[d] = rv[d];
 }
 
+struct DfCtxStoreDesc {
+    __nv_bfloat16* k_ring[kMaxSlots];
+    __nv_bfloat16* v_ring[kMaxSlots];
+    int            pos_start[kMaxSlots];
+    int            tok_off[kMaxSlots];
+    int            n_tok[kMaxSlots];
+    int            B;
+};
+
+__global__ void k_df_ctx_kv_store_batch(const __nv_bfloat16* __restrict__ k_in,    // [total_tok, 2, 128]
+                                        const __nv_bfloat16* __restrict__ v_in,    // [total_tok, 2, 128]
+                                        const __nv_bfloat16* __restrict__ w_knorm, // [128] plain w!
+                                        DfCtxStoreDesc desc) {
+    const int gt = blockIdx.x;
+    const int h  = blockIdx.y; // 0..1
+    const int d  = threadIdx.x; // 0..127
+
+    int slot = -1;
+    int lt   = 0;
+    for (int i = 0; i < desc.B; ++i) {
+        if (gt >= desc.tok_off[i] && gt < desc.tok_off[i] + desc.n_tok[i]) {
+            slot = i;
+            lt   = gt - desc.tok_off[i];
+            break;
+        }
+    }
+    if (slot < 0) return;
+
+    const int pos  = desc.pos_start[slot] + lt;
+    const int rpos = pos % kDfRingCap;
+
+    const __nv_bfloat16* rk = k_in + ((size_t)gt * kDfKVHeads + h) * 128;
+    const __nv_bfloat16* rv = v_in + ((size_t)gt * kDfKVHeads + h) * 128;
+
+    float kv = bf16_to_f32(rk[d]);
+    __shared__ float sm_k[128], sm_red[4];
+    float ss = warp_reduce_sum(kv * kv);
+    int lane = d & 31, wid = d >> 5;
+    if (lane == 0) sm_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 4) ? sm_red[lane] : 0.0f;
+        s = warp_reduce_sum(s);
+        if (lane == 0) sm_red[0] = rsqrtf(s / 128.0f + kRmsEps);
+    }
+    __syncthreads();
+    sm_k[d] = kv * sm_red[0] * bf16_to_f32(__ldg(w_knorm + d));
+    __syncthreads();
+
+    __nv_bfloat16* k_dst = desc.k_ring[slot] + ((size_t)rpos * kDfKVHeads + h) * 128;
+    __nv_bfloat16* v_dst = desc.v_ring[slot] + ((size_t)rpos * kDfKVHeads + h) * 128;
+    if (d < 64) {
+        float x0 = sm_k[d], x1 = sm_k[d + 64];
+        apply_rope128_pair(x0, x1, pos, d);
+        k_dst[d]      = f32_to_bf16(x0);
+        k_dst[d + 64] = f32_to_bf16(x1);
+    }
+    v_dst[d] = rv[d];
+}
+
 __global__ void k_df_qk_norm_rope(__nv_bfloat16* __restrict__ q_buf,         // [8, 16, 128]
                                   __nv_bfloat16* __restrict__ k_buf,         // [8, 2, 128]
                                   const __nv_bfloat16* __restrict__ w_qnorm, // [128] plain w
@@ -1259,52 +1319,63 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
     __nv_bfloat16* packed_aux = aux_concat_base + (size_t)kMaxVerifyToks * kAuxRowElems;
     int off_tok[kMaxSlots] = {};
     int total_tok = 0;
+    // Contiguous fast path (e.g. BLK1 when all active slots have n=1 & bidx[i]=i): ZERO D2D copies!
+    bool contiguous_direct = (!h_commit_paths && verify_blk == 1);
     for (int i = 0; i < B; ++i) {
         off_tok[i] = total_tok;
         const int n = h_n_toks[i];
-        if (n > 0) {
+        if (n != 1 || h_bidx[i] != i) contiguous_direct = false;
+        if (n > 0) total_tok += n;
+    }
+    if (total_tok <= 0) return;
+
+    const __nv_bfloat16* src_aux = aux_concat_base;
+    if (!contiguous_direct) {
+        for (int i = 0; i < B; ++i) {
+            const int n = h_n_toks[i];
+            if (n <= 0) continue;
             if (h_commit_paths) {
                 for (int k = 0; k < n; ++k) {
                     const int src_row = h_bidx[i] * verify_blk + (int)h_commit_paths[i][k];
                     CUDA_CHECK(cudaMemcpyAsync(
-                        packed_aux + (size_t)(total_tok + k) * kAuxRowElems,
+                        packed_aux + (size_t)(off_tok[i] + k) * kAuxRowElems,
                         aux_concat_base + (size_t)src_row * kAuxRowElems,
                         kAuxRowElems * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToDevice, stream));
                 }
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(
-                    packed_aux + (size_t)total_tok * kAuxRowElems,
+                    packed_aux + (size_t)off_tok[i] * kAuxRowElems,
                     aux_concat_base + (size_t)h_bidx[i] * verify_blk * kAuxRowElems,
                     (size_t)n * kAuxRowElems * sizeof(__nv_bfloat16),
                     cudaMemcpyDeviceToDevice, stream));
             }
-            total_tok += n;
         }
+        src_aux = packed_aux;
     }
-    if (total_tok <= 0) return;
 
-    // 1 SINGLE df.fc (42 MiB) + hidden_norm + 5x (k_proj + v_proj) across ALL B slots!
-    dense_linear(cublas, df.fc, packed_aux, ws.ctx_proj, total_tok, fp8_scratch, stream, false);
+    // 1 SINGLE df.fc (21 MiB FP8) + hidden_norm + 5x fused (k_proj+v_proj + batched kv_store) across ALL B slots!
+    dense_linear(cublas, df.fc, src_aux, ws.ctx_proj, total_tok, fp8_scratch, stream, false);
     rmsnorm_plain_bf16(ws.ctx_proj, df.hidden_norm, ws.ctx_proj, total_tok, kHidden, stream);
 
     const size_t layer_stride = (size_t)kDfRingCap * kDfKVHeads * kDfHeadDim;
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
-        dense_linear(cublas, dl.k_proj, ws.ctx_proj, ws.ctx_k, total_tok, fp8_scratch, stream, false);
-        dense_linear(cublas, dl.v_proj, ws.ctx_proj, ws.ctx_v, total_tok, fp8_scratch, stream, false);
-        for (int i = 0; i < B; ++i) {
-            const int n = h_n_toks[i];
-            if (n <= 0) continue;
-            dim3 g(n, kDfKVHeads);
-            k_df_ctx_kv_store<<<g, 128, 0, stream>>>(
-                ws.ctx_k + (size_t)off_tok[i] * kDfKVDim,
-                ws.ctx_v + (size_t)off_tok[i] * kDfKVDim,
-                dl.k_norm,
-                rings[i]->k_ring + (size_t)l * layer_stride,
-                rings[i]->v_ring + (size_t)l * layer_stride,
-                h_pos_starts[i]);
+        if (!dense_linear_2way_smallm(dl.k_proj, ws.ctx_k, dl.v_proj, ws.ctx_v, ws.ctx_proj, total_tok, stream)) {
+            dense_linear(cublas, dl.k_proj, ws.ctx_proj, ws.ctx_k, total_tok, fp8_scratch, stream, false);
+            dense_linear(cublas, dl.v_proj, ws.ctx_proj, ws.ctx_v, total_tok, fp8_scratch, stream, false);
         }
+        DfCtxStoreDesc desc{};
+        desc.B = B;
+        for (int i = 0; i < B; ++i) {
+            desc.k_ring[i]    = rings[i]->k_ring + (size_t)l * layer_stride;
+            desc.v_ring[i]    = rings[i]->v_ring + (size_t)l * layer_stride;
+            desc.pos_start[i] = h_pos_starts[i];
+            desc.tok_off[i]   = off_tok[i];
+            desc.n_tok[i]     = h_n_toks[i];
+        }
+        dim3 g(total_tok, kDfKVHeads);
+        k_df_ctx_kv_store_batch<<<g, 128, 0, stream>>>(ws.ctx_k, ws.ctx_v, dl.k_norm, desc);
     }
     for (int i = 0; i < B; ++i) {
         rings[i]->ctx_len = h_pos_starts[i] + h_n_toks[i];
