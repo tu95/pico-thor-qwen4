@@ -523,60 +523,40 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
 
         if (running.empty()) continue;
 
-        // 3) Fair SRPT Prefill: finish tiny remaining prefills (<=512 tok, e.g. cache hits!) immediately,
-        //    then advance ONE chunk of the prefill with the SHORTEST remaining tokens (no HoL starvation)!
-        bool has_dec = false;
+        // 3) Unified Variable-Length Packed Prefill + Decode (Pillar 2)
+        std::vector<pico::Engine::ActiveSession*> prefills, decs;
+        prefills.reserve(running.size());
+        decs.reserve(running.size());
         for (auto& j : running) {
-            if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) has_dec = true;
+            if (j->sess.phase == pico::Engine::ActiveSession::Phase::PREFILL)     prefills.push_back(&j->sess);
+            else if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) decs.push_back(&j->sess);
         }
-        bool did_big_prefill = false;
-        int big_pf_toks = 0;
-        RunningJob* srpt_job = nullptr;
-        int srpt_rem = INT32_MAX;
-        for (auto& j : running) {
-            if (j->sess.phase == pico::Engine::ActiveSession::Phase::PREFILL) {
-                int rem = (int)j->sess.prompt_ids.size() - j->sess.prefill_off;
-                if (rem <= 512) {
-                    eng.step_prefill_chunk(j->sess, /*allow_ple_prefetch=*/false, has_dec);
-                } else if (rem < srpt_rem) {
-                    srpt_rem = rem;
-                    srpt_job = j.get();
-                }
-            }
-        }
-        if (srpt_job) {
-            const int off_before = srpt_job->sess.prefill_off;
-            eng.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/true, has_dec);
-            big_pf_toks = std::max(0, srpt_job->sess.prefill_off - off_before);
-            did_big_prefill = true;
-        }
-
+        const bool had_decs = !decs.empty();
+        const int pf_toks = eng.step_mixed_batch(prefills, decs);
         reap_done();
 
-        // 4) Run batched decode steps across ALL active DECODE slots (B = 1..max_slots).
-        //    Scale decode steps with actual concurrent prefill chunk size to preserve smooth streaming ITL.
+        // 4) Optional extra pure-decode smoothing ticks after large mixed prefill chunks (>= 1536 tok)
+        static const int mixed_extra_dec = []() {
+            const char* e = std::getenv("PICO_MIXED_EXTRA_DEC");
+            return (e && e[0]) ? std::max(0, std::atoi(e)) : 1;
+        }();
         static const int conc_dec_override = []() {
             const char* e = std::getenv("PICO_CONC_DEC_STEPS");
-            return (e && e[0]) ? std::max(1, std::atoi(e)) : 0;
+            return (e && e[0]) ? std::max(0, std::atoi(e)) : -1;
         }();
-        const int max_dec_steps = !did_big_prefill ? 1 :
-            (conc_dec_override > 0 ? conc_dec_override :
-             (big_pf_toks <= 2048 ? 3 :
-              big_pf_toks <= 4096 ? 4 :
-              big_pf_toks <= 6144 ? 5 : 6));
-        for (int ds = 0; ds < max_dec_steps; ++ds) {
-            if (ds > 0) {
-                poll_sockets_and_cancels(/*allow_block=*/false);
-            }
-            std::vector<pico::Engine::ActiveSession*> decs;
-            decs.reserve(running.size());
+        const int extra_dec_steps = (pf_toks < 1536 || !had_decs) ? 0
+            : (conc_dec_override >= 0 ? conc_dec_override : mixed_extra_dec);
+        for (int ds = 0; ds < extra_dec_steps; ++ds) {
+            poll_sockets_and_cancels(/*allow_block=*/false);
+            std::vector<pico::Engine::ActiveSession*> dlist;
+            dlist.reserve(running.size());
             for (auto& j : running) {
                 if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) {
-                    decs.push_back(&j->sess);
+                    dlist.push_back(&j->sess);
                 }
             }
-            if (decs.empty()) break;
-            eng.step_decode_batch(decs);
+            if (dlist.empty()) break;
+            eng.step_decode_batch(dlist);
             reap_done();
         }
     }
@@ -593,6 +573,7 @@ int main(int argc, char** argv) {
     bool test_parity  = false;
     bool test_batch4  = false;
     bool test_batch8  = false;
+    bool test_mixed   = false;
     bool do_bench     = false;
     bool do_profile   = false;
     int max_tokens    = 128;
@@ -633,6 +614,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-parity")  test_parity = true;
         else if (a == "--test-batch4")  test_batch4 = true;
         else if (a == "--test-batch8")  test_batch8 = true;
+        else if (a == "--test-mixed-agent") test_mixed = true;
         else if (a == "--profile")      do_profile = true;
         else if (a == "--bench")        do_bench = true;
         else if (a == "--max-tokens")   max_tokens = std::stoi(need("--max-tokens"));
@@ -682,6 +664,10 @@ int main(int argc, char** argv) {
 
     if (test_prefix) {
         return eng.run_prefix_cache_selftest() ? 0 : 2;
+    }
+
+    if (test_mixed) {
+        return eng.run_mixed_agent_selftest() ? 0 : 2;
     }
 
     if (test_parity) {

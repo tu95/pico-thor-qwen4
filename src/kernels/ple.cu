@@ -763,4 +763,96 @@ void ple_commit_batch_meta(const BatchStepMeta* d_meta,
         d_meta, gated_normed_base, verify_blk, 0);
 }
 
+void ple_forward_varlen(cublasHandle_t cublas,
+                        const PleLayerWeights& ple,
+                        const __nv_bfloat16* ple_emb,
+                        __nv_bfloat16* hyper,
+                        const BatchStepMeta* d_dec_meta,
+                        int B_dec, int blk_dec, bool dec_update_state,
+                        const PleVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_key,
+                        __nv_bfloat16* scratch_val,
+                        __nv_bfloat16* scratch_gated,
+                        __nv_bfloat16* dec_gnorm_out,
+                        __nv_bfloat16* pf_gnorm_out,
+                        __nv_bfloat16* fp8_scratch,
+                        int T_tot,
+                        cudaStream_t stream) {
+    if (T_tot <= 0) return;
+
+    // 1) Shared key_proj + value_proj across all packed tokens (1x weight read!)
+    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream)) {
+        Fp8QuantAct qx{};
+        if (T_tot >= 64 && ple.key_proj.dtype == DenseDType::FP8 && ple.value_proj.dtype == DenseDType::FP8 &&
+            dense_quantize_x_fp8(ple_emb, T_tot, kPleEmbedDim, fp8_scratch, qx, stream)) {
+            dense_linear_prequant_fp8(cublas, ple.key_proj,   qx, ple_emb, scratch_key, stream, false);
+            dense_linear_prequant_fp8(cublas, ple.value_proj, qx, ple_emb, scratch_val, stream, false);
+        } else {
+            dense_linear(cublas, ple.key_proj,   ple_emb, scratch_key, T_tot, fp8_scratch, stream, false);
+            dense_linear(cublas, ple.value_proj, ple_emb, scratch_val, T_tot, fp8_scratch, stream, false);
+        }
+    }
+
+    // 2) Decode prefix [0 .. T_dec) using dedicated dec_gnorm_out (preserved for verify commit!)
+    const int T_dec = B_dec * blk_dec;
+    if (B_dec > 0 && blk_dec > 0 && d_dec_meta != nullptr) {
+        if (blk_dec == 1) {
+            if (dec_update_state) {
+                k_ple_gate_conv_commit_t1<true, true><<<dim3(kHC, B_dec), 256, 0, stream>>>(
+                    scratch_key, scratch_val, hyper, ple.norm_key, ple.norm_query, ple.norm_conv,
+                    ple.conv1d, nullptr, d_dec_meta, nullptr);
+            } else {
+                k_ple_gate_conv_commit_t1<false, true><<<dim3(kHC, B_dec), 256, 0, stream>>>(
+                    scratch_key, scratch_val, hyper, ple.norm_key, ple.norm_query, ple.norm_conv,
+                    ple.conv1d, nullptr, d_dec_meta, dec_gnorm_out);
+            }
+        } else {
+            k_ple_gate_and_norm<<<T_dec * kHC, 256, 0, stream>>>(
+                scratch_key, scratch_val, hyper,
+                ple.norm_key, ple.norm_query, ple.norm_conv,
+                scratch_gated, dec_gnorm_out);
+            k_ple_dilated_conv_add_batch<<<dim3((kHCDim + 255) / 256, B_dec), 256, 0, stream>>>(
+                scratch_gated, dec_gnorm_out, ple.conv1d, d_dec_meta, hyper, blk_dec);
+            if (dec_update_state) {
+                k_ple_commit_state_batch<<<dim3((kHCDim + 255) / 256, B_dec), 256, 0, stream>>>(
+                    d_dec_meta, dec_gnorm_out, blk_dec, blk_dec);
+            }
+        }
+    }
+
+    // 3) Prefill slices [pf.tok_off .. pf.tok_off + pf.len): reuse scratch_gated sequentially on stream!
+    static const bool ple_v8 = []() {
+        const char* e = std::getenv("PICO_PLE_V8");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    for (int i = 0; i < n_pf; ++i) {
+        const PleVarlenPfItem& pf = pf_items[i];
+        if (pf.len <= 0) continue;
+        const __nv_bfloat16* sk = scratch_key + (size_t)pf.tok_off * kHCDim;
+        const __nv_bfloat16* sv = scratch_val + (size_t)pf.tok_off * kHidden;
+        __nv_bfloat16*       hy = hyper       + (size_t)pf.tok_off * kHCDim;
+        __nv_bfloat16*       gn = pf_gnorm_out + (size_t)pf.tok_off * kHCDim;
+        if (pf.len == 1) {
+            k_ple_gate_conv_commit_t1<true, false><<<dim3(kHC, 1), 256, 0, stream>>>(
+                sk, sv, hy, ple.norm_key, ple.norm_query, ple.norm_conv,
+                ple.conv1d, pf.conv_state, nullptr, nullptr);
+        } else if (ple_v8 && pf.len >= 64) {
+            float* gate_sig_buf = reinterpret_cast<float*>(scratch_gated);
+            k_ple_gate_and_norm_v8<<<pf.len, 128, 0, stream>>>(
+                sk, sv, hy, ple.norm_key, ple.norm_query, ple.norm_conv,
+                gate_sig_buf, gn);
+            k_ple_dilated_conv_add_v8<<<dim3(kHC, (pf.len + 63) / 64), 128, 0, stream>>>(
+                gate_sig_buf, sv, gn, ple.conv1d, pf.conv_state, hy, pf.len);
+            ple_commit_state(pf.conv_state, gn, pf.len, stream);
+        } else {
+            k_ple_gate_and_norm<<<pf.len * kHC, 256, 0, stream>>>(
+                sk, sv, hy, ple.norm_key, ple.norm_query, ple.norm_conv,
+                scratch_gated, gn);
+            k_ple_dilated_conv_add<<<(kHCDim + 255) / 256, 256, 0, stream>>>(
+                scratch_gated, gn, ple.conv1d, pf.conv_state, hy, pf.len);
+            ple_commit_state(pf.conv_state, gn, pf.len, stream);
+        }
+    }
+}
+
 } // namespace pico

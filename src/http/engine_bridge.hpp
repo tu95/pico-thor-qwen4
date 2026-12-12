@@ -211,6 +211,8 @@ public:
     virtual EngineInfo info() const = 0;
     virtual bool is_alive() const = 0;
     virtual void submit(GenRequest req, std::shared_ptr<GenStream> stream) = 0;
+    virtual void begin_prep() {}
+    virtual void end_prep() {}
     virtual void flush_cache() = 0;
     virtual EngineTelemetry telemetry() const = 0;
     virtual void set_token_class_table(const pico::TokenClassTable*) {}

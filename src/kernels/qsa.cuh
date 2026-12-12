@@ -197,4 +197,41 @@ void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
 // 256-bit v8 Score + 12-bit 2-pass SMEM-compact Top-512 vs 5-pass 8-bit reference (incl. overflow tie stress!).
 bool qsa_test_long_idx_compare(cudaStream_t stream);
 
+// Variable-length packed mixed decode+prefill QSA forward:
+//   - Shares 1 q/k/v/iqk projection + 1 o_proj across T_tot tokens!
+//   - Phase A: ALL decode + prefill prep + indexer Top-512 (writes only cache & topk, zero alias with attn!)
+//   - Phase B: ALL decode + prefill attention (writes scratch_attn_out after k/v/iqk are 100% dead!)
+struct QsaVarlenPfItem {
+    int            tok_off      = 0;
+    int            len          = 0;
+    int            pos_start    = 0;
+    QsaLayerCache  cache        = {};
+    const int32_t* d_mrope_pos3 = nullptr;
+    int            mrope_stride = 0;
+    int            rope_delta   = 0;
+};
+void qsa_forward_varlen(cublasHandle_t cublas,
+                        const QsaWeights& w,
+                        const __nv_bfloat16* x_in,             // [T_tot, 2048]
+                        __nv_bfloat16* out,                    // [T_tot, 2048]
+                        const BatchStepMeta* d_dec_meta,       // non-null if B_dec > 0
+                        int qsa_layer_idx,
+                        int B_dec, int blk_dec, bool dec_is_verify, bool dec_is_tree,
+                        const QsaVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_qgate,          // [T_tot, 8192]
+                        __nv_bfloat16* scratch_k,              // [T_tot, 512]
+                        __nv_bfloat16* scratch_v,              // [T_tot, 512]
+                        __nv_bfloat16* scratch_iqk,            // [T_tot, 640]
+                        __nv_bfloat16* scratch_attn_out,       // [T_tot, 4096]
+                        void*          scratch_idx_buf,        // ws_shared_big_
+                        size_t         scratch_idx_bytes,
+                        int32_t*       scratch_topk_groups,    // [T_tot, 512]
+                        float*         scratch_split_o,
+                        float*         scratch_split_ml,
+                        __nv_bfloat16* fp8_scratch,
+                        int T_tot,
+                        cudaStream_t stream,
+                        const float** out_deferred_scale = nullptr,
+                        bool in_precomputed_amax = false);
+
 } // namespace pico

@@ -21345,4 +21345,389 @@ bool qsa_test_long_idx_compare(cudaStream_t stream) {
     return ok;
 }
 
+__global__ void k_qsa_apply_row_scale_slice(__nv_bfloat16* __restrict__ mat,
+                                            const float* __restrict__ row_scale,
+                                            int rows, int cols) {
+    const int r = (int)blockIdx.y;
+    const int c = ((int)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (r >= rows || c >= cols) return;
+    uint4* mp = reinterpret_cast<uint4*>(mat + (size_t)r * cols + c);
+    uint4 mv = *mp;
+    const float4 s0 = __ldg(reinterpret_cast<const float4*>(row_scale + c + 0));
+    const float4 s1 = __ldg(reinterpret_cast<const float4*>(row_scale + c + 4));
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&mv);
+    float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+    float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+    p[0] = __floats2bfloat162_rn(f0.x * s0.x, f0.y * s0.y);
+    p[1] = __floats2bfloat162_rn(f1.x * s0.z, f1.y * s0.w);
+    p[2] = __floats2bfloat162_rn(f2.x * s1.x, f2.y * s1.y);
+    p[3] = __floats2bfloat162_rn(f3.x * s1.z, f3.y * s1.w);
+    *mp = mv;
+}
+
+// Unpack [K(512) | V(512) | IQK(640)] from merged_kviqk_out (stride 1664) for small/decode slices!
+// Grid = (n_rows), Block = 256 (each thread copies up to 8 BF16 across 1664 cols = 208 uint4s -> 1 iter!)
+__global__ void k_qsa_unpack_merged_kviqk_slice(const __nv_bfloat16* __restrict__ merged,
+                                                __nv_bfloat16* __restrict__ dst_k,
+                                                __nv_bfloat16* __restrict__ dst_v,
+                                                __nv_bfloat16* __restrict__ dst_iqk,
+                                                int n_rows) {
+    constexpr int kMergedN = kQsaKVDim + kQsaKVDim + kIdxProjDim; // 1664 = 208 uint4s
+    const int r = (int)blockIdx.x;
+    const int tx = (int)threadIdx.x;
+    if (r >= n_rows || tx >= 208) return;
+    const uint4 v = reinterpret_cast<const uint4*>(merged + (size_t)r * kMergedN)[tx];
+    if (tx < 64) {
+        reinterpret_cast<uint4*>(dst_k + (size_t)r * kQsaKVDim)[tx] = v;
+    } else if (tx < 128) {
+        reinterpret_cast<uint4*>(dst_v + (size_t)r * kQsaKVDim)[tx - 64] = v;
+    } else {
+        reinterpret_cast<uint4*>(dst_iqk + (size_t)r * kIdxProjDim)[tx - 128] = v;
+    }
+}
+
+void qsa_forward_varlen(cublasHandle_t cublas,
+                        const QsaWeights& w,
+                        const __nv_bfloat16* x_in,
+                        __nv_bfloat16* out,
+                        const BatchStepMeta* d_dec_meta,
+                        int qsa_layer_idx,
+                        int B_dec, int blk_dec, bool dec_is_verify, bool dec_is_tree,
+                        const QsaVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_qgate,
+                        __nv_bfloat16* scratch_k,
+                        __nv_bfloat16* scratch_v,
+                        __nv_bfloat16* scratch_iqk,
+                        __nv_bfloat16* scratch_attn_out,
+                        void*          scratch_idx_buf,
+                        size_t         scratch_idx_bytes,
+                        int32_t*       scratch_topk_groups,
+                        float*         scratch_split_o,
+                        float*         scratch_split_ml,
+                        __nv_bfloat16* fp8_scratch,
+                        int T_tot,
+                        cudaStream_t stream,
+                        const float** out_deferred_scale,
+                        bool in_precomputed_amax) {
+    if (out_deferred_scale) *out_deferred_scale = nullptr;
+    if (T_tot <= 0) return;
+    qsa_register_pdl();
+
+    const int T_dec = (B_dec > 0 && blk_dec > 0 && d_dec_meta != nullptr) ? (B_dec * blk_dec) : 0;
+
+    static const bool qsa_prep_v8 = []() {
+        const char* e = std::getenv("PICO_QSA_PREP_V8");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    static const bool qsa_merge_kviqk = []() {
+        const char* e = std::getenv("PICO_QSA_MERGE_KVIQK");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    static const int dec_idx_v2 = []() {
+        const char* e = std::getenv("PICO_QSA_DEC_IDX_V2");
+        return e ? std::atoi(e) : 1;
+    }();
+
+    // 1) Shared Q/K/V/IQK projections across ALL packed tokens (1x weight read!)
+    constexpr int kMergedKviqkN = kQsaKVDim + kQsaKVDim + kIdxProjDim; // 1664
+    const bool use_merged_kviqk = qsa_merge_kviqk && qsa_prep_v8 && (T_tot > 64) &&
+                                  (fp8_scratch != nullptr) &&
+                                  (w.k_proj.dtype == DenseDType::FP8) &&
+                                  (w.v_proj.dtype == DenseDType::FP8) &&
+                                  (w.idx_qk_proj.dtype == DenseDType::FP8) &&
+                                  ((136ull << 20) + (size_t)((T_tot + 15) & ~15) * kMergedKviqkN * 2 <= kFp8ScratchBytes);
+    __nv_bfloat16* merged_kviqk_out = nullptr;
+    bool q_need_sc = false, k_need_sc = false, v_need_sc = false, iqk_need_sc = false;
+    if (!dense_linear_4way_smallm(w.q_proj, scratch_qgate, w.k_proj, scratch_k,
+                                  w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
+                                  x_in, T_tot, stream)) {
+        if (use_merged_kviqk) {
+            const bool pad16_ws = (out_deferred_scale != nullptr);
+            q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
+            __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
+            merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
+            fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
+            const int T_pad16 = (T_tot + 15) & ~15;
+            if ((T_tot & 15) == 0 || pad16_ws) {
+                lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);
+            } else {
+                bf16_linear(cublas, w_cat, x_in, merged_kviqk_out, T_tot, kMergedKviqkN, kHidden, stream, false);
+            }
+        } else {
+            Fp8QuantAct qx{};
+            if (T_tot >= 64 && w.q_proj.dtype == DenseDType::FP8 && w.k_proj.dtype == DenseDType::FP8 &&
+                w.v_proj.dtype == DenseDType::FP8 && w.idx_qk_proj.dtype == DenseDType::FP8 &&
+                dense_quantize_x_fp8(x_in, T_tot, kHidden, fp8_scratch, qx, stream, in_precomputed_amax)) {
+                q_need_sc   = dense_linear_prequant_fp8(cublas, w.q_proj,      qx, x_in, scratch_qgate, stream, false, true);
+                k_need_sc   = dense_linear_prequant_fp8(cublas, w.k_proj,      qx, x_in, scratch_k,     stream, false, qsa_prep_v8);
+                v_need_sc   = dense_linear_prequant_fp8(cublas, w.v_proj,      qx, x_in, scratch_v,     stream, false, qsa_prep_v8);
+                iqk_need_sc = dense_linear_prequant_fp8(cublas, w.idx_qk_proj, qx, x_in, scratch_iqk,   stream, false, qsa_prep_v8);
+            } else {
+                q_need_sc   = dense_linear(cublas, w.q_proj,      x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, true);
+                k_need_sc   = dense_linear(cublas, w.k_proj,      x_in, scratch_k,     T_tot, fp8_scratch, stream, false, qsa_prep_v8);
+                v_need_sc   = dense_linear(cublas, w.v_proj,      x_in, scratch_v,     T_tot, fp8_scratch, stream, false, qsa_prep_v8);
+                iqk_need_sc = dense_linear(cublas, w.idx_qk_proj, x_in, scratch_iqk,   T_tot, fp8_scratch, stream, false, qsa_prep_v8);
+            }
+        }
+    }
+
+    auto apply_scale = [&](__nv_bfloat16* base, const float* sc, int row_off, int n_rows, int cols) {
+        if (!sc || n_rows <= 0) return;
+        dim3 g((cols / 8 + 255) / 256, n_rows);
+        k_qsa_apply_row_scale_slice<<<g, 256, 0, stream>>>(base + (size_t)row_off * cols, sc, n_rows, cols);
+    };
+
+    // ========================================================================
+    // PHASE A: ALL Prep + ALL Indexer Top-512 (ZERO writes to scratch_attn_out -> 100% alias-safe with k/v/iqk!)
+    // ========================================================================
+    const bool dec_use_tree = (T_dec > 0 && dec_is_tree && dec_is_verify && blk_dec >= 2 && blk_dec <= kMaxTreeNodes);
+    if (T_dec > 0) {
+        if (q_need_sc) apply_scale(scratch_qgate, w.q_proj.row_scale, 0, T_dec, kQsaQGateDim);
+        if (merged_kviqk_out) {
+            k_qsa_unpack_merged_kviqk_slice<<<T_dec, 256, 0, stream>>>(
+                merged_kviqk_out, scratch_k, scratch_v, scratch_iqk, T_dec);
+        } else {
+            if (k_need_sc)   apply_scale(scratch_k,   w.k_proj.row_scale,      0, T_dec, kQsaKVDim);
+            if (v_need_sc)   apply_scale(scratch_v,   w.v_proj.row_scale,      0, T_dec, kQsaKVDim);
+            if (iqk_need_sc) apply_scale(scratch_iqk, w.idx_qk_proj.row_scale, 0, T_dec, kIdxProjDim);
+        }
+
+        if (dec_use_tree) {
+            k_qsa_prep_tree_batch<<<dim3(blk_dec * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk_dec, B_dec), 256, 0, stream>>>(
+                scratch_qgate, scratch_k, scratch_v, scratch_iqk,
+                w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+                d_dec_meta, qsa_layer_idx, blk_dec);
+            if (blk_dec <= 8) {
+                k_qsa_idx_score_tree_mma_batch<4><<<dim3(56, B_dec), 128, 0, stream>>>(
+                    scratch_iqk, d_dec_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf), blk_dec);
+            } else {
+                k_qsa_idx_score_tree_mma_batch<8><<<dim3(56, B_dec), 128, 0, stream>>>(
+                    scratch_iqk, d_dec_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf), blk_dec);
+            }
+            k_qsa_idx_topk_tree_batch_v2<<<dim3(blk_dec, B_dec), 256, 0, stream>>>(
+                static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_dec_meta, blk_dec);
+        } else {
+            k_qsa_prep_fused_smallt_batch<<<dim3(blk_dec * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, B_dec), 256, 0, stream>>>(
+                scratch_qgate, scratch_k, scratch_v, scratch_iqk,
+                w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+                d_dec_meta, qsa_layer_idx, blk_dec, dec_is_verify);
+            if (blk_dec == 1) {
+                if (dec_idx_v2) {
+                    k_qsa_idx_score_t1_batch_v8<<<dim3(56, B_dec), 128, 0, stream>>>(
+                        scratch_iqk, d_dec_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf));
+                    k_qsa_idx_topk_smallt_batch_v2<<<dim3(1, B_dec), 256, 0, stream>>>(
+                        static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_dec_meta, 1);
+                } else {
+                    k_qsa_idx_score_t1_batch<<<dim3(56, B_dec), 128, 0, stream>>>(
+                        scratch_iqk, d_dec_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf));
+                    k_qsa_idx_topk_smallt_batch<<<dim3(1, B_dec), 256, 0, stream>>>(
+                        static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_dec_meta, 1);
+                }
+            } else {
+                k_qsa_idx_score_smallt_mma_batch<<<dim3(56, B_dec), 128, 0, stream>>>(
+                    scratch_iqk, d_dec_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf), blk_dec);
+                if (dec_idx_v2) {
+                    k_qsa_idx_topk_smallt_batch_v2<<<dim3(blk_dec, B_dec), 256, 0, stream>>>(
+                        static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_dec_meta, blk_dec);
+                } else {
+                    k_qsa_idx_topk_smallt_batch<<<dim3(blk_dec, B_dec), 256, 0, stream>>>(
+                        static_cast<const float*>(scratch_idx_buf), scratch_topk_groups, d_dec_meta, blk_dec);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < n_pf; ++i) {
+        const QsaVarlenPfItem& pf = pf_items[i];
+        if (pf.len <= 0) continue;
+        __nv_bfloat16* qg_p  = scratch_qgate + (size_t)pf.tok_off * kQsaQGateDim;
+        __nv_bfloat16* k_p   = scratch_k     + (size_t)pf.tok_off * kQsaKVDim;
+        __nv_bfloat16* v_p   = scratch_v     + (size_t)pf.tok_off * kQsaKVDim;
+        __nv_bfloat16* iqk_p = scratch_iqk   + (size_t)pf.tok_off * kIdxProjDim;
+        int32_t*       tk_p  = scratch_topk_groups + (size_t)pf.tok_off * kIdxTopBlocks;
+
+        const bool small_pf = (pf.len < 16);
+        if (small_pf) {
+            if (merged_kviqk_out) {
+                k_qsa_unpack_merged_kviqk_slice<<<pf.len, 256, 0, stream>>>(
+                    merged_kviqk_out + (size_t)pf.tok_off * kMergedKviqkN, k_p, v_p, iqk_p, pf.len);
+            } else if (iqk_need_sc) {
+                apply_scale(scratch_iqk, w.idx_qk_proj.row_scale, pf.tok_off, pf.len, kIdxProjDim);
+            }
+        }
+        if (pf.len <= 8 && !pf.d_mrope_pos3) {
+            if (q_need_sc) apply_scale(scratch_qgate, w.q_proj.row_scale, pf.tok_off, pf.len, kQsaQGateDim);
+            if (!merged_kviqk_out) {
+                if (k_need_sc) apply_scale(scratch_k, w.k_proj.row_scale, pf.tok_off, pf.len, kQsaKVDim);
+                if (v_need_sc) apply_scale(scratch_v, w.v_proj.row_scale, pf.tok_off, pf.len, kQsaKVDim);
+            }
+            k_qsa_prep_fused_smallt<<<pf.len * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 256, 0, stream>>>(
+                qg_p, k_p, v_p, iqk_p,
+                w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+                pf.cache, pf.pos_start, pf.len, /*is_verify=*/false, nullptr, pf.rope_delta, nullptr);
+        } else {
+            const __nv_bfloat16* k_src_p   = (!small_pf && merged_kviqk_out) ? (merged_kviqk_out + (size_t)pf.tok_off * kMergedKviqkN) : k_p;
+            const __nv_bfloat16* v_src_p   = (!small_pf && merged_kviqk_out) ? (k_src_p + kQsaKVDim) : v_p;
+            const int            kv_str_p  = (!small_pf && merged_kviqk_out) ? kMergedKviqkN : kQsaKVDim;
+            const __nv_bfloat16* iqk_src_p = (!small_pf && merged_kviqk_out) ? (k_src_p + 2 * kQsaKVDim) : nullptr;
+            const int            iqk_str_p = (!small_pf && merged_kviqk_out) ? kMergedKviqkN : kIdxProjDim;
+            const bool           iqk_sc_p  = (!small_pf && !merged_kviqk_out && iqk_need_sc);
+
+            if (qsa_prep_v8) {
+                k_qsa_q_norm_rope_v8<<<pf.len, 256, 0, stream>>>(
+                    qg_p, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pf.pos_start, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr);
+                k_qsa_kv_norm_rope_store_v8<<<(pf.len + 7) / 8, 256, 0, stream>>>(
+                    k_src_p, v_src_p, w.k_norm, pf.cache, pf.pos_start, pf.len, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr,
+                    (!merged_kviqk_out && k_need_sc) ? w.k_proj.row_scale : nullptr,
+                    (!merged_kviqk_out && v_need_sc) ? w.v_proj.row_scale : nullptr,
+                    kv_str_p);
+                k_qsa_idx_q_norm_rope_v8<<<(pf.len + 7) / 8, 256, 0, stream>>>(
+                    iqk_p, w.idx_q_norm, pf.pos_start, pf.len, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr,
+                    iqk_sc_p ? w.idx_qk_proj.row_scale : nullptr,
+                    iqk_src_p, iqk_str_p);
+            } else {
+                k_qsa_q_norm_rope<<<dim3(pf.len, kQsaQHeads), 256, 0, stream>>>(
+                    qg_p, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pf.pos_start, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr);
+                k_qsa_kv_norm_rope_store<<<dim3(pf.len, kQsaKVHeads), 256, 0, stream>>>(
+                    k_p, v_p, w.k_norm, pf.cache, pf.pos_start, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr);
+                k_qsa_idx_q_norm_rope<<<dim3(pf.len, kIdxQHeads), 128, 0, stream>>>(
+                    iqk_p, w.idx_q_norm, pf.pos_start, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr);
+            }
+            if (!small_pf) {
+                const int tail_len = pf.pos_start & 3;
+                const int n_grp    = (tail_len + pf.len) >> 2;
+                const int new_tail = (tail_len + pf.len) & 3;
+                const __nv_bfloat16* ik_src_p = iqk_src_p ? iqk_src_p : iqk_p;
+                if (n_grp > 0) {
+                    if (qsa_prep_v8) {
+                        k_qsa_idx_k_compress_prefill_v8<<<(n_grp + 31) / 32, 256, 0, stream>>>(
+                            ik_src_p, w.idx_k_norm, pf.cache, pf.pos_start, tail_len, n_grp,
+                            pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta,
+                            iqk_sc_p ? (w.idx_qk_proj.row_scale + 512) : nullptr, iqk_str_p);
+                    } else {
+                        k_qsa_idx_k_compress_prefill<<<n_grp, 128, 0, stream>>>(
+                            iqk_p, w.idx_k_norm, pf.cache, pf.pos_start, tail_len,
+                            pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta);
+                    }
+                }
+                if (new_tail > 0) {
+                    k_qsa_idx_k_save_tail<<<1, 128, 0, stream>>>(
+                        ik_src_p, pf.cache, pf.len, new_tail,
+                        iqk_sc_p ? (w.idx_qk_proj.row_scale + 512) : nullptr, iqk_str_p);
+                }
+            } else {
+                k_qsa_idx_k_compress<<<1, 128, 0, stream>>>(
+                    iqk_p, w.idx_k_norm, pf.cache, pf.pos_start, pf.len, /*is_verify=*/false, nullptr,
+                    pf.d_mrope_pos3, pf.mrope_stride, pf.rope_delta, nullptr);
+            }
+        }
+        run_qsa_indexer_topk(cublas, iqk_p, pf.cache.idx_k_comp,
+                             scratch_idx_buf, scratch_idx_bytes,
+                             tk_p, pf.pos_start, pf.len, stream, nullptr, false, pf.cache.max_ctx >> 2);
+    }
+
+    // ========================================================================
+    // PHASE B: ALL Attention (k/v/iqk are 100% dead -> scratch_attn_out writes are 100% safe!)
+    // ========================================================================
+    if (T_dec > 0) {
+        if (dec_use_tree) {
+            constexpr int kTreeBuildSmem = kTreeUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
+            constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+            static bool tree_attr_set = false;
+            if (!tree_attr_set) {
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+                tree_attr_set = true;
+            }
+            k_qsa_build_union_tree_batch<<<B_dec, 512, kTreeBuildSmem, stream>>>(
+                scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_dec_meta, blk_dec);
+            const int n_qblk = (blk_dec + 7) / 8;
+            k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, B_dec), 256, kAttnSmem, stream>>>(
+                scratch_qgate, d_dec_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
+                scratch_split_o, scratch_split_ml, blk_dec);
+            k_qsa_attn_split2<<<T_dec * kQsaQHeads, 256, 0, stream>>>(
+                scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+        } else if (blk_dec == 1) {
+            static const int use_2w = []() { const char* e = std::getenv("PICO_QSA_2W"); return e ? std::atoi(e) : 1; }();
+            static const int use_t32 = []() { const char* e = std::getenv("PICO_QSA_T32"); return e ? std::atoi(e) : 0; }();
+            static const int b_splits = []() { const char* e = std::getenv("PICO_QSA_BSPLITS"); return e ? std::atoi(e) : 7; }();
+            if (B_dec >= 2 && b_splits == 7 && (use_t32 || use_2w)) {
+                if (use_t32) {
+                    k_qsa_attn_t1_4w32_split1_batch<7><<<dim3(7, kQsaKVHeads, B_dec), 128, 0, stream>>>(
+                        scratch_qgate, d_dec_meta, qsa_layer_idx, scratch_topk_groups, scratch_split_o, scratch_split_ml);
+                } else {
+                    k_qsa_attn_t1_2w_split1_batch<7><<<dim3(7, kQsaKVHeads, B_dec), 128, 0, stream>>>(
+                        scratch_qgate, d_dec_meta, qsa_layer_idx, scratch_topk_groups, scratch_split_o, scratch_split_ml);
+                }
+                k_qsa_attn_split2<7><<<B_dec * kQsaQHeads, 256, 0, stream>>>(
+                    scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+            } else {
+                if (use_t32) {
+                    k_qsa_attn_t1_4w32_split1_batch<kQsaSplitsT1><<<dim3(kQsaSplitsT1, kQsaKVHeads, B_dec), 128, 0, stream>>>(
+                        scratch_qgate, d_dec_meta, qsa_layer_idx, scratch_topk_groups, scratch_split_o, scratch_split_ml);
+                } else if (use_2w) {
+                    k_qsa_attn_t1_2w_split1_batch<kQsaSplitsT1><<<dim3(kQsaSplitsT1, kQsaKVHeads, B_dec), 128, 0, stream>>>(
+                        scratch_qgate, d_dec_meta, qsa_layer_idx, scratch_topk_groups, scratch_split_o, scratch_split_ml);
+                } else {
+                    k_qsa_attn_t1_mma_split1_batch<kQsaSplitsT1><<<dim3(kQsaSplitsT1, kQsaKVHeads, B_dec), 128, 0, stream>>>(
+                        scratch_qgate, d_dec_meta, qsa_layer_idx, scratch_topk_groups, scratch_split_o, scratch_split_ml);
+                }
+                k_qsa_attn_split2<kQsaSplitsT1><<<B_dec * kQsaQHeads, 256, 0, stream>>>(
+                    scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+            }
+        } else {
+            constexpr int kBuildSmem = kSmallUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
+            constexpr int kAttnSmem  = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
+            static bool batch_attr_set = false;
+            if (!batch_attr_set) {
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+                batch_attr_set = true;
+            }
+            k_qsa_build_union_smallt_batch<<<B_dec, 512, kBuildSmem, stream>>>(
+                scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_dec_meta, blk_dec);
+            k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, B_dec), 256, kAttnSmem, stream>>>(
+                scratch_qgate, d_dec_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
+                scratch_split_o, scratch_split_ml, blk_dec);
+            k_qsa_attn_split2<<<T_dec * kQsaQHeads, 256, 0, stream>>>(
+                scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+        }
+    }
+
+    for (int i = 0; i < n_pf; ++i) {
+        const QsaVarlenPfItem& pf = pf_items[i];
+        if (pf.len <= 0) continue;
+        const __nv_bfloat16* qg_p   = scratch_qgate       + (size_t)pf.tok_off * kQsaQGateDim;
+        const int32_t*       tk_p   = scratch_topk_groups + (size_t)pf.tok_off * kIdxTopBlocks;
+        __nv_bfloat16*       attn_p = scratch_attn_out    + (size_t)pf.tok_off * kQsaQDim;
+
+        if (pf.len <= 8) {
+            run_qsa_smallt_attn(qg_p, pf.cache, tk_p, scratch_idx_buf,
+                                scratch_split_o, scratch_split_ml, attn_p,
+                                pf.pos_start, pf.len, stream, nullptr);
+        } else if (pf.len >= 32 && (((pf.pos_start + pf.len) >> 2) <= kIdxTopBlocks) && scratch_idx_buf != nullptr) {
+            run_qsa_dense_tcgen05(cublas, qg_p, pf.cache, scratch_idx_buf, attn_p, pf.pos_start, pf.len, stream);
+        } else if (pf.len >= 32 && pf.cache.kv_dtype == KvDType::FP8 && scratch_idx_buf != nullptr) {
+            run_qsa_sparse_union128(qg_p, pf.cache, tk_p, scratch_idx_buf, scratch_idx_bytes, attn_p,
+                                    pf.pos_start, pf.len, stream, nullptr);
+        } else {
+            k_qsa_attn_gqa8_mma<<<dim3(pf.len, kQsaKVHeads), 128, 0, stream>>>(
+                qg_p, pf.cache, tk_p, attn_p, pf.pos_start, 0);
+        }
+    }
+
+    // 3) Shared output projection across ALL T_tot tokens (1x weight read!)
+    const bool want_skip_sc = (out_deferred_scale != nullptr);
+    const bool need_out_sc = dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false, want_skip_sc, false, want_skip_sc);
+    if (out_deferred_scale) *out_deferred_scale = need_out_sc ? w.o_proj.row_scale : nullptr;
+}
+
 } // namespace pico

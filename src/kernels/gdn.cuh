@@ -141,4 +141,37 @@ void gdn_test_wy16_tree(const __nv_bfloat16* qkv_raw,
                         int N,
                         cudaStream_t stream);
 
+// Variable-length packed mixed decode+prefill GDN forward:
+//   - Shares 1 in_proj_qkv + 1 in_proj_z + 1 in_proj_a/b + 1 out_proj across T_tot tokens!
+//   - Decode prefix [0 .. B_dec * blk_dec) uses batch_meta kernels (T1-v8 / WY-8 / Tree-WY-16).
+//   - Each prefill item runs Chunk-64 WY (len>=64) or recurrence (len<64) on its own slot state.
+struct GdnVarlenPfItem {
+    int            tok_off    = 0;
+    int            len        = 0;
+    float*         S_state    = nullptr; // [32, 128, 128]
+    __nv_bfloat16* conv_state = nullptr; // [3, 8192]
+};
+void gdn_forward_varlen(cublasHandle_t cublas,
+                        const GdnWeights& w,
+                        const __nv_bfloat16* x_in,             // [T_tot, 2048]
+                        __nv_bfloat16* out,                    // [T_tot, 2048]
+                        const BatchStepMeta* d_dec_meta,       // non-null if B_dec > 0
+                        int gdn_layer_idx,
+                        int B_dec, int blk_dec, bool dec_update_state,
+                        const GdnVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_qkv_raw,        // [T_tot, 8192]
+                        __nv_bfloat16* scratch_qkv_act,        // [>= max(T_dec, 64), 8192]
+                        __nv_bfloat16* scratch_z,              // [T_tot, 4096]
+                        float*         scratch_a,              // [T_tot, 32]
+                        float*         scratch_b,              // [T_tot, 32]
+                        __nv_bfloat16* scratch_out_v,          // [>= 2048, 4096]
+                        __nv_bfloat16* fp8_scratch,
+                        void*          chunk_scratch,          // ws_shared_big_
+                        int T_tot,
+                        cudaStream_t stream,
+                        const float** out_deferred_scale = nullptr,
+                        const float** out_deferred_tok_scale = nullptr,
+                        bool in_precomputed_amax = false,
+                        float* scratch_out_tok_sc = nullptr);
+
 } // namespace pico

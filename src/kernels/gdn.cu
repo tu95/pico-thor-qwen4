@@ -9015,7 +9015,8 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
                            uint8_t* out_v_fp8 = nullptr,       // [T_pad, 4096] optional L2-hot per-token FP8 output!
                            float* out_v_tok_sc = nullptr,      // [T] optional per-token FP8 scale!
                            int qkv_stride = kGdnQKVDim,
-                           int z_stride = kGdnVDim) {
+                           int z_stride = kGdnVDim,
+                           unsigned int* d_tok_amax_scratch = nullptr) {
     static const int gdn_opt_mask = []() {
         const char* e = std::getenv("PICO_GDN_OPT_MASK");
         // Wave-9A: enable macro_chunks=8 (bit10=1024, -22ms/8K!) + prep_v4 + load-balanced fused WU + intra_unpack!
@@ -9170,7 +9171,9 @@ void run_gdn_chunk64_tiled(cublasHandle_t cublas,
     const bool use_qfp8_v2 = gdn_qfp8_v2 && (out_v_fp8 != nullptr && out_v_tok_sc != nullptr && z_buf != nullptr && w_norm != nullptr);
     unsigned int* d_tok_amax_all = nullptr;
     if (use_qfp8_v2) {
-        d_tok_amax_all = reinterpret_cast<unsigned int*>(out_v_tok_sc + ((T + 63) & ~63));
+        d_tok_amax_all = d_tok_amax_scratch
+            ? d_tok_amax_scratch
+            : reinterpret_cast<unsigned int*>(out_v_tok_sc + ((T + 63) & ~63));
         CUDA_CHECK(cudaMemsetAsync(d_tok_amax_all, 0, (size_t)T * sizeof(unsigned int), stream));
     }
     (void)gdn_hot_bytes;
@@ -12035,6 +12038,252 @@ void gdn_test_wy16_tree(const __nv_bfloat16* qkv_raw,
         qkv_act_tmp, g_buf, beta_buf, d_meta, 0, wy16_base, N);
     k_gdn_wy16_apply_f32_v8_tree_batch<<<dim3(kGdnVHeads, 8, 1), 128, 0, stream>>>(
         d_meta, 0, wy16_base, out_tree, N);
+}
+
+// Tiny in-place column-scale helper for small/decode slices when shared T_tot projection deferred row_scale
+__global__ void k_gdn_apply_row_scale_slice(__nv_bfloat16* __restrict__ mat,
+                                            const float* __restrict__ row_scale,
+                                            int rows, int cols) {
+    const int r = (int)blockIdx.y;
+    const int c = ((int)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (r >= rows || c >= cols) return;
+    uint4* mp = reinterpret_cast<uint4*>(mat + (size_t)r * cols + c);
+    uint4 mv = *mp;
+    const float4 s0 = __ldg(reinterpret_cast<const float4*>(row_scale + c + 0));
+    const float4 s1 = __ldg(reinterpret_cast<const float4*>(row_scale + c + 4));
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&mv);
+    float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+    float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+    p[0] = __floats2bfloat162_rn(f0.x * s0.x, f0.y * s0.y);
+    p[1] = __floats2bfloat162_rn(f1.x * s0.z, f1.y * s0.w);
+    p[2] = __floats2bfloat162_rn(f2.x * s1.x, f2.y * s1.y);
+    p[3] = __floats2bfloat162_rn(f3.x * s1.z, f3.y * s1.w);
+    *mp = mv;
+}
+
+void gdn_forward_varlen(cublasHandle_t cublas,
+                        const GdnWeights& w,
+                        const __nv_bfloat16* x_in,
+                        __nv_bfloat16* out,
+                        const BatchStepMeta* d_dec_meta,
+                        int gdn_layer_idx,
+                        int B_dec, int blk_dec, bool dec_update_state,
+                        const GdnVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_qkv_raw,
+                        __nv_bfloat16* scratch_qkv_act,
+                        __nv_bfloat16* scratch_z,
+                        float*         scratch_a,
+                        float*         scratch_b,
+                        __nv_bfloat16* scratch_out_v,
+                        __nv_bfloat16* fp8_scratch,
+                        void*          chunk_scratch,
+                        int T_tot,
+                        cudaStream_t stream,
+                        const float** out_deferred_scale,
+                        const float** out_deferred_tok_scale,
+                        bool in_precomputed_amax,
+                        float* scratch_out_tok_sc) {
+    if (out_deferred_scale) *out_deferred_scale = nullptr;
+    if (out_deferred_tok_scale) *out_deferred_tok_scale = nullptr;
+    if (T_tot <= 0) return;
+    gdn_register_pdl();
+
+    const int T_dec = (B_dec > 0 && blk_dec > 0 && d_dec_meta != nullptr) ? (B_dec * blk_dec) : 0;
+
+    // 1) Shared input projections across ALL packed tokens (1x FP8 weight read!)
+    bool qkv_need_sc = false;
+    bool z_need_sc   = false;
+    if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 && w.in_proj_z.dtype == DenseDType::FP8) {
+        if (T_tot == 1) {
+            k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr);
+        } else if (T_tot <= 8) {
+            k_gdn_qkv_z_ab_mma<1><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else if (T_tot <= 16) {
+            k_gdn_qkv_z_ab_mma<2><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else if (T_tot <= 32) {
+            k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else {
+            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        }
+    } else {
+        const bool pad16_ws = (out_deferred_scale != nullptr);
+        Fp8QuantAct qx{};
+        if (T_tot >= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 && w.in_proj_z.dtype == DenseDType::FP8 &&
+            dense_quantize_x_fp8(x_in, T_tot, kHidden, fp8_scratch, qx, stream, in_precomputed_amax)) {
+            qkv_need_sc = dense_linear_prequant_fp8(cublas, w.in_proj_qkv, qx, x_in, scratch_qkv_raw, stream, false, true, pad16_ws);
+            z_need_sc   = dense_linear_prequant_fp8(cublas, w.in_proj_z,   qx, x_in, scratch_z,       stream, false, true, pad16_ws);
+        } else {
+            qkv_need_sc = dense_linear(cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T_tot, fp8_scratch, stream, false, true, false, pad16_ws);
+            z_need_sc   = dense_linear(cublas, w.in_proj_z,   x_in, scratch_z,       T_tot, fp8_scratch, stream, false, true, false, pad16_ws);
+        }
+        if (T_tot <= 32) {
+            k_gdn_ab_g_beta_fused<<<kGdnVHeads, 256, 0, stream>>>(
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else if (T_tot >= 64) {
+            k_gdn_ab_g_beta_prefill_mma<<<(T_tot + 63) / 64, 128, 0, stream>>>(
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_a, scratch_b, T_tot);
+        } else {
+            bf16_linear_f32out(cublas, w.in_proj_a, x_in, scratch_a, T_tot, kGdnVHeads, kHidden, stream);
+            bf16_linear_f32out(cublas, w.in_proj_b, x_in, scratch_b, T_tot, kGdnVHeads, kHidden, stream);
+            const int nb = T_tot * kGdnVHeads;
+            k_gdn_compute_g_beta<<<(nb + 255) / 256, 256, 0, stream>>>(
+                scratch_a, scratch_b, w.A_log, w.dt_bias, T_tot);
+        }
+    }
+
+    auto apply_scale = [&](__nv_bfloat16* base, const float* sc, int row_off, int n_rows, int cols) {
+        if (!sc || n_rows <= 0) return;
+        dim3 g((cols / 8 + 255) / 256, n_rows);
+        k_gdn_apply_row_scale_slice<<<g, 256, 0, stream>>>(base + (size_t)row_off * cols, sc, n_rows, cols);
+    };
+
+    // 2) Decide L2-hot per-token FP8 output mode (required when T_tot >= 1536 in FP8 since ws_gdn_outv_ is 2048 rows!)
+    static const bool gdn_l2_outfp8_env = []() {
+        const char* e = std::getenv("PICO_GDN_L2_OUTFP8");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    const int T_pad_out = (T_tot + 15) & ~15;
+    const size_t out_x_fp8_bytes = ((size_t)T_pad_out * kGdnVDim + 255ull) & ~255ull;
+    const bool use_l2_out_fp8 = gdn_l2_outfp8_env && (T_tot >= 1536) &&
+                                (out_deferred_scale != nullptr) && (out_deferred_tok_scale != nullptr) &&
+                                (w.out_proj.dtype == DenseDType::FP8) && (fp8_scratch != nullptr) &&
+                                (scratch_out_tok_sc != nullptr) && (out_x_fp8_bytes <= kFp8ScratchBytes);
+    uint8_t* out_x_fp8 = use_l2_out_fp8 ? reinterpret_cast<uint8_t*>(fp8_scratch) : nullptr;
+    float*   out_tok_sc = use_l2_out_fp8 ? scratch_out_tok_sc : nullptr;
+    unsigned int* d_tok_amax_base = use_l2_out_fp8
+        ? reinterpret_cast<unsigned int*>(out_tok_sc + ((T_tot + 63) & ~63))
+        : nullptr;
+
+    // 3) Decode prefix [0 .. T_dec): uses existing batch_meta kernels (T1-v8 / WY-8 / Tree-WY-16)!
+    if (T_dec > 0) {
+        if (qkv_need_sc) apply_scale(scratch_qkv_raw, w.in_proj_qkv.row_scale, 0, T_dec, kGdnQKVDim);
+        if (z_need_sc)   apply_scale(scratch_z,       w.in_proj_z.row_scale,   0, T_dec, kGdnVDim);
+
+        if (blk_dec == 1 && dec_update_state) {
+            k_gdn_conv1d_silu_l2norm_t1_batch<<<dim3(64, B_dec), 128, 0, stream>>>(
+                scratch_qkv_raw, w.conv1d, d_dec_meta, gdn_layer_idx, scratch_qkv_act);
+            if (gdn_use_lowrank()) {
+                k_gdn_recurrence_t1_v8_batch_lowrank<true><<<dim3(kGdnVHeads, 8, B_dec), 128, 0, stream>>>(
+                    d_dec_meta, gdn_layer_idx, scratch_qkv_act, scratch_a, scratch_b, scratch_out_v);
+            } else {
+                k_gdn_recurrence_t1_v8_batch_defer<true><<<dim3(kGdnVHeads, 8, B_dec), 128, 0, stream>>>(
+                    d_dec_meta, gdn_layer_idx, scratch_qkv_act, scratch_a, scratch_b, scratch_out_v);
+            }
+        } else {
+            k_gdn_conv1d_silu_batch<<<dim3((kGdnQKVDim + 255) / 256, B_dec), 256, 0, stream>>>(
+                scratch_qkv_raw, w.conv1d, d_dec_meta, gdn_layer_idx, scratch_qkv_act,
+                scratch_a, scratch_b, blk_dec, dec_update_state);
+            void* wy_ws = chunk_scratch ? chunk_scratch : static_cast<void*>(fp8_scratch);
+            if (!dec_update_state && blk_dec > 8 && blk_dec <= kMaxTreeNodes && wy_ws != nullptr) {
+                float* wy16_base = static_cast<float*>(wy_ws);
+                k_gdn_wy16_prep_tree_batch<<<dim3(kGdnVHeads, B_dec), 512, 0, stream>>>(
+                    scratch_qkv_act, scratch_a, scratch_b, d_dec_meta, gdn_layer_idx, wy16_base, blk_dec);
+                k_gdn_wy16_apply_f32_v8_tree_batch<<<dim3(kGdnVHeads, 8, B_dec), 128, 0, stream>>>(
+                    d_dec_meta, gdn_layer_idx, wy16_base, scratch_out_v, blk_dec);
+            } else if (!dec_update_state && blk_dec >= 2 && blk_dec <= 8 && wy_ws != nullptr) {
+                float* wy8_base = static_cast<float*>(wy_ws);
+                k_gdn_wy8_prep_fast_batch<<<dim3(kGdnVHeads, B_dec), 256, 0, stream>>>(
+                    scratch_qkv_act, scratch_a, scratch_b, d_dec_meta, gdn_layer_idx, wy8_base, blk_dec);
+                k_gdn_wy8_apply_f32_v8_batch<<<dim3(kGdnVHeads, 8, B_dec), 128, 0, stream>>>(
+                    d_dec_meta, gdn_layer_idx, wy8_base, scratch_out_v, blk_dec);
+            } else {
+                k_gdn_l2norm_qk<<<dim3(T_dec, kGdnKHeads * 2), 32, 0, stream>>>(scratch_qkv_act, nullptr, T_dec);
+                k_gdn_recurrence_t1_v8_batch<false><<<dim3(kGdnVHeads, 8, B_dec), 128, 0, stream>>>(
+                    d_dec_meta, gdn_layer_idx, scratch_qkv_act, scratch_a, scratch_b, scratch_out_v);
+            }
+        }
+        k_gdn_rmsnorm_gated<<<T_dec * kGdnVHeads, 32, 0, stream>>>(scratch_out_v, scratch_z, w.norm);
+        if (use_l2_out_fp8) {
+            k_gdn_quant_outv_pertok_v8<<<T_dec, 256, 0, stream>>>(scratch_out_v, out_x_fp8, out_tok_sc);
+        }
+    }
+
+    // 4) Prefill slices [pf.tok_off .. pf.tok_off + pf.len)
+    for (int i = 0; i < n_pf; ++i) {
+        const GdnVarlenPfItem& pf = pf_items[i];
+        if (pf.len <= 0) continue;
+        __nv_bfloat16* qkv_p = scratch_qkv_raw + (size_t)pf.tok_off * kGdnQKVDim;
+        __nv_bfloat16* z_p   = scratch_z       + (size_t)pf.tok_off * kGdnVDim;
+        const float*   a_p   = scratch_a       + (size_t)pf.tok_off * kGdnVHeads;
+        const float*   b_p   = scratch_b       + (size_t)pf.tok_off * kGdnVHeads;
+        __nv_bfloat16* ov_p  = use_l2_out_fp8 ? scratch_out_v : (scratch_out_v + (size_t)pf.tok_off * kGdnVDim);
+
+        if (pf.len >= 64 && chunk_scratch != nullptr) {
+            run_gdn_chunk64_tiled(cublas, pf.S_state, pf.conv_state, w.conv1d,
+                                  qkv_p, qkv_need_sc ? w.in_proj_qkv.row_scale : nullptr,
+                                  scratch_qkv_act, a_p, b_p,
+                                  z_p, z_need_sc ? w.in_proj_z.row_scale : nullptr,
+                                  w.norm, ov_p, chunk_scratch, pf.len, /*update_state=*/true, stream,
+                                  nullptr,
+                                  use_l2_out_fp8 ? (out_x_fp8 + (size_t)pf.tok_off * kGdnVDim) : nullptr,
+                                  use_l2_out_fp8 ? (out_tok_sc + pf.tok_off) : nullptr,
+                                  kGdnQKVDim, kGdnVDim,
+                                  use_l2_out_fp8 ? (d_tok_amax_base + pf.tok_off) : nullptr);
+        } else if (pf.len == 1) {
+            if (qkv_need_sc) apply_scale(scratch_qkv_raw, w.in_proj_qkv.row_scale, pf.tok_off, 1, kGdnQKVDim);
+            if (z_need_sc)   apply_scale(scratch_z,       w.in_proj_z.row_scale,   pf.tok_off, 1, kGdnVDim);
+            k_gdn_conv1d_silu_l2norm_t1<<<64, 128, 0, stream>>>(qkv_p, w.conv1d, pf.conv_state, scratch_qkv_act);
+            k_gdn_recurrence_t1_v8<true><<<dim3(kGdnVHeads, 8), 128, 0, stream>>>(
+                pf.S_state, scratch_qkv_act, a_p, b_p, ov_p);
+            k_gdn_rmsnorm_gated<<<kGdnVHeads, 32, 0, stream>>>(ov_p, z_p, w.norm);
+            if (use_l2_out_fp8) {
+                k_gdn_quant_outv_pertok_v8<<<1, 256, 0, stream>>>(
+                    ov_p, out_x_fp8 + (size_t)pf.tok_off * kGdnVDim, out_tok_sc + pf.tok_off);
+            }
+        } else {
+            if (z_need_sc) apply_scale(scratch_z, w.in_proj_z.row_scale, pf.tok_off, pf.len, kGdnVDim);
+            k_gdn_conv1d_silu<<<(kGdnQKVDim + 255) / 256, 256, 0, stream>>>(
+                qkv_p, qkv_need_sc ? w.in_proj_qkv.row_scale : nullptr,
+                w.conv1d, pf.conv_state, scratch_qkv_act,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, pf.len, /*update_state=*/true);
+            k_gdn_l2norm_qk<<<dim3(pf.len, kGdnKHeads * 2), 32, 0, stream>>>(scratch_qkv_act, nullptr, pf.len);
+            k_gdn_recurrence<true, true><<<dim3(kGdnVHeads, 4), 128, 0, stream>>>(
+                pf.S_state, scratch_qkv_act, nullptr, nullptr, a_p, b_p, ov_p, pf.len);
+            k_gdn_rmsnorm_gated<<<pf.len * kGdnVHeads, 32, 0, stream>>>(ov_p, z_p, w.norm);
+            if (use_l2_out_fp8) {
+                k_gdn_quant_outv_pertok_v8<<<pf.len, 256, 0, stream>>>(
+                    ov_p, out_x_fp8 + (size_t)pf.tok_off * kGdnVDim, out_tok_sc + pf.tok_off);
+            }
+        }
+    }
+
+    // 5) Shared output projection across ALL T_tot tokens (1x FP8 weight read!)
+    if (use_l2_out_fp8) {
+        if (T_tot != T_pad_out) {
+            CUDA_CHECK(cudaMemsetAsync(out_x_fp8 + (size_t)T_tot * kGdnVDim, 0,
+                                       (size_t)(T_pad_out - T_tot) * kGdnVDim, stream));
+        }
+        LtContext& ctx = lt_context();
+        lt_fp8_gemm_bf16out(w.out_proj.fp8, out_x_fp8, out, ctx.d_one, ctx.d_one,
+                            T_pad_out, kHidden, kGdnVDim, stream);
+        *out_deferred_scale = w.out_proj.row_scale;
+        *out_deferred_tok_scale = out_tok_sc;
+    } else {
+        const bool want_skip_sc = (out_deferred_scale != nullptr);
+        const bool need_out_sc = dense_linear(cublas, w.out_proj, scratch_out_v, out, T_tot, fp8_scratch, stream, false, want_skip_sc, false, want_skip_sc);
+        if (out_deferred_scale) *out_deferred_scale = need_out_sc ? w.out_proj.row_scale : nullptr;
+    }
 }
 
 } // namespace pico

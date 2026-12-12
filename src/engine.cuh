@@ -325,11 +325,15 @@ public:
     void cancel_session(ActiveSession& s);
     void step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool other_decoding);
     void step_decode_batch(std::vector<ActiveSession*>& dec_sessions);
+    // Unified variable-length packed forward for mixed Prefill+Decode OR multi-Prefill bursts!
+    // Returns total prefill tokens processed in this step (0 if pure decode).
+    int  step_mixed_batch(std::vector<ActiveSession*>& prefills, std::vector<ActiveSession*>& decs);
     void flush_pending_commits();
 
-    // Built-in Thor sm_110a GPU kernel, prefix-cache & parity self-tests!
+    // Built-in Thor sm_110a GPU kernel, prefix-cache, mixed-agent & parity self-tests!
     bool run_kernel_selftests();
     bool run_prefix_cache_selftest();
+    bool run_mixed_agent_selftest();
     bool run_ddtree_audit(const std::vector<int32_t>& prompt_ids);
     void run_profile(int prefill_len);
 
@@ -388,6 +392,31 @@ private:
     void flush_gdn_deferred(SlotState& slot, cudaStream_t stream);
     void forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn = false, bool is_tree = false);
     void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy, bool defer_gdn = false, bool is_tree = false);
+    struct VarlenPfSpec {
+        int                   slot_id = -1;
+        int                   tok_off = 0;       // offset in packed [T_tot]
+        int                   len = 0;           // tokens in this chunk
+        int                   pos_start = 0;     // sequence position of first token
+        const int32_t*        h_tokens = nullptr;// [len]
+        bool                  is_last = false;
+        bool                  need_aux = false;
+        int                   aux_sub_beg = 0;   // local offset in [0..len) where aux capture begins
+        int                   aux_out_off = 0;   // row offset in ws_aux_concat_
+        int                   logit_row = -1;    // row index in ws_logits_f32_ (if is_last)
+        const ActiveSession*  vis_sess = nullptr;
+        const uint16_t*       preloaded_ple_host = nullptr;
+    };
+    void forward_target_varlen(int B_dec, int blk_dec,
+                               const int* dec_slot_ids,
+                               const int32_t* h_dec_tokens_flat,
+                               const int8_t (*dec_tree_parents)[16], // nullptr if !dec_is_tree
+                               bool dec_update_state,
+                               bool dec_is_tree,
+                               bool dec_all_greedy,
+                               const VarlenPfSpec* pf_specs, int n_pf,
+                               int T_tot,
+                               const std::function<void()>& before_ple_cb = nullptr,
+                               const std::function<void()>& after_ple_cb = nullptr);
     void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
                                    int blk, bool update_state, bool all_greedy);
     void launch_target_tree_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
@@ -429,6 +458,7 @@ private:
     int          slot_tip_ckpts_    = kSlotTipCkpts;
     int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
     int          slot_total_ckpts_  = kSlotTotalCkpts;
+    int          aux_cap_rows_      = kDfWindow;
     uint64_t     cache_lru_clock_ = 1;
 
     cublasHandle_t cublas_main_ = nullptr;
@@ -531,13 +561,24 @@ private:
 
     // Shared double-buffered pinned host staging for async PLE prefetch (2*80 MiB) + 1 sync buffer (80 MiB)
     // Replaces max_slots*2*80 MiB (960 MiB on 6 slots) -> saves 720 MiB pinned OS RAM on Thor!
+    struct PleBgEntry {
+        int slot_id = -1;
+        int off     = -1;
+        int len     = 0;
+        int buf_off = 0; // token offset inside h_ple_pf_pinned_[ple_bg_buf_]
+    };
+    bool has_bg_ple_for_slot(int slot_id) const {
+        for (int i = 0; i < ple_bg_count_; ++i) {
+            if (ple_bg_entries_[i].slot_id == slot_id) return true;
+        }
+        return false;
+    }
     uint16_t*   h_ple_pf_pinned_[2] = {};            // 2 * [kMaxChunk, 2048] BF16 (160 MiB)
     uint16_t*   h_ple_sync_pinned_  = nullptr;       // 1 * [kMaxChunk, 2048] BF16 (80 MiB)
     std::thread ple_bg_th_;
-    int         ple_bg_slot_ = -1;
-    int         ple_bg_off_  = -1;
-    int         ple_bg_len_  = 0;
-    int         ple_bg_buf_  = 0;
+    PleBgEntry  ple_bg_entries_[kMaxSlots];
+    int         ple_bg_count_ = 0;
+    int         ple_bg_buf_   = 0;
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB

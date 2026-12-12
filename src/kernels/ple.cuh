@@ -68,4 +68,29 @@ void ple_commit_batch_meta(const BatchStepMeta* d_meta,
                            int B, int verify_blk,
                            cudaStream_t stream);
 
+// Variable-length packed mixed decode+prefill PLE forward:
+//   - Shares 1 key_proj + 1 value_proj across all T_tot = B_dec * blk_dec + sum(pf_items[i].len) tokens!
+//   - Decode prefix [0 .. B_dec * blk_dec) uses existing batch_meta kernels (preserves verify dec_gnorm_out!).
+//   - Each prefill item runs dilated conv + state commit on its own slot conv_state.
+struct PleVarlenPfItem {
+    int            tok_off    = 0;
+    int            len        = 0;
+    __nv_bfloat16* conv_state = nullptr; // [9, 8192]
+};
+void ple_forward_varlen(cublasHandle_t cublas,
+                        const PleLayerWeights& ple,
+                        const __nv_bfloat16* ple_emb,         // [T_tot, 2048]
+                        __nv_bfloat16* hyper,                 // [T_tot, 8192] (in/out)
+                        const BatchStepMeta* d_dec_meta,      // non-null if B_dec > 0
+                        int B_dec, int blk_dec, bool dec_update_state,
+                        const PleVarlenPfItem* pf_items, int n_pf,
+                        __nv_bfloat16* scratch_key,           // [T_tot, 8192]
+                        __nv_bfloat16* scratch_val,           // [T_tot, 2048]
+                        __nv_bfloat16* scratch_gated,         // >= 1 MiB (ws_ple_gated_)
+                        __nv_bfloat16* dec_gnorm_out,         // [T_dec, 8192] (ws_ple_gnorm_)
+                        __nv_bfloat16* pf_gnorm_out,          // [T_tot, 8192] (ws_ple_gnorm_pf_)
+                        __nv_bfloat16* fp8_scratch,
+                        int T_tot,
+                        cudaStream_t stream);
+
 } // namespace pico

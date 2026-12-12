@@ -632,10 +632,26 @@ GenRequest PicoHttpServer::Impl::build_gen_request(
 
 // ============================================================================
 // 1. OpenAI Chat Completions: POST /v1/chat/completions
+namespace {
+struct PrepGuard {
+    EngineRunner& runner;
+    bool active = true;
+    explicit PrepGuard(EngineRunner& r) : runner(r) { runner.begin_prep(); }
+    void release() {
+        if (active) {
+            active = false;
+            runner.end_prep();
+        }
+    }
+    ~PrepGuard() { release(); }
+};
+}  // namespace
+
 // ============================================================================
 void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httplib::Request& req,
                                               httplib::Response& res) {
     if (!check_auth(self, req, res, false)) return;
+    PrepGuard prep_guard(self.runner_);
 
     ojson body;
     try {
@@ -702,6 +718,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
     self.runner_.submit(std::move(gr), gen_stream);
+    prep_guard.release();
 
     if (!stream) {
         std::vector<int32_t> gen_ids;
@@ -1043,6 +1060,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
 void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const httplib::Request& req,
                                                      httplib::Response& res) {
     if (!check_auth(self, req, res, false)) return;
+    PrepGuard prep_guard(self.runner_);
 
     ojson body;
     try {
@@ -1104,6 +1122,7 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
     self.runner_.submit(std::move(gr), gen_stream);
+    prep_guard.release();
 
     if (!stream) {
         std::vector<int32_t> gen_ids;
@@ -1251,6 +1270,7 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
 void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const httplib::Request& req,
                                                      httplib::Response& res) {
     if (!check_auth(self, req, res, true)) return;
+    PrepGuard prep_guard(self.runner_);
 
     ojson body;
     try {
@@ -1308,6 +1328,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
     self.runner_.submit(std::move(gr), gen_stream);
+    prep_guard.release();
 
     if (!stream) {
         std::vector<int32_t> gen_ids;
@@ -1720,6 +1741,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
 void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const httplib::Request& req,
                                                    httplib::Response& res) {
     if (!check_auth(self, req, res, false)) return;
+    PrepGuard prep_guard(self.runner_);
 
     ojson body;
     try {
@@ -1786,6 +1808,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
     self.runner_.submit(std::move(gr), gen_stream);
+    prep_guard.release();
 
     if (!stream) {
         std::vector<int32_t> gen_ids;

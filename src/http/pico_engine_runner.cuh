@@ -27,6 +27,8 @@ public:
     EngineInfo info() const override { return info_; }
     bool is_alive() const override { return alive_.load(std::memory_order_acquire); }
     void submit(GenRequest req, std::shared_ptr<GenStream> stream) override;
+    void begin_prep() override;
+    void end_prep() override;
     void flush_cache() override;
     EngineTelemetry telemetry() const override;
     void set_token_class_table(const pico::TokenClassTable* tbl) override { eng_.set_token_class_table(tbl); }
@@ -66,6 +68,7 @@ private:
     mutable std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<PendingJob> queue_;
+    int prep_inflight_ = 0;  // HTTP handlers currently JSON-parsing / tokenizing before submit()
     bool flush_requested_ = false;
     uint64_t flush_done_gen_ = 0;
 

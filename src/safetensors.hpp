@@ -99,6 +99,17 @@ public:
                                 int tree_N,
                                 uint16_t* out_bf16_flat) const;
 
+    // Variable-length packed mixed decode+prefill PLE lookup: resolves all slices with out_bf16 != nullptr
+    // in ONE deduplicated LBA-sorted page-coalesced NVMe pass (skips preloaded slices cleanly).
+    struct VarlenSlice {
+        int32_t        prev_tokens[2] = {0, 0};
+        const int32_t* input_ids      = nullptr; // [len]
+        const int8_t*  tree_parents   = nullptr; // [len] if DDTree decode slice, else nullptr
+        int            len            = 0;
+        uint16_t*      out_bf16       = nullptr; // [len * 2048] (nullptr -> skip)
+    };
+    void lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) const;
+
     // Helper: compute the 16 global n-gram row indices for token t (exposed for unit testing).
     void compute_ngram_rows(const int32_t prev_tokens[2],
                             const int32_t* input_ids,

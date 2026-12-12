@@ -96,6 +96,26 @@ void PicoEngineRunner::submit(GenRequest req, std::shared_ptr<GenStream> stream)
     q_cv_.notify_one();
 }
 
+void PicoEngineRunner::begin_prep() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        notify = (prep_inflight_ == 0 && !queue_.empty());
+        ++prep_inflight_;
+    }
+    if (notify) q_cv_.notify_one();
+}
+
+void PicoEngineRunner::end_prep() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        if (prep_inflight_ > 0) --prep_inflight_;
+        notify = (prep_inflight_ == 0);
+    }
+    if (notify) q_cv_.notify_one();
+}
+
 void PicoEngineRunner::flush_cache() {
     std::unique_lock<std::mutex> lk(q_mu_);
     uint64_t target = flush_done_gen_ + 1;
@@ -313,7 +333,50 @@ void PicoEngineRunner::worker_loop() {
                 q_cv_.notify_all();
             }
 
+            // Event-driven burst coalescer (Pillar 2.5D):
+            // 1) When waking from completely idle (running.empty()), wait up to idle_coalesce_ms (4ms)
+            //    so simultaneous TCP bursts arriving sequentially through cpp-httplib's acceptor enter begin_prep().
+            // 2) Whenever sibling HTTP handlers are mid-parse/tokenize (prep_inflight_ > 0), wait up to
+            //    coalesce_ms (12ms) until all siblings submit, packing 100% into ONE forward_target_varlen step!
+            static const int idle_coalesce_ms = []() {
+                const char* e = std::getenv("PICO_IDLE_COALESCE_MS");
+                return (e && e[0]) ? std::max(0, std::atoi(e)) : 4;
+            }();
+            static const int coalesce_ms = []() {
+                const char* e = std::getenv("PICO_COALESCE_MS");
+                return (e && e[0]) ? std::max(0, std::atoi(e)) : 12;
+            }();
             int avail_slots = eng_.config().max_slots - static_cast<int>(running.size());
+            if (idle_coalesce_ms > 0 && running.empty() && !flush_requested_ && !queue_.empty() &&
+                avail_slots > 1 && static_cast<int>(queue_.size()) < avail_slots && prep_inflight_ == 0) {
+                auto idle_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(idle_coalesce_ms);
+                q_cv_.wait_until(lk, idle_dl, [&]() {
+                    return prep_inflight_ > 0 ||
+                           static_cast<int>(queue_.size()) >= avail_slots ||
+                           flush_requested_ ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                if (stop_.load(std::memory_order_acquire)) break;
+            }
+            if (coalesce_ms > 0 && !flush_requested_ && !queue_.empty() &&
+                avail_slots > 0 && static_cast<int>(queue_.size()) < avail_slots && prep_inflight_ > 0) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(coalesce_ms);
+                q_cv_.wait_until(lk, deadline, [&]() {
+                    return prep_inflight_ == 0 ||
+                           static_cast<int>(queue_.size()) >= avail_slots ||
+                           flush_requested_ ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                if (stop_.load(std::memory_order_acquire)) break;
+                // Drop any cancelled jobs that arrived during coalesce window
+                while (!queue_.empty() && queue_.front().stream->is_cancelled()) {
+                    GenEndStats es;
+                    es.finish_reason = "cancelled";
+                    queue_.front().stream->finish(std::move(es));
+                    queue_.pop_front();
+                }
+            }
+
             while (!flush_requested_ && !queue_.empty() && avail_slots > 0) {
                 to_admit.push_back(std::move(queue_.front()));
                 queue_.pop_front();
@@ -412,63 +475,48 @@ void PicoEngineRunner::worker_loop() {
             continue;
         }
 
-        // 3. Fair SRPT Prefill (matches run_unix_daemon 1:1)
-        bool has_dec = false;
-        for (const auto& j : running) {
-            if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) has_dec = true;
-        }
-        bool did_big_prefill = false;
-        int big_pf_toks = 0;
-        RunningJob* srpt_job = nullptr;
-        int srpt_rem = INT32_MAX;
-
-        auto t_step0 = std::chrono::steady_clock::now();
+        // 3. Unified Variable-Length Packed Prefill + Decode (Pillar 2):
+        //    Packs ALL pending prefills + ALL active decoders into ONE shared target forward!
+        std::vector<pico::Engine::ActiveSession*> prefills, decs;
+        prefills.reserve(running.size());
+        decs.reserve(running.size());
         for (auto& j : running) {
-            if (j->sess.phase == pico::Engine::ActiveSession::Phase::PREFILL && !j->stream->is_cancelled()) {
-                int rem = static_cast<int>(j->sess.prompt_ids.size()) - j->sess.prefill_off;
-                if (rem <= 512) {
-                    eng_.step_prefill_chunk(j->sess, /*allow_ple_prefetch=*/false, has_dec);
-                } else if (rem < srpt_rem) {
-                    srpt_rem = rem;
-                    srpt_job = j.get();
-                }
-            }
+            if (j->stream->is_cancelled()) continue;
+            if (j->sess.phase == pico::Engine::ActiveSession::Phase::PREFILL)     prefills.push_back(&j->sess);
+            else if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) decs.push_back(&j->sess);
         }
-        if (srpt_job && !srpt_job->stream->is_cancelled()) {
-            const int off_before = srpt_job->sess.prefill_off;
-            eng_.step_prefill_chunk(srpt_job->sess, /*allow_ple_prefetch=*/true, has_dec);
-            big_pf_toks = std::max(0, srpt_job->sess.prefill_off - off_before);
-            did_big_prefill = true;
-        }
+
+        const bool had_decs = !decs.empty();
+        auto t_step0 = std::chrono::steady_clock::now();
+        const int pf_toks = eng_.step_mixed_batch(prefills, decs);
         update_busy(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step0).count());
 
         sweep_cancels();
         reap_done();
 
-        // 4. Batched Decode across ALL active DECODE slots (B = 1..max_slots)
-        //    Scale decode steps with actual concurrent prefill chunk size to preserve smooth streaming ITL
-        //    while sustaining 6,000+ tok/s concurrent prefill throughput.
+        // 4. Optional extra pure-decode smoothing ticks after large mixed prefill chunks (>= 1536 tok)
+        static const int mixed_extra_dec = []() {
+            const char* e = std::getenv("PICO_MIXED_EXTRA_DEC");
+            return (e && e[0]) ? std::max(0, std::atoi(e)) : 1;
+        }();
         static const int conc_dec_override = []() {
             const char* e = std::getenv("PICO_CONC_DEC_STEPS");
-            return (e && e[0]) ? std::max(1, std::atoi(e)) : 0;
+            return (e && e[0]) ? std::max(0, std::atoi(e)) : -1;
         }();
-        const int max_dec_steps = !did_big_prefill ? 1 :
-            (conc_dec_override > 0 ? conc_dec_override :
-             (big_pf_toks <= 2048 ? 3 :
-              big_pf_toks <= 4096 ? 4 :
-              big_pf_toks <= 6144 ? 5 : 6));
-        for (int ds = 0; ds < max_dec_steps; ++ds) {
+        const int extra_dec_steps = (pf_toks < 1200 || !had_decs) ? 0
+            : (conc_dec_override >= 0 ? conc_dec_override : mixed_extra_dec);
+        for (int ds = 0; ds < extra_dec_steps; ++ds) {
             sweep_cancels();
-            std::vector<pico::Engine::ActiveSession*> decs;
-            decs.reserve(running.size());
+            std::vector<pico::Engine::ActiveSession*> dlist;
+            dlist.reserve(running.size());
             for (auto& j : running) {
-                if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) {
-                    decs.push_back(&j->sess);
+                if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE && !j->stream->is_cancelled()) {
+                    dlist.push_back(&j->sess);
                 }
             }
-            if (decs.empty()) break;
+            if (dlist.empty()) break;
             auto td0 = std::chrono::steady_clock::now();
-            eng_.step_decode_batch(decs);
+            eng_.step_decode_batch(dlist);
             update_busy(std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count());
             reap_done();
         }

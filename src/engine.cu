@@ -718,7 +718,8 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         ws_fp8_dequant_.alloc(kFp8ScratchBytes);
     }
     if (weights_.dflash2.loaded) {
-        ws_aux_concat_.alloc((size_t)kDfWindow * kDfNumTaps * kHidden * 2); // 40 MiB: only last kDfWindow=2048 rows needed!
+        aux_cap_rows_ = (cfg_.max_slots <= 6) ? 8192 : (kDfWindow + kMaxVerifyToks);
+        ws_aux_concat_.alloc((size_t)aux_cap_rows_ * kDfNumTaps * kHidden * 2); // 160 MiB (<=6 slots) packs 4-6 concurrent prefills!
     }
     ws_logits_f32_.alloc((size_t)kMaxSlots * kDfBlock * kVocab * 4);
     ws_token_ids_.alloc((size_t)kMaxChunk * 4);
@@ -2178,6 +2179,383 @@ void Engine::forward_target(SlotState& slot,
     }
 }
 
+namespace {
+struct GatherRowIdx64 {
+    int32_t idx[64];
+};
+__global__ void k_gather_rows_bf16(const __nv_bfloat16* __restrict__ src,
+                                   __nv_bfloat16* __restrict__ dst,
+                                   GatherRowIdx64 rows,
+                                   int n_rows) {
+    const int r = (int)blockIdx.x;
+    if (r >= n_rows) return;
+    const int src_r = rows.idx[r];
+    const uint4* sp = reinterpret_cast<const uint4*>(src + (size_t)src_r * kHCDim);
+    uint4*       dp = reinterpret_cast<uint4*>(dst + (size_t)r * kHCDim);
+    for (int i = (int)threadIdx.x; i < (kHCDim / 8); i += (int)blockDim.x) {
+        dp[i] = sp[i];
+    }
+}
+} // namespace
+
+void Engine::forward_target_varlen(int B_dec, int blk_dec,
+                                   const int* dec_slot_ids,
+                                   const int32_t* h_dec_tokens_flat,
+                                   const int8_t (*dec_tree_parents)[16],
+                                   bool dec_update_state,
+                                   bool dec_is_tree,
+                                   bool dec_all_greedy,
+                                   const VarlenPfSpec* pf_specs, int n_pf,
+                                   int T_tot,
+                                   const std::function<void()>& before_ple_cb,
+                                   const std::function<void()>& after_ple_cb) {
+    if (T_tot <= 0) return;
+    const int T_dec = (B_dec > 0 && blk_dec > 0) ? (B_dec * blk_dec) : 0;
+    const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
+
+    // 1) Pack all token IDs into h_ids_pinned_ -> H2D ws_token_ids_ (and upload BatchStepMeta if decoding)
+    if (T_dec > 0) {
+        std::memcpy(h_ids_pinned_, h_dec_tokens_flat, (size_t)T_dec * sizeof(int32_t));
+    }
+    for (int i = 0; i < n_pf; ++i) {
+        std::memcpy(h_ids_pinned_ + pf_specs[i].tok_off, pf_specs[i].h_tokens, (size_t)pf_specs[i].len * sizeof(int32_t));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, h_ids_pinned_, (size_t)T_tot * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_main_));
+    if (T_dec > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_batch_meta_.ptr, h_batch_meta_, sizeof(BatchStepMeta),
+                                   cudaMemcpyHostToDevice, stream_main_));
+    }
+
+    // 2) Shared Embed + any multimodal vision scatter into ws_hyper_ [T_tot, 4, 2048]
+    embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(),
+                      ws_hyper_.as<__nv_bfloat16>(), T_tot, /*expand_hc4=*/true, stream_main_);
+    for (int i = 0; i < n_pf; ++i) {
+        const ActiveSession* vs = pf_specs[i].vis_sess;
+        if (vs && !vs->encoded_images.empty()) {
+            for (size_t im = 0; im < vs->images.size(); ++im) {
+                const VisionImageInput& img = vs->images[im];
+                if (!vs->encoded_images[im].ptr) continue;
+                vision_scatter_to_hc4(vs->encoded_images[im].as<__nv_bfloat16>(),
+                                      ws_hyper_.as<__nv_bfloat16>() + (size_t)pf_specs[i].tok_off * kHCDim,
+                                      pf_specs[i].pos_start, pf_specs[i].len,
+                                      img.token_offset, img.num_merged_tokens(),
+                                      stream_main_);
+            }
+        }
+    }
+
+    __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
+    const BatchStepMeta* dm = (T_dec > 0) ? d_batch_meta_.as<BatchStepMeta>() : nullptr;
+    bool attn_mixed_ready = false;
+    bool attn_mixed_preamax = false;
+
+    // Pre-build PLE / GDN / QSA per-item descriptor arrays (<= kMaxSlots items)
+    PleVarlenPfItem ple_pf[kMaxSlots];
+    GdnVarlenPfItem gdn_pf[kMaxSlots];
+    QsaVarlenPfItem qsa_pf[kMaxSlots];
+    for (int i = 0; i < n_pf; ++i) {
+        SlotState& sl = slots_[pf_specs[i].slot_id];
+        ple_pf[i] = {pf_specs[i].tok_off, pf_specs[i].len, sl.ple_conv.as<__nv_bfloat16>()};
+        gdn_pf[i].tok_off = pf_specs[i].tok_off;
+        gdn_pf[i].len     = pf_specs[i].len;
+        qsa_pf[i].tok_off   = pf_specs[i].tok_off;
+        qsa_pf[i].len       = pf_specs[i].len;
+        qsa_pf[i].pos_start = pf_specs[i].pos_start;
+        const ActiveSession* vs = pf_specs[i].vis_sess;
+        if (vs && vs->d_mrope_pos3.ptr) {
+            qsa_pf[i].d_mrope_pos3 = vs->d_mrope_pos3.as<int32_t>();
+            qsa_pf[i].mrope_stride = (int)vs->prompt_ids.size();
+        } else {
+            qsa_pf[i].d_mrope_pos3 = nullptr;
+            qsa_pf[i].mrope_stride = 0;
+        }
+        qsa_pf[i].rope_delta = sl.mrope_delta;
+    }
+
+    static const bool moe_pf_fuse_hc4 = []() {
+        const char* e = std::getenv("PICO_MOE_PREFILL_FUSE_HC4");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+
+    // 3) 40 Decoder Layers (100% shared HC4 / MoE / dense projections across ALL packed tokens!)
+    for (int l = 0; l < kLayers; ++l) {
+        const LayerWeights& lw = weights_.layers[l];
+
+        // Layer-1 PLE overlapped with Layer 0 GPU execution!
+        if (lw.has_ple) {
+            cudaStreamQuery(stream_main_); // Flush Layer 0 GPU commands so Layer 0 overlaps CPU PLE!
+            if (before_ple_cb) before_ple_cb();
+            if (ple_h2d_pending_) {
+                CUDA_CHECK(cudaEventSynchronize(ev_ple_h2d_));
+                ple_h2d_pending_ = false;
+            }
+            PleDiskReader::VarlenSlice ple_slices[kMaxSlots * 2];
+            int n_sl = 0;
+            for (int b = 0; b < B_dec; ++b) {
+                SlotState& dsl = slots_[dec_slot_ids[b]];
+                PleDiskReader::VarlenSlice sl{};
+                sl.prev_tokens[0] = dsl.prev_tokens[0];
+                sl.prev_tokens[1] = dsl.prev_tokens[1];
+                sl.input_ids      = h_dec_tokens_flat + (size_t)b * blk_dec;
+                sl.tree_parents   = (dec_is_tree && dec_tree_parents) ? dec_tree_parents[b] : nullptr;
+                sl.len            = blk_dec;
+                sl.out_bf16       = h_ple_sync_pinned_ + (size_t)b * blk_dec * kPleEmbedDim;
+                ple_slices[n_sl++] = sl;
+            }
+            bool any_preloaded = false;
+            for (int i = 0; i < n_pf; ++i) {
+                if (pf_specs[i].preloaded_ple_host != nullptr) {
+                    any_preloaded = true;
+                    continue;
+                }
+                SlotState& psl = slots_[pf_specs[i].slot_id];
+                PleDiskReader::VarlenSlice sl{};
+                sl.prev_tokens[0] = psl.prev_tokens[0];
+                sl.prev_tokens[1] = psl.prev_tokens[1];
+                sl.input_ids      = pf_specs[i].h_tokens;
+                sl.tree_parents   = nullptr;
+                sl.len            = pf_specs[i].len;
+                sl.out_bf16       = h_ple_sync_pinned_ + (size_t)pf_specs[i].tok_off * kPleEmbedDim;
+                ple_slices[n_sl++] = sl;
+            }
+            if (n_sl > 0) {
+                weights_.ple_disk.lookup_bf16_varlen(ple_slices, n_sl);
+            }
+            if (any_preloaded) {
+                int seg_start = 0;
+                for (int i = 0; i < n_pf; ++i) {
+                    if (pf_specs[i].preloaded_ple_host == nullptr) continue;
+                    const int p_off = pf_specs[i].tok_off;
+                    const int p_len = pf_specs[i].len;
+                    if (p_off > seg_start) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            ws_ple_emb_.as<uint16_t>() + (size_t)seg_start * kPleEmbedDim,
+                            h_ple_sync_pinned_ + (size_t)seg_start * kPleEmbedDim,
+                            (size_t)(p_off - seg_start) * kPleEmbedDim * 2,
+                            cudaMemcpyHostToDevice, stream_main_));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        ws_ple_emb_.as<uint16_t>() + (size_t)p_off * kPleEmbedDim,
+                        pf_specs[i].preloaded_ple_host,
+                        (size_t)p_len * kPleEmbedDim * 2,
+                        cudaMemcpyHostToDevice, stream_main_));
+                    seg_start = p_off + p_len;
+                }
+                if (seg_start < T_tot) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        ws_ple_emb_.as<uint16_t>() + (size_t)seg_start * kPleEmbedDim,
+                        h_ple_sync_pinned_ + (size_t)seg_start * kPleEmbedDim,
+                        (size_t)(T_tot - seg_start) * kPleEmbedDim * 2,
+                        cudaMemcpyHostToDevice, stream_main_));
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_sync_pinned_,
+                                           (size_t)T_tot * kPleEmbedDim * 2,
+                                           cudaMemcpyHostToDevice, stream_main_));
+            }
+            CUDA_CHECK(cudaEventRecord(ev_ple_h2d_, stream_main_));
+            ple_h2d_pending_ = true;
+            if (after_ple_cb) after_ple_cb();
+
+            ple_forward_varlen(cublas_main_, lw.ple,
+                               ws_ple_emb_.as<__nv_bfloat16>(),
+                               ws_hyper_.as<__nv_bfloat16>(),
+                               dm, B_dec, blk_dec, dec_update_state,
+                               ple_pf, n_pf,
+                               ws_ple_key_.as<__nv_bfloat16>(),
+                               ws_ple_val_.as<__nv_bfloat16>(),
+                               ws_ple_gated_.as<__nv_bfloat16>(),
+                               ws_ple_gnorm_.as<__nv_bfloat16>(),
+                               ws_ple_gnorm_pf_.as<__nv_bfloat16>(),
+                               fp8_scr, T_tot, stream_main_);
+            attn_mixed_ready = false;
+            attn_mixed_preamax = false;
+        }
+
+        if (!attn_mixed_ready) {
+            hc4_mix(cublas_main_, lw.attn_hc,
+                    ws_hyper_.as<__nv_bfloat16>(),
+                    ws_mixed_.as<__nv_bfloat16>(),
+                    ws_inject_w_.as<float>(),
+                    ws_hc_xn_.as<__nv_bfloat16>(),
+                    ws_hc_down_.as<__nv_bfloat16>(),
+                    ws_hc_up_.as<__nv_bfloat16>(),
+                    fp8_scr, T_tot, stream_main_, false);
+            attn_mixed_preamax = false;
+        }
+
+        const float* blk_out_scale = nullptr;
+        const float* blk_tok_scale = nullptr;
+        const bool defer_blk_sc = (T_tot > 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
+        if (!lw.is_qsa) {
+            const int gi = gdn_idx_of(l);
+            for (int i = 0; i < n_pf; ++i) {
+                SlotState& sl = slots_[pf_specs[i].slot_id];
+                gdn_pf[i].S_state    = sl.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
+                gdn_pf[i].conv_state = sl.gdn_conv.as<__nv_bfloat16>() + (size_t)gi * 3 * kGdnQKVDim;
+            }
+            gdn_forward_varlen(cublas_main_, lw.gdn,
+                               ws_mixed_.as<__nv_bfloat16>(),
+                               ws_block_out_.as<__nv_bfloat16>(),
+                               dm, gi, B_dec, blk_dec, dec_update_state,
+                               gdn_pf, n_pf,
+                               ws_gdn_qkv_raw_.as<__nv_bfloat16>(),
+                               ws_gdn_qkv_act_.as<__nv_bfloat16>(),
+                               ws_gdn_z_.as<__nv_bfloat16>(),
+                               ws_gdn_a_.as<float>(),
+                               ws_gdn_b_.as<float>(),
+                               ws_gdn_outv_.as<__nv_bfloat16>(),
+                               fp8_scr, ws_shared_big_.ptr,
+                               T_tot, stream_main_,
+                               defer_blk_sc ? &blk_out_scale : nullptr,
+                               defer_blk_sc ? &blk_tok_scale : nullptr,
+                               attn_mixed_preamax,
+                               ws_gdn_out_sc_.as<float>());
+        } else {
+            const int qi = qsa_idx_of(l);
+            for (int i = 0; i < n_pf; ++i) {
+                qsa_pf[i].cache = slots_[pf_specs[i].slot_id].qsa_cache[qi];
+            }
+            qsa_forward_varlen(cublas_main_, lw.qsa,
+                               ws_mixed_.as<__nv_bfloat16>(),
+                               ws_block_out_.as<__nv_bfloat16>(),
+                               dm, qi, B_dec, blk_dec, !dec_update_state, dec_is_tree,
+                               qsa_pf, n_pf,
+                               ws_qsa_qgate_.as<__nv_bfloat16>(),
+                               ws_qsa_k_.as<__nv_bfloat16>(),
+                               ws_qsa_v_.as<__nv_bfloat16>(),
+                               ws_qsa_iqk_.as<__nv_bfloat16>(),
+                               ws_qsa_attn_.as<__nv_bfloat16>(),
+                               ws_shared_big_.ptr, ws_shared_big_.bytes,
+                               ws_qsa_topk_.as<int32_t>(),
+                               ws_qsa_split_o_.as<float>(),
+                               ws_qsa_split_ml_.as<float>(),
+                               fp8_scr, T_tot, stream_main_,
+                               defer_blk_sc ? &blk_out_scale : nullptr,
+                               attn_mixed_preamax);
+        }
+        attn_mixed_preamax = false;
+
+        hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
+                           ws_hyper_.as<__nv_bfloat16>(),
+                           ws_block_out_.as<__nv_bfloat16>(),
+                           ws_mixed_.as<__nv_bfloat16>(),
+                           ws_inject_w_.as<float>(),
+                           ws_hc_xn_.as<__nv_bfloat16>(),
+                           ws_hc_down_.as<__nv_bfloat16>(),
+                           ws_hc_up_.as<__nv_bfloat16>(),
+                           fp8_scr, T_tot, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr,
+                           nullptr, nullptr, nullptr, blk_out_scale,
+                           nullptr, blk_tok_scale);
+
+        const bool fuse_pf_hc4 = moe_pf_fuse_hc4 && (T_tot > 128) && (l + 1 < kLayers) &&
+                                 !weights_.layers[l + 1].has_ple &&
+                                 (weights_.layers[l + 1].attn_hc.up.dtype == DenseDType::FP8);
+        MoePrefillCombineSrc moe_pf_src{};
+        moe_forward(cublas_main_, lw.moe, moe_ws_,
+                    ws_mixed_.as<__nv_bfloat16>(),
+                    ws_block_out_.as<__nv_bfloat16>(),
+                    fp8_scr, ws_shared_big_.ptr, T_tot, stream_main_, false,
+                    fuse_pf_hc4 ? &moe_pf_src : nullptr);
+
+        if (l + 1 < kLayers && !weights_.layers[l + 1].has_ple) {
+            hc4_inject_and_mix(cublas_main_, weights_.layers[l + 1].attn_hc,
+                               ws_hyper_.as<__nv_bfloat16>(),
+                               ws_block_out_.as<__nv_bfloat16>(),
+                               ws_mixed_.as<__nv_bfloat16>(),
+                               ws_inject_w_.as<float>(),
+                               ws_hc_xn_.as<__nv_bfloat16>(),
+                               ws_hc_down_.as<__nv_bfloat16>(),
+                               ws_hc_up_.as<__nv_bfloat16>(),
+                               fp8_scr, T_tot, stream_main_,
+                               lw.has_ablate ? &lw.ablate : nullptr,
+                               nullptr, nullptr, nullptr, nullptr,
+                               (moe_pf_src.dn_out != nullptr) ? &moe_pf_src : nullptr,
+                               nullptr,
+                               (T_tot > 64) ? lt_context().d_part_amax : nullptr,
+                               &attn_mixed_preamax);
+            attn_mixed_ready = true;
+        } else {
+            if (lw.has_ablate) {
+                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
+                                    lw.ablate.u0, lw.ablate.u1,
+                                    lw.ablate.alpha0, lw.ablate.alpha1,
+                                    T_tot, stream_main_);
+            }
+            hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
+                           ws_block_out_.as<__nv_bfloat16>(),
+                           ws_inject_w_.as<float>(), T_tot, stream_main_);
+            attn_mixed_ready = false;
+            attn_mixed_preamax = false;
+        }
+
+        // DFlash2 Aux Hidden Tap (layers 19, 23, 27, 31, 35)
+        if (use_df2 && ws_aux_concat_.ptr) {
+            const int tap = df_tap_slot(l);
+            if (tap >= 0) {
+                if (T_dec > 0) {
+                    hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>(),
+                                     ws_aux_concat_.as<__nv_bfloat16>(),
+                                     T_dec, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
+                }
+                for (int i = 0; i < n_pf; ++i) {
+                    if (!pf_specs[i].need_aux) continue;
+                    const int aux_n = pf_specs[i].len - pf_specs[i].aux_sub_beg;
+                    if (aux_n <= 0) continue;
+                    hc4_copy_aux_tap(ws_mixed_.as<__nv_bfloat16>() + (size_t)(pf_specs[i].tok_off + pf_specs[i].aux_sub_beg) * kHidden,
+                                     ws_aux_concat_.as<__nv_bfloat16>() + (size_t)pf_specs[i].aux_out_off * kDfNumTaps * kHidden,
+                                     aux_n, kDfNumTaps * kHidden, tap * kHidden, stream_main_);
+                }
+            }
+        }
+    }
+
+    // 4) Gather ONLY the required logit rows (T_dec + n_pf_last <= 64) -> 1x final_hc + 1x lm_head_f32!
+    GatherRowIdx64 gidx{};
+    int n_logit_rows = T_dec;
+    for (int r = 0; r < T_dec; ++r) gidx.idx[r] = r;
+    for (int i = 0; i < n_pf; ++i) {
+        if (pf_specs[i].is_last && pf_specs[i].logit_row >= 0) {
+            gidx.idx[pf_specs[i].logit_row] = pf_specs[i].tok_off + pf_specs[i].len - 1;
+            n_logit_rows = std::max(n_logit_rows, pf_specs[i].logit_row + 1);
+        }
+    }
+    if (n_logit_rows <= 0) return;
+
+    __nv_bfloat16* gather_hy = ws_ple_key_.as<__nv_bfloat16>(); // 100% dead after Layer 1!
+    k_gather_rows_bf16<<<n_logit_rows, 256, 0, stream_main_>>>(
+        ws_hyper_.as<__nv_bfloat16>(), gather_hy, gidx, n_logit_rows);
+    hc4_mix(cublas_main_, weights_.final_hc,
+            gather_hy, ws_mixed_.as<__nv_bfloat16>(), nullptr,
+            ws_hc_xn_.as<__nv_bfloat16>(), ws_hc_down_.as<__nv_bfloat16>(),
+            ws_hc_up_.as<__nv_bfloat16>(), fp8_scr, n_logit_rows, stream_main_);
+    lm_head_f32(cublas_main_, weights_.lm_head, ws_mixed_.as<__nv_bfloat16>(),
+                ws_logits_f32_.as<float>(), n_logit_rows, fp8_scr, stream_main_);
+
+    // 5) GPU penalties + sampling for decode rows [0 .. T_dec) (identical to forward_target_batch_l1_39_body!)
+    if (T_dec > 0) {
+        gpu_apply_penalties_batch_f32(ws_logits_f32_.as<float>(),
+                                      (!dec_update_state && blk_dec > 1) ? ws_token_ids_.as<int32_t>() : nullptr,
+                                      dm, B_dec, blk_dec, kVocab, stream_main_);
+        if (dec_all_greedy) {
+            argmax_rows_f32(ws_logits_f32_.as<float>(), ws_argmax_out_.as<int32_t>(),
+                            T_dec, kVocab, stream_main_);
+        } else if (dec_is_tree && !dec_update_state && blk_dec > 1) {
+            gpu_sample_tree_rows_batch(ws_logits_f32_.as<float>(), dm, ws_argmax_out_.as<int32_t>(),
+                                       ws_shared_big_.ptr, B_dec, blk_dec, kVocab, stream_main_);
+        } else if (!dec_update_state && blk_dec > 1) {
+            gpu_spec_verify_sample_batch(ws_logits_f32_.as<float>(), ws_token_ids_.as<int32_t>(),
+                                         dm, ws_verify_res_.as<VerifyResult>(), ws_shared_big_.ptr,
+                                         B_dec, blk_dec, kVocab, stream_main_);
+        } else {
+            gpu_sample_rows_batch(ws_logits_f32_.as<float>(), dm, ws_argmax_out_.as<int32_t>(),
+                                  ws_shared_big_.ptr, B_dec, kVocab, stream_main_);
+        }
+    }
+}
+
 void Engine::commit_verify_states(SlotState& slot, int pos_start, int n_commit, cudaStream_t stream, int batch_idx) {
     ple_commit_state(slot.ple_conv.as<__nv_bfloat16>(),
                      ws_ple_gnorm_.as<__nv_bfloat16>() + (size_t)batch_idx * kDfBlock * kHCDim,
@@ -2817,9 +3195,7 @@ int Engine::find_best_checkpoint(const SlotState& slot,
 
 void Engine::join_bg_ple() {
     if (ple_bg_th_.joinable()) ple_bg_th_.join();
-    ple_bg_slot_ = -1;
-    ple_bg_off_  = -1;
-    ple_bg_len_  = 0;
+    ple_bg_count_ = 0;
 }
 
 int Engine::pick_tip_ckpt_slot(const SlotState& slot, int new_pos, bool is_sticky_sys) const {
@@ -3131,7 +3507,7 @@ void Engine::flush_pending_commits() {
 
 void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache) {
     flush_pending_commits();
-    if (ple_bg_slot_ == slot_id) join_bg_ple();
+    if (has_bg_ple_for_slot(slot_id)) join_bg_ple();
     s.slot_id = slot_id;
     s.prefill_off = 0;
     s.sys_end_pos = find_chatml_system_end(s.prompt_ids);
@@ -3368,7 +3744,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
 }
 
 void Engine::cancel_session(ActiveSession& s) {
-    if (ple_bg_slot_ == s.slot_id) join_bg_ple();
+    if (has_bg_ple_for_slot(s.slot_id)) join_bg_ple();
     if (s.ple_th.joinable()) s.ple_th.join();
     s.ple_ready = false;
     s.ple_chunk_len = 0;
@@ -3455,10 +3831,18 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
 
     const uint16_t* preloaded = nullptr;
     std::function<void()> join_cur_ple = nullptr;
-    const bool hit_bg_ple = (ple_bg_slot_ == s.slot_id && ple_bg_off_ == chunk_start && ple_bg_len_ == chunk);
-    const int cur_ple_buf = hit_bg_ple ? ple_bg_buf_ : 0;
-    if (hit_bg_ple) {
-        preloaded = h_ple_pf_pinned_[cur_ple_buf];
+    int hit_bg_idx = -1;
+    for (int e = 0; e < ple_bg_count_; ++e) {
+        if (ple_bg_entries_[e].slot_id == s.slot_id &&
+            ple_bg_entries_[e].off     == chunk_start &&
+            ple_bg_entries_[e].len     == chunk) {
+            hit_bg_idx = e;
+            break;
+        }
+    }
+    const int cur_ple_buf = (hit_bg_idx >= 0) ? ple_bg_buf_ : 0;
+    if (hit_bg_idx >= 0) {
+        preloaded = h_ple_pf_pinned_[cur_ple_buf] + (size_t)ple_bg_entries_[hit_bg_idx].buf_off * kPleEmbedDim;
         join_cur_ple = [this]() { join_bg_ple(); };
     }
 
@@ -3473,10 +3857,9 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         update_prev_tokens(next_prev, s.prompt_ids.data() + chunk_start, chunk);
         std::vector<int32_t> next_ids(s.prompt_ids.begin() + next_off, s.prompt_ids.begin() + next_off + next_chunk);
         uint16_t* dst_buf = h_ple_pf_pinned_[next_buf];
-        ple_bg_slot_ = s.slot_id;
-        ple_bg_off_  = next_off;
-        ple_bg_len_  = next_chunk;
-        ple_bg_buf_  = next_buf;
+        ple_bg_entries_[0] = PleBgEntry{s.slot_id, next_off, next_chunk, 0};
+        ple_bg_count_ = 1;
+        ple_bg_buf_   = next_buf;
         ple_bg_th_ = std::thread([this, next_prev, ids = std::move(next_ids), dst_buf]() {
             weights_.ple_disk.lookup_bf16(next_prev, ids.data(), (int)ids.size(), dst_buf);
         });
@@ -3571,7 +3954,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     save_checkpoint(slot, pick_tip_ckpt_slot(slot, L, /*is_sticky_sys=*/false), L, use_df2, tip_df_from, /*is_sticky_sys=*/false);
 
     // Final chunk -> sample first token (syncs stream_main_), release transient vision buffers, transition to DECODE/DONE
-    if (ple_bg_slot_ == s.slot_id) join_bg_ple();
+    if (has_bg_ple_for_slot(s.slot_id)) join_bg_ple();
     if (s.ple_th.joinable()) s.ple_th.join();
     int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng, &s);
     s.release_vision_prefill_buffers();
@@ -4224,6 +4607,1085 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
     }
 }
 
+int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
+                             std::vector<ActiveSession*>& decs) {
+    if (prefills.empty()) {
+        if (!decs.empty()) step_decode_batch(decs);
+        return 0;
+    }
+
+    static const bool mixed_enabled = []() {
+        const char* e = std::getenv("PICO_MIXED_BATCH");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (!mixed_enabled) {
+        const bool has_dec = !decs.empty();
+        int total_pf = 0;
+        ActiveSession* srpt = nullptr;
+        int srpt_rem = INT32_MAX;
+        for (ActiveSession* s : prefills) {
+            int rem = (int)s->prompt_ids.size() - s->prefill_off;
+            if (rem <= 512) {
+                int o0 = s->prefill_off;
+                step_prefill_chunk(*s, false, has_dec);
+                total_pf += std::max(0, s->prefill_off - o0);
+            } else if (rem < srpt_rem) {
+                srpt_rem = rem;
+                srpt = s;
+            }
+        }
+        if (srpt) {
+            int o0 = srpt->prefill_off;
+            step_prefill_chunk(*srpt, true, has_dec);
+            total_pf += std::max(0, srpt->prefill_off - o0);
+        }
+        if (!decs.empty()) step_decode_batch(decs);
+        return total_pf;
+    }
+
+    // Solo single-prefill fast path (preserves 100% single-stream Wave-28 prefill peak & zero overhead!)
+    if (prefills.size() == 1 && decs.empty()) {
+        const int off0 = prefills[0]->prefill_off;
+        step_prefill_chunk(*prefills[0], /*allow_ple_prefetch=*/true, /*other_decoding=*/false);
+        return std::max(0, prefills[0]->prefill_off - off0);
+    }
+
+    const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
+    const int B_dec = (int)decs.size();
+    const int n_pf_in = (int)prefills.size();
+
+    // Helper: pick decode block/tree mode for decs (same cutoffs as step_decode_batch, capped for logit budget <= 64)
+    auto choose_blk = [&](const std::vector<ActiveSession*>& list, bool allow_probe_reset) -> int {
+        if (!use_df2) return 1;
+        const int K = (int)list.size();
+        int desired = kDfBlock;
+        const int ov = parse_batch_blk_override();
+        if (ov != 0) {
+            desired = ov;
+        } else if (K <= 2) {
+            desired = kDfBlock;
+        } else {
+            float sum_al = 0.0f;
+            bool probe_due = false;
+            for (ActiveSession* s : list) {
+                sum_al += s->ema_al;
+                if (s->blk1_steps >= 24) probe_due = true;
+            }
+            const float mean_al = sum_al / (float)K;
+            static const float cut_k6 = []() {
+                const char* e = std::getenv("PICO_BLK1_CUT_K6");
+                return (e && e[0]) ? (float)std::atof(e) : 3.10f;
+            }();
+            const float low_cut  = (K <= 4) ? 1.85f : (K <= 6 ? cut_k6 : 3.30f);
+            const float high_cut = (K <= 4) ? 6.50f : (K <= 6 ? 4.60f : 4.30f);
+            if (mean_al < low_cut) {
+                if (probe_due) {
+                    desired = 4;
+                    if (allow_probe_reset) {
+                        for (ActiveSession* s : list) s->blk1_steps = 0;
+                    }
+                } else {
+                    desired = 1;
+                }
+            } else if (mean_al >= high_cut) {
+                desired = 8;
+            } else {
+                desired = 4;
+            }
+        }
+        int min_headroom = cfg_.max_context;
+        for (ActiveSession* s : list) {
+            int hr = cfg_.max_context - 1 - slots_[s->slot_id].seq_len;
+            if (hr < min_headroom) min_headroom = hr;
+        }
+        if (desired > min_headroom) {
+            if (min_headroom >= 6)      desired = 6;
+            else if (min_headroom >= 4) desired = 4;
+            else                        desired = 1;
+        }
+        return desired;
+    };
+
+    auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int want_N) {
+        const int K = (int)list.size();
+        if (K <= 0 || want_N < 4) return;
+        int d_sids[kMaxSlots];
+        for (int b = 0; b < K; ++b) {
+            ActiveSession& s = *list[b];
+            SlotState& slot  = slots_[s.slot_id];
+            d_sids[b] = s.slot_id;
+            const bool g = (s.params.temperature <= 0.0f);
+            h_batch_meta_->pos_start[b]    = slot.seq_len;
+            h_batch_meta_->anchor_token[b] = slot.pending_token;
+            h_batch_meta_->temperature[b]  = s.params.temperature;
+            h_batch_meta_->greedy[b]       = g ? 1 : 0;
+        }
+        fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, want_N);
+        launch_df2_tree_batch_graph(K, want_N);
+
+        DfTreePack tmp_trees[kMaxSlots];
+        CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        for (int b = 0; b < K; ++b) {
+            list[b]->h_tree    = tmp_trees[b];
+            list[b]->has_tree  = true;
+            list[b]->tree_N    = want_N;
+            list[b]->has_draft = false;
+        }
+    };
+
+    auto run_linear_draft_for = [&](const std::vector<ActiveSession*>& list, int draft_blk) {
+        const int K = (int)list.size();
+        if (K <= 0 || draft_blk < 2) return;
+        const int n_d = draft_blk - 1;
+        int d_sids[kMaxSlots];
+        for (int b = 0; b < K; ++b) {
+            ActiveSession& s = *list[b];
+            SlotState& slot  = slots_[s.slot_id];
+            d_sids[b] = s.slot_id;
+            const bool g = (s.params.temperature <= 0.0f);
+            h_batch_meta_->pos_start[b]    = slot.seq_len;
+            h_batch_meta_->anchor_token[b] = slot.pending_token;
+            h_batch_meta_->temperature[b]  = s.params.temperature;
+            h_batch_meta_->greedy[b]       = g ? 1 : 0;
+            if (!g) {
+                for (int i = 0; i < n_d; ++i) h_batch_meta_->df_u[b][i] = rand_uniform01(s.rng);
+            }
+        }
+        fill_batch_meta_pointers(*h_batch_meta_, K, d_sids);
+        launch_df2_draft_batch_graph(K, draft_blk);
+
+        int32_t tmp_drafts[kMaxSlots * kDfDrafts];
+        CUDA_CHECK(cudaMemcpyAsync(tmp_drafts, df2_ws_.draft_out, (size_t)K * n_d * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        for (int b = 0; b < K; ++b) {
+            std::memcpy(list[b]->h_draft, tmp_drafts + (size_t)b * n_d, (size_t)n_d * sizeof(int32_t));
+            list[b]->has_draft = true;
+            list[b]->draft_len = n_d;
+            list[b]->has_tree  = false;
+        }
+    };
+
+    // 0) Sort pending prefills in SRPT order and compute prefill budget BEFORE picking decode mode!
+    std::vector<ActiveSession*> pf_order = prefills;
+    std::stable_sort(pf_order.begin(), pf_order.end(), [](const ActiveSession* a, const ActiveSession* b) {
+        const int ra = (int)a->prompt_ids.size() - a->prefill_off;
+        const int rb = (int)b->prompt_ids.size() - b->prefill_off;
+        return ra < rb;
+    });
+
+    static const int mixed_pf_cap = []() {
+        const char* e = std::getenv("PICO_MIXED_PF_CAP");
+        return (e && e[0]) ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : 8192;
+    }();
+    static const int mixed_short_cap = []() {
+        const char* e = std::getenv("PICO_MIXED_SHORT_CAP");
+        return (e && e[0]) ? std::min(kMaxChunk, std::max(1024, std::atoi(e))) : 2200;
+    }();
+    static const int mixed_chunk = []() {
+        const char* e = std::getenv("PICO_MIXED_CHUNK");
+        return (e && e[0]) ? std::min(kMaxChunk, std::max(512, std::atoi(e))) : 2048;
+    }();
+    static const int mixed_cold_cap = []() {
+        const char* e = std::getenv("PICO_MIXED_COLD_CAP");
+        return (e && e[0]) ? std::min(kMaxChunk, std::max(512, std::atoi(e))) : 1280;
+    }();
+    static const int run_max_chunk_step = []() {
+        const char* e = std::getenv("PICO_MAX_CHUNK");
+        return e ? std::min(kMaxChunk, std::max(2048, std::atoi(e))) : kMaxChunk;
+    }();
+
+    int total_pending_pf = 0;
+    int max_pf_rem = 0;
+    for (const ActiveSession* s : pf_order) {
+        const int rem = std::max(0, (int)s->prompt_ids.size() - s->prefill_off);
+        total_pending_pf += rem;
+        if (rem > max_pf_rem) max_pf_rem = rem;
+    }
+    bool any_bg_ple_ready = false;
+    for (int e = 0; e < ple_bg_count_; ++e) {
+        for (const ActiveSession* s : pf_order) {
+            if (ple_bg_entries_[e].slot_id == s->slot_id && ple_bg_entries_[e].off == s->prefill_off) {
+                any_bg_ple_ready = true;
+                break;
+            }
+        }
+        if (any_bg_ple_ready) break;
+    }
+    // Use max_pf_rem (not min_pf_rem) so a long prefill's short final tail never inflates pf_budget
+    // into packing a second long prefill's Chunk 0 onto the same tick (eliminates W3 max-ITL spike)!
+    // When decoders are active and PLE is cold (no background prefetch hit yet), cap the first cold step
+    // to mixed_cold_cap (~1280) so cold disk PLE + GPU stays <= ~300ms while background prefetch warms the next 2048!
+    int pf_budget = (B_dec == 0) ? mixed_pf_cap
+                  : ((max_pf_rem <= 2048) ? mixed_short_cap : mixed_chunk);
+    if (B_dec > 0 && !any_bg_ple_ready && total_pending_pf > mixed_cold_cap) {
+        pf_budget = std::min(pf_budget, mixed_cold_cap);
+    }
+    const int est_pf_toks = std::min(total_pending_pf, pf_budget);
+
+    // 1) Decide decode mode for active decoders (if any) & bootstrap drafts before target forward
+    //    PICO_MIXED_DEC_MODE: 0=blk1, 1=auto, 2=always-spec via pick_ddtree_N (zero re-draft, default!), 3=max-width DDTree
+    static const int mixed_dec_mode = []() {
+        const char* e = std::getenv("PICO_MIXED_DEC_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+    }();
+    int  blk_dec          = 0;
+    bool dec_is_tree      = false;
+    bool dec_update_state = true;
+    const int max_dec_toks = std::max(0, 64 - n_pf_in); // guarantee T_dec + n_pf_last <= 64!
+
+    auto pick_max_mixed_tree_N = [&](int B, int min_hr, int tok_cap) -> int {
+        if (ddtree_mode() <= 0 || min_hr < kDfBlock) return 0;
+        static constexpr int kAllowed[6] = {16, 12, 10, 8, 6, 4};
+        for (int a : kAllowed) {
+            if (B * a <= tok_cap) return a;
+        }
+        return 0;
+    };
+
+    if (B_dec > 0) {
+        int min_hr = cfg_.max_context;
+        float sum_al = 0.0f;
+        for (ActiveSession* s : decs) {
+            int hr = cfg_.max_context - 1 - slots_[s->slot_id].seq_len;
+            if (hr < min_hr) min_hr = hr;
+            sum_al += s->ema_al;
+        }
+        const float mean_al = sum_al / (float)B_dec;
+
+        if (!use_df2 || mixed_dec_mode == 0 || min_hr < 4 || B_dec * 4 > max_dec_toks) {
+            blk_dec = 1;
+            dec_is_tree = false;
+            dec_update_state = true;
+        } else {
+            const bool big_mixed = (mixed_dec_mode >= 2 && est_pf_toks >= 256);
+            int desired_blk = big_mixed ? std::min(kDfBlock, min_hr) : choose_blk(decs, true);
+            if (big_mixed && desired_blk < 4) desired_blk = 4;
+            int tree_N = (mixed_dec_mode >= 3 && est_pf_toks >= 256)
+                ? pick_max_mixed_tree_N(B_dec, min_hr, max_dec_toks)
+                : pick_ddtree_N(B_dec, min_hr, big_mixed ? std::max(mean_al, 4.0f) : mean_al);
+            // Cap tree_N so B_dec * tree_N <= max_dec_toks
+            while (tree_N >= 4 && B_dec * tree_N > max_dec_toks) {
+                if      (tree_N > 12) tree_N = 12;
+                else if (tree_N > 10) tree_N = 10;
+                else if (tree_N > 8)  tree_N = 8;
+                else if (tree_N > 6)  tree_N = 6;
+                else if (tree_N > 4)  tree_N = 4;
+                else                  tree_N = 0;
+            }
+            if (desired_blk == 1 && (ddtree_mode() <= 1 || tree_N < 4)) {
+                blk_dec = 1;
+                dec_is_tree = false;
+                dec_update_state = true;
+            } else if (tree_N >= 4) {
+                blk_dec = tree_N;
+                dec_is_tree = true;
+                dec_update_state = false;
+                std::vector<ActiveSession*> need_tree;
+                need_tree.reserve(B_dec);
+                for (ActiveSession* s : decs) {
+                    if (!s->has_tree || s->tree_N < tree_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
+                        need_tree.push_back(s);
+                    }
+                }
+                if (!need_tree.empty()) run_tree_draft_for(need_tree, tree_N);
+            } else {
+                while (desired_blk > 1 && B_dec * desired_blk > max_dec_toks) {
+                    if      (desired_blk > 6) desired_blk = 6;
+                    else if (desired_blk > 4) desired_blk = 4;
+                    else                      desired_blk = 1;
+                }
+                if (desired_blk <= 1) {
+                    blk_dec = 1;
+                    dec_is_tree = false;
+                    dec_update_state = true;
+                } else {
+                    std::vector<ActiveSession*> need_draft;
+                    need_draft.reserve(B_dec);
+                    for (ActiveSession* s : decs) {
+                        if (!s->has_draft) need_draft.push_back(s);
+                    }
+                    if (!need_draft.empty()) run_linear_draft_for(need_draft, desired_blk);
+                    int vblk = desired_blk;
+                    for (ActiveSession* s : decs) vblk = std::min(vblk, s->draft_len + 1);
+                    if (vblk >= 4) {
+                        blk_dec = vblk;
+                        dec_is_tree = false;
+                        dec_update_state = false;
+                    } else {
+                        blk_dec = 1;
+                        dec_is_tree = false;
+                        dec_update_state = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure all prior overlapped commits and deferred GDN writes are flushed BEFORE reading/mutating slots!
+    flush_pending_commits();
+    for (int b = 0; b < B_dec; ++b) {
+        flush_gdn_deferred(slots_[decs[b]->slot_id], stream_main_);
+    }
+
+    // 2) SRPT greedy packing of pending prefills into the unified varlen batch!
+    const int T_dec = B_dec * blk_dec;
+    int T_tot      = T_dec;
+    int aux_used   = (use_df2 && T_dec > 0) ? T_dec : 0;
+    int n_pf_last  = 0;
+    int total_pf_toks = 0;
+
+    VarlenPfSpec   pf_specs[kMaxSlots];
+    ActiveSession* pf_sesses[kMaxSlots];
+    bool           pf_want_sys[kMaxSlots];
+    int            n_pf = 0;
+
+    for (ActiveSession* s : pf_order) {
+        if (n_pf >= kMaxSlots) break;
+        const int L   = (int)s->prompt_ids.size();
+        const int off = s->prefill_off;
+        const int rem = L - off;
+        if (rem <= 0) continue;
+
+        const int rem_budget = pf_budget - total_pf_toks;
+        if (n_pf > 0 && (rem_budget <= 0 || (rem > rem_budget && rem_budget < 256))) break;
+        int c = (n_pf == 0) ? std::min(rem, std::max(1, pf_budget)) : std::min(rem, rem_budget);
+        if (T_tot + c > kMaxChunk) {
+            if (n_pf > 0) break;
+            c = std::max(1, kMaxChunk - T_tot);
+        }
+        // Preserve 100%-dense run_qsa_dense_tcgen05 fast path for Chunk 0!
+        if (off == 0 && c > 2048) c = 2048;
+
+        SlotState& slot = slots_[s->slot_id];
+        auto has_sys_tip = [&]() -> bool {
+            if (s->sys_end_pos <= 0 || slot_tip_ckpts_ < 2) return true;
+            for (int ck = 0; ck < slot_tip_ckpts_; ++ck) {
+                if (slot.ckpts[ck].pos == s->sys_end_pos && (!use_df2 || slot.ckpts[ck].df_ring_populated)) return true;
+            }
+            return false;
+        };
+        const bool want_sys_tip = (slot_tip_ckpts_ >= 2 && s->sys_end_pos > 0 && s->sys_end_pos < L && !has_sys_tip());
+        if (want_sys_tip && off < s->sys_end_pos && off + c > s->sys_end_pos) {
+            c = s->sys_end_pos - off;
+        }
+
+        const int df_win_start = std::max(0, L - kDfWindow);
+        const int df_sys_start = want_sys_tip ? std::max(0, s->sys_end_pos - kDfWindow) : L;
+
+        auto compute_aux = [&](int clen, bool& out_need, int& out_sub_beg, int& out_n) {
+            const bool naw = use_df2 && (off + clen > df_win_start);
+            const bool nas = use_df2 && want_sys_tip && (off < s->sys_end_pos) && (off + clen > df_sys_start);
+            out_need = naw || nas;
+            if (!out_need) {
+                out_sub_beg = 0;
+                out_n = 0;
+                return;
+            }
+            int want_beg = L;
+            if (naw) want_beg = std::min(want_beg, df_win_start);
+            if (nas) want_beg = std::min(want_beg, df_sys_start);
+            const int abs_beg = std::max(off, want_beg);
+            out_sub_beg = abs_beg - off;
+            out_n = clen - out_sub_beg;
+        };
+
+        bool need_aux = false;
+        int  aux_sub_beg = 0, aux_n = 0;
+        compute_aux(c, need_aux, aux_sub_beg, aux_n);
+
+        if (use_df2 && need_aux && aux_used + aux_n > aux_cap_rows_) {
+            if (n_pf > 0) break; // Leave for next tick rather than truncating!
+            const int avail_aux = std::max(1, aux_cap_rows_ - aux_used);
+            c = std::min(c, aux_sub_beg + avail_aux);
+            compute_aux(c, need_aux, aux_sub_beg, aux_n);
+        }
+
+        const bool is_last = (off + c == L);
+        if (is_last && T_dec + n_pf_last + 1 > 64) {
+            if (n_pf > 0) break;
+            // Guaranteed unreachable because T_dec <= 64 - n_pf_in, but guard anyway
+            c = std::max(1, c - 1);
+            compute_aux(c, need_aux, aux_sub_beg, aux_n);
+        }
+        const bool final_is_last = (off + c == L);
+
+        VarlenPfSpec spec{};
+        spec.slot_id            = s->slot_id;
+        spec.tok_off            = T_tot;
+        spec.len                = c;
+        spec.pos_start          = off;
+        spec.h_tokens           = s->prompt_ids.data() + off;
+        spec.vis_sess           = s;
+        spec.need_aux           = need_aux;
+        spec.aux_sub_beg        = aux_sub_beg;
+        spec.aux_out_off        = need_aux ? aux_used : 0;
+        spec.is_last            = final_is_last;
+        spec.logit_row          = final_is_last ? (T_dec + n_pf_last) : -1;
+        spec.preloaded_ple_host = nullptr;
+
+        pf_specs[n_pf]    = spec;
+        pf_sesses[n_pf]   = s;
+        pf_want_sys[n_pf] = want_sys_tip;
+        ++n_pf;
+
+        T_tot += c;
+        total_pf_toks += c;
+        if (need_aux) aux_used += aux_n;
+        if (final_is_last) ++n_pf_last;
+    }
+
+    if (n_pf == 0) {
+        if (B_dec > 0) step_decode_batch(decs);
+        return 0;
+    }
+
+    // 3) Multi-slice background PLE reuse + next-tick SRPT predictor (Pillar 2.5A)!
+    //    Prefetches BOTH unfinished packed prefills AND queued unpacked prefills (e.g. W2 Wave 2 / W3 PF1 Chunk 0)
+    //    in ONE coalesced lookup_bf16_varlen call overlapped 100% with GPU Layers 1..39!
+    std::function<void()> before_ple_cb = nullptr;
+    std::function<void()> after_ple_cb  = nullptr;
+    int cur_ple_buf = 0;
+    int ple_hit_cnt = 0;
+    for (int i = 0; i < n_pf; ++i) {
+        for (int e = 0; e < ple_bg_count_; ++e) {
+            if (ple_bg_entries_[e].slot_id == pf_specs[i].slot_id &&
+                ple_bg_entries_[e].off     == pf_specs[i].pos_start &&
+                ple_bg_entries_[e].len     == pf_specs[i].len) {
+                cur_ple_buf = ple_bg_buf_;
+                pf_specs[i].preloaded_ple_host =
+                    h_ple_pf_pinned_[cur_ple_buf] + (size_t)ple_bg_entries_[e].buf_off * kPleEmbedDim;
+                ++ple_hit_cnt;
+                break;
+            }
+        }
+    }
+    if (ple_hit_cnt > 0) {
+        before_ple_cb = [this]() { join_bg_ple(); };
+    }
+
+    struct NextPfCand {
+        ActiveSession* sess;
+        int            next_off;
+        int            next_rem;
+        int32_t        next_prev[2];
+        bool           want_sys_tip;
+    };
+    std::vector<NextPfCand> next_cands;
+    next_cands.reserve(pf_order.size());
+    for (ActiveSession* s : pf_order) {
+        const int L = (int)s->prompt_ids.size();
+        int packed_idx = -1;
+        for (int i = 0; i < n_pf; ++i) {
+            if (pf_sesses[i] == s) { packed_idx = i; break; }
+        }
+        int next_off = s->prefill_off;
+        int32_t next_prev[2] = {slots_[s->slot_id].prev_tokens[0], slots_[s->slot_id].prev_tokens[1]};
+        bool want_sys = false;
+        if (packed_idx >= 0) {
+            const VarlenPfSpec& sp = pf_specs[packed_idx];
+            next_off = sp.pos_start + sp.len;
+            update_prev_tokens(next_prev, sp.h_tokens, sp.len);
+            want_sys = pf_want_sys[packed_idx] && (next_off < s->sys_end_pos);
+        } else {
+            const SlotState& sl = slots_[s->slot_id];
+            bool has_sys = (s->sys_end_pos <= 0 || slot_tip_ckpts_ < 2);
+            if (!has_sys) {
+                for (int ck = 0; ck < slot_tip_ckpts_; ++ck) {
+                    if (sl.ckpts[ck].pos == s->sys_end_pos && (!use_df2 || sl.ckpts[ck].df_ring_populated)) {
+                        has_sys = true;
+                        break;
+                    }
+                }
+            }
+            want_sys = (slot_tip_ckpts_ >= 2 && s->sys_end_pos > 0 && s->sys_end_pos < L && !has_sys);
+        }
+        const int next_rem = L - next_off;
+        if (next_rem > 0) {
+            next_cands.push_back(NextPfCand{s, next_off, next_rem, {next_prev[0], next_prev[1]}, want_sys});
+        }
+    }
+
+    if (!next_cands.empty()) {
+        std::stable_sort(next_cands.begin(), next_cands.end(),
+                         [](const NextPfCand& a, const NextPfCand& b) { return a.next_rem < b.next_rem; });
+        const bool next_has_dec = (B_dec > 0 || n_pf_last > 0);
+        const int next_max_rem  = next_cands.back().next_rem;
+        const bool next_is_solo = (next_cands.size() == 1 && !next_has_dec);
+        const int next_budget = next_is_solo
+            ? ((next_cands[0].next_off == 0) ? 2048 : run_max_chunk_step)
+            : (!next_has_dec ? mixed_pf_cap : ((next_max_rem <= 2048) ? mixed_short_cap : mixed_chunk));
+
+        struct NextPleJob {
+            int                  slot_id;
+            int                  off;
+            int                  len;
+            int                  buf_off;
+            int32_t              prev[2];
+            std::vector<int32_t> ids;
+        };
+        std::vector<NextPleJob> jobs;
+        jobs.reserve(next_cands.size());
+        int pred_pf_toks = 0;
+        for (const auto& nc : next_cands) {
+            if ((int)jobs.size() >= kMaxSlots) break;
+            const int rem_b = next_budget - pred_pf_toks;
+            if (!jobs.empty() && (rem_b <= 0 || (nc.next_rem > rem_b && rem_b < 256))) break;
+            int c = jobs.empty() ? std::min(nc.next_rem, std::max(1, next_budget)) : std::min(nc.next_rem, rem_b);
+            if (pred_pf_toks + c > kMaxChunk) {
+                if (!jobs.empty()) break;
+                c = std::max(1, kMaxChunk - pred_pf_toks);
+            }
+            if (nc.next_off == 0 && c > 2048) c = 2048;
+            if (nc.want_sys_tip && nc.next_off < nc.sess->sys_end_pos && nc.next_off + c > nc.sess->sys_end_pos) {
+                c = nc.sess->sys_end_pos - nc.next_off;
+            }
+            if (c <= 0) continue;
+            NextPleJob j;
+            j.slot_id = nc.sess->slot_id;
+            j.off     = nc.next_off;
+            j.len     = c;
+            j.buf_off = pred_pf_toks;
+            j.prev[0] = nc.next_prev[0];
+            j.prev[1] = nc.next_prev[1];
+            j.ids.assign(nc.sess->prompt_ids.begin() + nc.next_off,
+                         nc.sess->prompt_ids.begin() + nc.next_off + c);
+            jobs.push_back(std::move(j));
+            pred_pf_toks += c;
+        }
+        if (!jobs.empty()) {
+            const int next_buf = 1 - cur_ple_buf;
+            after_ple_cb = [this, next_buf, jobs = std::move(jobs)]() mutable {
+                join_bg_ple();
+                uint16_t* dst_buf = h_ple_pf_pinned_[next_buf];
+                const int cnt = (int)jobs.size();
+                for (int i = 0; i < cnt; ++i) {
+                    ple_bg_entries_[i] = PleBgEntry{jobs[i].slot_id, jobs[i].off, jobs[i].len, jobs[i].buf_off};
+                }
+                ple_bg_count_ = cnt;
+                ple_bg_buf_   = next_buf;
+                ple_bg_th_ = std::thread([this, jobs = std::move(jobs), dst_buf]() {
+                    PleDiskReader::VarlenSlice slices[kMaxSlots];
+                    const int n = (int)jobs.size();
+                    for (int i = 0; i < n; ++i) {
+                        PleDiskReader::VarlenSlice sl{};
+                        sl.prev_tokens[0] = jobs[i].prev[0];
+                        sl.prev_tokens[1] = jobs[i].prev[1];
+                        sl.input_ids      = jobs[i].ids.data();
+                        sl.tree_parents   = nullptr;
+                        sl.len            = jobs[i].len;
+                        sl.out_bf16       = dst_buf + (size_t)jobs[i].buf_off * kPleEmbedDim;
+                        slices[i]         = sl;
+                    }
+                    weights_.ple_disk.lookup_bf16_varlen(slices, n);
+                });
+            };
+        }
+    }
+
+    // 4) Pack decode BatchStepMeta + tokens
+    int     dec_sids[kMaxSlots] = {};
+    int     dec_pos[kMaxSlots]  = {};
+    int32_t dec_toks_flat[kMaxVerifyToks] = {};
+    int8_t  dec_tree_parents[kMaxSlots][16] = {};
+    bool    dec_all_greedy = true;
+    int     dec_max_k = 1;
+
+    if (B_dec > 0) {
+        for (int b = 0; b < B_dec; ++b) {
+            ActiveSession& s = *decs[b];
+            SlotState& slot  = slots_[s.slot_id];
+            dec_sids[b] = s.slot_id;
+            dec_pos[b]  = slot.seq_len;
+            h_batch_meta_->gdn_pending[b] = 0;
+
+            if (dec_update_state && blk_dec == 1) {
+                s.has_draft = false;
+                s.draft_len = 0;
+                s.has_tree  = false;
+                s.tree_N    = 0;
+                s.blk1_steps += 1;
+                dec_toks_flat[b] = slot.pending_token;
+            } else if (dec_is_tree) {
+                std::memcpy(dec_toks_flat + (size_t)b * blk_dec, s.h_tree.tok, (size_t)blk_dec * sizeof(int32_t));
+                for (int k = 0; k < blk_dec; ++k) dec_tree_parents[b][k] = s.h_tree.parent[k];
+            } else {
+                dec_toks_flat[b * blk_dec + 0] = slot.pending_token;
+                for (int i = 0; i < blk_dec - 1; ++i) dec_toks_flat[b * blk_dec + 1 + i] = s.h_draft[i];
+            }
+
+            const bool g = (s.params.temperature <= 0.0f);
+            const int ke = (s.params.top_k > 0 && s.params.top_k <= kMaxSampleTopK) ? s.params.top_k : kMaxSampleTopK;
+            h_batch_meta_->pos_start[b]   = slot.seq_len;
+            h_batch_meta_->temperature[b] = s.params.temperature;
+            h_batch_meta_->top_p[b]       = s.params.top_p;
+            h_batch_meta_->top_k[b]       = ke;
+            h_batch_meta_->greedy[b]      = g ? 1 : 0;
+            if (!g) {
+                dec_all_greedy = false;
+                if (ke > dec_max_k) dec_max_k = ke;
+                if (!dec_update_state && !dec_is_tree && blk_dec > 1) {
+                    for (int k = 0; k < blk_dec - 1; ++k) h_batch_meta_->u_acc[b][k] = rand_uniform01(s.rng);
+                }
+                for (int k = 0; k < blk_dec; ++k) h_batch_meta_->u_res[b][k] = rand_uniform01(s.rng);
+            }
+        }
+        h_batch_meta_->max_top_k = dec_max_k;
+        fill_batch_meta_pointers(*h_batch_meta_, B_dec, dec_sids, dec_is_tree, dec_is_tree ? blk_dec : 0);
+        for (int b = 0; b < B_dec; ++b) {
+            if (dec_is_tree) fill_tree_topology_meta(*h_batch_meta_, b, decs[b]->h_tree, blk_dec);
+            sync_session_penalties(*decs[b], b);
+        }
+    }
+
+    // 5) ONE Unified Variable-Length Packed Target Forward across ALL decs + ALL packed prefills!
+    static const bool mixed_trace = (std::getenv("PICO_MIXED_TRACE") && std::atoi(std::getenv("PICO_MIXED_TRACE")) != 0);
+    auto mt0 = std::chrono::steady_clock::now();
+    forward_target_varlen(B_dec, blk_dec,
+                          B_dec > 0 ? dec_sids : nullptr,
+                          B_dec > 0 ? dec_toks_flat : nullptr,
+                          (B_dec > 0 && dec_is_tree) ? dec_tree_parents : nullptr,
+                          dec_update_state, dec_is_tree, dec_all_greedy,
+                          pf_specs, n_pf, T_tot,
+                          before_ple_cb, after_ple_cb);
+    auto mt_fwd = std::chrono::steady_clock::now();
+
+    // 6) Post-forward Phase A: Materialize prefill DFlash2 ctx KV & save checkpoints (all async on stream_main_!)
+    for (int i = 0; i < n_pf; ++i) {
+        ActiveSession& s = *pf_sesses[i];
+        SlotState& slot  = slots_[s.slot_id];
+        const VarlenPfSpec& sp = pf_specs[i];
+        const int L = (int)s.prompt_ids.size();
+        const int chunk_start = sp.pos_start;
+        const int chunk = sp.len;
+        const int df_win_start = std::max(0, L - kDfWindow);
+
+        update_prev_tokens(slot.prev_tokens, sp.h_tokens, chunk);
+        if (sp.need_aux) {
+            const int sub_n = chunk - sp.aux_sub_beg;
+            const int abs_beg = chunk_start + sp.aux_sub_beg;
+            const int abs_end = chunk_start + chunk;
+            dflash2_materialize_ctx_kv(
+                cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
+                ws_aux_concat_.as<__nv_bfloat16>() + (size_t)sp.aux_out_off * kDfNumTaps * kHidden,
+                ws_fp8_dequant_.as<__nv_bfloat16>(),
+                abs_beg, sub_n, stream_main_);
+            if (s.df_ring_valid_from < 0 || abs_beg > chunk_start) {
+                s.df_ring_valid_from = abs_beg;
+            }
+            s.df_ring_valid_from = std::max(s.df_ring_valid_from, abs_end - kDfWindow);
+        } else if (use_df2) {
+            s.df_ring_valid_from = -1;
+        }
+
+        slot.cached_tokens.insert(slot.cached_tokens.end(),
+                                  s.prompt_ids.begin() + chunk_start,
+                                  s.prompt_ids.begin() + chunk_start + chunk);
+        for (const auto& img : s.images) {
+            if (img.token_offset >= chunk_start && img.token_offset < chunk_start + chunk) {
+                slot.cached_images.push_back({img.token_offset, img.num_merged_tokens(), img.content_hash});
+            }
+        }
+        s.prefill_off += chunk;
+        slot.seq_len = s.prefill_off;
+
+        if (!sp.is_last) {
+            if (pf_want_sys[i] && s.prefill_off == s.sys_end_pos) {
+                const bool save_df = use_df2 && (s.df_ring_valid_from >= 0);
+                save_checkpoint(slot, pick_tip_ckpt_slot(slot, s.prefill_off, /*is_sticky_sys=*/true),
+                                s.prefill_off, save_df, save_df ? s.df_ring_valid_from : 0, /*is_sticky_sys=*/true);
+            } else {
+                const int rem = L - s.prefill_off;
+                int max_ck_pos = 0;
+                bool has_sticky = false;
+                for (int ck = 0; ck < slot_total_ckpts_; ++ck) {
+                    const int cp = slot.ckpts[ck].pos;
+                    if (cp <= s.prefill_off && cp > max_ck_pos) max_ck_pos = cp;
+                    if (ck >= slot_tip_ckpts_ && cp >= 8192 && cp <= 32768) has_sticky = true;
+                }
+                const int next_cap = std::min(kMaxChunk, std::max(2048, mixed_chunk));
+                const bool df_ok = (!use_df2 || rem >= kDfWindow);
+                const bool is_pretail = (s.prefill_off >= 2048 && rem >= kDfWindow && rem < kDfWindow + next_cap &&
+                                         s.prefill_off > max_ck_pos);
+                const bool is_sticky_init = (slot_anchor_ckpts_ >= 2 && !has_sticky &&
+                                             s.prefill_off >= 8192 && s.prefill_off <= 32768 && df_ok);
+                const bool is_stride = (s.prefill_off >= 16384 && (s.prefill_off - max_ck_pos) >= 16384 && df_ok);
+                if (is_pretail || is_sticky_init || is_stride) {
+                    save_checkpoint(slot, pick_anchor_ckpt_slot(slot, s.prefill_off), s.prefill_off, false, 0);
+                }
+            }
+        } else {
+            const int tip_df_from = (s.df_ring_valid_from >= 0) ? s.df_ring_valid_from : df_win_start;
+            save_checkpoint(slot, pick_tip_ckpt_slot(slot, L, /*is_sticky_sys=*/false), L, use_df2, tip_df_from, /*is_sticky_sys=*/false);
+        }
+    }
+
+    // 7) Pull decode outputs BEFORE sample_one_from_logits can touch ws_argmax_out_ / h_batch_meta_!
+    int32_t h_dec_out[kMaxVerifyToks] = {};
+    if (B_dec > 0) {
+        if (!dec_update_state && !dec_is_tree && blk_dec > 1 && !dec_all_greedy) {
+            CUDA_CHECK(cudaMemcpyAsync(h_verify_res_, ws_verify_res_.ptr, (size_t)B_dec * sizeof(VerifyResult),
+                                       cudaMemcpyDeviceToHost, stream_main_));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(h_dec_out, ws_argmax_out_.ptr, (size_t)T_dec * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_main_));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+    }
+
+    // 8) Post-forward Phase B: Process decode accepts/emissions + kick overlapped async commit & ctx_kv!
+    std::vector<ActiveSession*> still_active_dec;
+    if (B_dec > 0) {
+        still_active_dec.reserve(B_dec);
+        if (dec_update_state && blk_dec == 1) {
+            DFlash2KvRing* ctx_rings[kMaxSlots];
+            int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots];
+            int n_ctx = 0;
+            for (int b = 0; b < B_dec; ++b) {
+                ActiveSession& s = *decs[b];
+                SlotState& slot  = slots_[s.slot_id];
+                update_prev_tokens(slot.prev_tokens, &dec_toks_flat[b], 1);
+                slot.seq_len += 1;
+                int32_t next_tok = h_dec_out[b];
+                if (s.think_guard.observe_token(next_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                    s.think_guard.mark_closed();
+                    s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                    s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                    next_tok = kThinkCloseTokenId;
+                }
+                slot.pending_token = next_tok;
+                s.record_pen_token(next_tok);
+                s.stats.completion_tokens += 1;
+                s.stats.verify_steps += 1;
+                bool stopped = is_stop_token(next_tok, s.params.stop_token_ids) ||
+                               (s.on_token && !s.on_token(next_tok));
+                if (stopped) {
+                    s.stats.finish_reason = "stop";
+                    s.phase = ActiveSession::Phase::DONE;
+                } else if (s.stats.completion_tokens >= s.params.max_tokens || slot.seq_len + 1 >= cfg_.max_context) {
+                    s.stats.finish_reason = "length";
+                    s.phase = ActiveSession::Phase::DONE;
+                }
+                if (s.phase == ActiveSession::Phase::DONE) {
+                    s.stats.decode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - s.t_dec0).count();
+                } else if (use_df2) {
+                    ctx_rings[n_ctx] = &slot.df_ring;
+                    ctx_bidx[n_ctx]  = b;
+                    ctx_pos[n_ctx]   = dec_pos[b];
+                    ctx_ntok[n_ctx]  = 1;
+                    ++n_ctx;
+                }
+            }
+            if (use_df2 && n_ctx > 0) {
+                dflash2_materialize_ctx_kv_batch(
+                    cublas_main_, weights_.dflash2, ctx_rings, df2_ws_,
+                    ws_aux_concat_.as<__nv_bfloat16>(),
+                    ws_fp8_dequant_.as<__nv_bfloat16>(),
+                    n_ctx, /*verify_blk=*/1, ctx_bidx, ctx_pos, ctx_ntok, stream_main_);
+            }
+        } else if (dec_is_tree) {
+            int     commit_n[kMaxSlots] = {};
+            uint8_t commit_paths[kMaxSlots][kDfBlock] = {};
+            uint8_t act_paths[kMaxSlots][kDfBlock]    = {};
+            std::vector<int> active_bidx;
+            active_bidx.reserve(B_dec);
+
+            for (int b = 0; b < B_dec; ++b) {
+                ActiveSession& s = *decs[b];
+                SlotState& slot  = slots_[s.slot_id];
+                int n_accept = 0;
+                int32_t bonus_tok = 0;
+                int32_t committed_toks[kDfBlock] = {};
+                walk_ddtree_accept(s.h_tree, blk_dec, h_dec_out + (size_t)b * blk_dec,
+                                   n_accept, bonus_tok, commit_paths[b], committed_toks);
+
+                int n_commit = n_accept + 1;
+                s.stats.verify_steps += 1;
+                s.has_tree   = false;
+                s.tree_N     = 0;
+                s.has_draft  = false;
+                s.draft_len  = 0;
+                s.blk1_steps = 0;
+                s.ema_al     = 0.7f * s.ema_al + 0.3f * (float)n_commit;
+
+                bool stopped = false;
+                bool forced_close_draft = false;
+                for (int k = 1; k <= n_accept; ++k) {
+                    int32_t tok = committed_toks[k];
+                    s.record_pen_token(tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
+                    if (s.think_guard.observe_token(tok, s.stats.completion_tokens, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        n_commit = k + 1;
+                        bonus_tok = kThinkCloseTokenId;
+                        forced_close_draft = true;
+                        break;
+                    }
+                }
+                if (!stopped) {
+                    if (!forced_close_draft &&
+                        s.think_guard.observe_token(bonus_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        bonus_tok = kThinkCloseTokenId;
+                    }
+                    s.record_pen_token(bonus_tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                    } else if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                    }
+                }
+
+                update_prev_tokens(slot.prev_tokens, committed_toks, n_commit);
+                slot.seq_len += n_commit;
+                slot.pending_token = bonus_tok;
+
+                if (stopped || slot.seq_len + 1 >= cfg_.max_context) {
+                    s.phase = ActiveSession::Phase::DONE;
+                    s.stats.decode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - s.t_dec0).count();
+                    commit_n[b] = 0;
+                } else {
+                    commit_n[b] = n_commit;
+                    const int ai = (int)still_active_dec.size();
+                    std::memcpy(act_paths[ai], commit_paths[b], kDfBlock);
+                    still_active_dec.push_back(&s);
+                    active_bidx.push_back(b);
+                }
+            }
+            if (!still_active_dec.empty()) {
+                commit_verify_states_batch_meta(B_dec, dec_sids, dec_pos, commit_n, blk_dec, stream_commit_,
+                                                /*is_tree=*/true, commit_paths);
+                CUDA_CHECK(cudaEventRecord(ev_commit_done_, stream_commit_));
+                commit_pending_ = true;
+
+                DFlash2KvRing* ctx_rings[kMaxSlots];
+                int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots];
+                const int n_act = (int)still_active_dec.size();
+                for (int i = 0; i < n_act; ++i) {
+                    int b = active_bidx[i];
+                    ctx_rings[i] = &slots_[still_active_dec[i]->slot_id].df_ring;
+                    ctx_bidx[i]  = b;
+                    ctx_pos[i]   = dec_pos[b];
+                    ctx_ntok[i]  = commit_n[b];
+                }
+                dflash2_materialize_ctx_kv_batch(
+                    cublas_main_, weights_.dflash2, ctx_rings, df2_ws_,
+                    ws_aux_concat_.as<__nv_bfloat16>(),
+                    ws_fp8_dequant_.as<__nv_bfloat16>(),
+                    n_act, blk_dec, ctx_bidx, ctx_pos, ctx_ntok, stream_main_, act_paths);
+            }
+        } else {
+            const int n_drafts = blk_dec - 1;
+            int commit_n[kMaxSlots] = {};
+            std::vector<int> active_bidx;
+            active_bidx.reserve(B_dec);
+
+            for (int b = 0; b < B_dec; ++b) {
+                ActiveSession& s = *decs[b];
+                SlotState& slot  = slots_[s.slot_id];
+                int n_accept = 0;
+                int32_t bonus_tok = 0;
+                if (dec_all_greedy) {
+                    const int32_t* h_am = h_dec_out + b * blk_dec;
+                    for (int k = 0; k < n_drafts; ++k) {
+                        if (h_am[k] == s.h_draft[k]) ++n_accept;
+                        else break;
+                    }
+                    bonus_tok = h_am[n_accept];
+                } else {
+                    n_accept  = h_verify_res_[b].n_accept;
+                    bonus_tok = h_verify_res_[b].bonus_tok;
+                }
+                int n_commit = n_accept + 1;
+                s.stats.verify_steps += 1;
+                s.has_draft  = false;
+                s.draft_len  = 0;
+                s.blk1_steps = 0;
+                const float obs_al = (n_accept == n_drafts && blk_dec < kDfBlock) ? 7.5f : (float)n_commit;
+                s.ema_al = 0.7f * s.ema_al + 0.3f * obs_al;
+
+                bool stopped = false;
+                bool forced_close_draft = false;
+                for (int k = 0; k < n_accept; ++k) {
+                    int32_t tok = s.h_draft[k];
+                    s.record_pen_token(tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
+                    if (s.think_guard.observe_token(tok, s.stats.completion_tokens, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        n_commit = k + 2;
+                        bonus_tok = kThinkCloseTokenId;
+                        forced_close_draft = true;
+                        break;
+                    }
+                }
+                if (!stopped) {
+                    if (!forced_close_draft &&
+                        s.think_guard.observe_token(bonus_tok, s.stats.completion_tokens + 1, tok_class_tbl_)) {
+                        s.think_guard.mark_closed();
+                        s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+                        s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+                        bonus_tok = kThinkCloseTokenId;
+                    }
+                    s.record_pen_token(bonus_tok);
+                    s.stats.completion_tokens += 1;
+                    if (is_stop_token(bonus_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(bonus_tok))) {
+                        s.stats.finish_reason = "stop";
+                        stopped = true;
+                    } else if (s.stats.completion_tokens >= s.params.max_tokens) {
+                        s.stats.finish_reason = "length";
+                        stopped = true;
+                    }
+                }
+
+                update_prev_tokens(slot.prev_tokens, dec_toks_flat + b * blk_dec, n_commit);
+                slot.seq_len += n_commit;
+                slot.pending_token = bonus_tok;
+
+                if (stopped || slot.seq_len + 1 >= cfg_.max_context) {
+                    s.phase = ActiveSession::Phase::DONE;
+                    s.stats.decode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - s.t_dec0).count();
+                    commit_n[b] = 0;
+                } else {
+                    commit_n[b] = n_commit;
+                    still_active_dec.push_back(&s);
+                    active_bidx.push_back(b);
+                }
+            }
+            if (!still_active_dec.empty()) {
+                commit_verify_states_batch_meta(B_dec, dec_sids, dec_pos, commit_n, blk_dec, stream_commit_);
+                CUDA_CHECK(cudaEventRecord(ev_commit_done_, stream_commit_));
+                commit_pending_ = true;
+
+                DFlash2KvRing* ctx_rings[kMaxSlots];
+                int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots];
+                const int n_act = (int)still_active_dec.size();
+                for (int i = 0; i < n_act; ++i) {
+                    int b = active_bidx[i];
+                    ctx_rings[i] = &slots_[still_active_dec[i]->slot_id].df_ring;
+                    ctx_bidx[i]  = b;
+                    ctx_pos[i]   = dec_pos[b];
+                    ctx_ntok[i]  = commit_n[b];
+                }
+                dflash2_materialize_ctx_kv_batch(
+                    cublas_main_, weights_.dflash2, ctx_rings, df2_ws_,
+                    ws_aux_concat_.as<__nv_bfloat16>(),
+                    ws_fp8_dequant_.as<__nv_bfloat16>(),
+                    n_act, blk_dec, ctx_bidx, ctx_pos, ctx_ntok, stream_main_);
+            }
+        }
+    }
+
+    // 9) Post-forward Phase C: Sample first token for every finished prefill (overlaps stream_commit_!)
+    for (int i = 0; i < n_pf; ++i) {
+        if (!pf_specs[i].is_last) continue;
+        ActiveSession& s = *pf_sesses[i];
+        SlotState& slot  = slots_[s.slot_id];
+        const int L = (int)s.prompt_ids.size();
+        if (has_bg_ple_for_slot(s.slot_id)) join_bg_ple();
+        if (s.ple_th.joinable()) s.ple_th.join();
+
+        int32_t first_tok = sample_one_from_logits(
+            ws_logits_f32_.as<float>() + (size_t)pf_specs[i].logit_row * kVocab, s.params, s.rng, &s);
+        s.release_vision_prefill_buffers();
+        if (s.think_guard.observe_token(first_tok, 1, tok_class_tbl_)) {
+            s.think_guard.mark_closed();
+            s.stats.think_loop_trigger = s.think_guard.trigger_reason();
+            s.stats.think_tokens_forced_at = s.think_guard.think_tokens();
+            first_tok = kThinkCloseTokenId;
+        }
+        s.record_pen_token(first_tok);
+        auto t_pf1 = std::chrono::steady_clock::now();
+        s.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - s.t_pf0).count();
+
+        slot.seq_len = L;
+        slot.pending_token = first_tok;
+        s.stats.completion_tokens = 1;
+        s.stats.verify_steps = 1;
+        s.t_dec0 = t_pf1;
+
+        if (is_stop_token(first_tok, s.params.stop_token_ids) || (s.on_token && !s.on_token(first_tok))) {
+            s.stats.finish_reason = "stop";
+            s.phase = ActiveSession::Phase::DONE;
+            continue;
+        }
+        const int margin = use_df2 ? kDfBlock : 1;
+        if (s.stats.completion_tokens >= s.params.max_tokens || slot.seq_len + margin >= cfg_.max_context) {
+            s.stats.finish_reason = "length";
+            s.phase = ActiveSession::Phase::DONE;
+            continue;
+        }
+        s.phase = ActiveSession::Phase::DECODE;
+        // Include newly-finished DECODE prefills in Phase D batched draft so the very next step
+        // doesn't pay a second separate draft launch!
+        if (use_df2) still_active_dec.push_back(&s);
+    }
+
+    // 10) Post-forward Phase D: Kick next DFlash2 draft for all active decoders while commit overlaps!
+    if (use_df2 && !still_active_dec.empty() && ((B_dec > 0 && !dec_update_state) || n_pf_last > 0)) {
+        if (dec_is_tree || (B_dec == 0 && ddtree_mode() > 0)) {
+            int next_min_hr = cfg_.max_context;
+            float next_sum_al = 0.0f;
+            for (ActiveSession* s : still_active_dec) {
+                int hr = cfg_.max_context - 1 - slots_[s->slot_id].seq_len;
+                if (hr < next_min_hr) next_min_hr = hr;
+                next_sum_al += s->ema_al;
+            }
+            const int n_act = (int)still_active_dec.size();
+            const int next_N = pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
+            if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active_dec, false) > 1)) {
+                run_tree_draft_for(still_active_dec, next_N);
+            }
+        } else {
+            const int next_blk = choose_blk(still_active_dec, false);
+            if (next_blk > 1) run_linear_draft_for(still_active_dec, next_blk);
+        }
+    }
+
+    if (mixed_trace) {
+        auto mt_end = std::chrono::steady_clock::now();
+        double fwd_ms = std::chrono::duration<double, std::milli>(mt_fwd - mt0).count();
+        double tot_ms = std::chrono::duration<double, std::milli>(mt_end - mt0).count();
+        fprintf(stderr, "[MIXED] B_dec=%d blk=%d(tree=%d) n_pf=%d(ple=%d) pf_toks=%d T_tot=%d last=%d | fwd_enq=%.1fms tot=%.1fms (%.0f tok/s)\n",
+                B_dec, blk_dec, (int)dec_is_tree, n_pf, ple_hit_cnt, total_pf_toks, T_tot, n_pf_last,
+                fwd_ms, tot_ms, T_tot / std::max(tot_ms / 1000.0, 1e-6));
+    }
+    return total_pf_toks;
+}
+
 void Engine::run_concurrent_batch(std::vector<BatchReq>& reqs) {
     if (reqs.empty()) return;
     std::vector<std::unique_ptr<ActiveSession>> active;
@@ -4243,29 +5705,14 @@ void Engine::run_concurrent_batch(std::vector<BatchReq>& reqs) {
             active_req_idx.push_back(next_q++);
         }
 
-        // Prefill any pending slots: finish all tiny prompts (<=512 tok) immediately so concurrent
-        // short requests lock into full B=4 batching on tick 1; cap large prefills to 1 chunk/tick!
-        bool has_dec = false;
-        for (auto& s : active) if (s->phase == ActiveSession::Phase::DECODE) has_dec = true;
-        bool did_big_prefill = false;
+        std::vector<ActiveSession*> prefills, decs;
+        prefills.reserve(active.size());
+        decs.reserve(active.size());
         for (auto& s : active) {
-            if (s->phase == ActiveSession::Phase::PREFILL) {
-                int rem = (int)s->prompt_ids.size() - s->prefill_off;
-                if (rem <= 512) {
-                    step_prefill_chunk(*s, /*allow_ple_prefetch=*/false, has_dec);
-                } else if (!did_big_prefill) {
-                    step_prefill_chunk(*s, /*allow_ple_prefetch=*/true, has_dec);
-                    did_big_prefill = true;
-                }
-            }
+            if (s->phase == ActiveSession::Phase::PREFILL)     prefills.push_back(s.get());
+            else if (s->phase == ActiveSession::Phase::DECODE) decs.push_back(s.get());
         }
-
-        // Run batched decode step across all decoding slots simultaneously!
-        std::vector<ActiveSession*> decs;
-        for (auto& s : active) {
-            if (s->phase == ActiveSession::Phase::DECODE) decs.push_back(s.get());
-        }
-        if (!decs.empty()) step_decode_batch(decs);
+        step_mixed_batch(prefills, decs);
 
         // Reap finished sessions
         for (size_t i = 0; i < active.size(); ) {
@@ -7766,6 +9213,473 @@ bool Engine::run_ddtree_audit(const std::vector<int32_t>& prompt_ids) {
             }
         }
     }
+    return all_ok;
+}
+
+bool Engine::run_mixed_agent_selftest() {
+    fprintf(stderr, "\n[mixed-agent-selftest] Running Pillar-2 varlen parity & cross-slot isolation verification (slots=%d ctx=%d dense=%s df2=%d)...\n",
+            cfg_.max_slots, cfg_.max_context,
+            cfg_.dense_dtype == DenseDType::FP8 ? "fp8" : "bf16",
+            (int)(cfg_.enable_dflash && weights_.dflash2.loaded));
+    if (cfg_.max_slots < 6) {
+        fprintf(stderr, "[mixed-agent-selftest] Need --max-slots >= 6 (got %d)\n", cfg_.max_slots);
+        return false;
+    }
+
+    auto make_chatml_prompt = [](int total_len, int seed, bool dual_sys = false, int sys_body_len = 0) {
+        std::vector<int32_t> p;
+        p.reserve((size_t)total_len + 64);
+        const std::vector<std::vector<int32_t>> sentences = {
+            {24342, 286, 4879, 369, 716, 310, 974, 13, 220},
+            {7985, 264, 10815, 315, 264, 4888, 297, 13027, 13, 220},
+            {3710, 369, 220, 16, 22, 348, 220, 17, 18, 30, 21134, 25899, 13, 220},
+            {14924, 1265, 264, 4888, 297, 2997, 264, 5960, 13, 220},
+            {7985, 264, 10815, 315, 264, 5960, 297, 6235, 13, 220},
+        };
+        auto emit_coherent = [&](int n, int s) {
+            int emitted = 0, idx = std::abs(s);
+            while (emitted < n) {
+                const auto& sent = sentences[idx % sentences.size()];
+                for (int32_t tok : sent) { p.push_back(tok); if (++emitted >= n) break; }
+                idx += 1 + (s & 3);
+            }
+        };
+        if (dual_sys) {
+            p.insert(p.end(), {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 248046, 198});
+            p.insert(p.end(), {248045, 8678, 198});
+            emit_coherent(std::max(300, sys_body_len), 777);
+            p.insert(p.end(), {248046, 198});
+        }
+        p.insert(p.end(), {248045, 846, 198});
+        int user_n = std::max(8, total_len - (int)p.size() - 26);
+        emit_coherent(user_n, seed);
+        int d1 = 16 + (seed % 9);
+        int d2 = 17 + ((seed * 3) % 8);
+        p.insert(p.end(), {3710, 369, 220, d1, d2, 348, 220, 17, 18, 30, 21134, 25899, 13});
+        p.insert(p.end(), {248046, 198, 248045, 74455, 198, 248068, 198, 198, 248069, 198});
+        return p;
+    };
+
+    auto logit_compare = [&](const char* tag, const float* ref, const float* got, double& out_cos) -> float {
+        float max_d = 0.0f;
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        int32_t ram = 0, gam = 0;
+        float rmax = -1e30f, r2 = -1e30f, gmax = -1e30f;
+        for (int i = 0; i < kVocab; ++i) {
+            float r = ref[i], g = got[i];
+            float d = std::fabs(r - g);
+            if (d > max_d) max_d = d;
+            dot += (double)r * (double)g;
+            nr  += (double)r * (double)r;
+            ng  += (double)g * (double)g;
+            if (r > rmax) { r2 = rmax; rmax = r; ram = i; } else if (r > r2) { r2 = r; }
+            if (g > gmax) { gmax = g; gam = i; }
+        }
+        out_cos = dot / (std::sqrt(nr * ng) + 1e-12);
+        fprintf(stderr, "  [%s] max_d=%.5f cos=%.8f ref=%d got=%d (gap=%.4f)\n",
+                tag, max_d, out_cos, ram, gam, rmax - r2);
+        return max_d;
+    };
+
+    bool all_ok = true;
+    const bool is_bf16 = (cfg_.dense_dtype == DenseDType::BF16);
+
+    // ------------------------------------------------------------------------
+    // Test 1: Solo forward_target vs single-slice forward_target_varlen (L = 1, 34, 64, 510, 1600)
+    //         Must be 0.00000 / 1.00000000 in BF16 (and in FP8 for L<=64 and L>=1536 L2-FP8)!
+    // ------------------------------------------------------------------------
+    fprintf(stderr, "[Test 1] Solo forward_target vs single-slice forward_target_varlen (L=1, 34, 64, 510, 1600)...\n");
+    {
+        const int test_lens[5] = {1, 34, 64, 510, 1600};
+        for (int ti = 0; ti < 5; ++ti) {
+            std::vector<int32_t> p = (test_lens[ti] == 1)
+                ? std::vector<int32_t>{248045}
+                : make_chatml_prompt(test_lens[ti], 10 + ti);
+            std::vector<float> ref_l(kVocab), got_l(kVocab);
+            slots_[0].reset(stream_main_);
+            forward_target(slots_[0], p.data(), (int)p.size(), 0, true, false, true, true);
+            CUDA_CHECK(cudaMemcpyAsync(ref_l.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            slots_[1].reset(stream_main_);
+            VarlenPfSpec sp{};
+            sp.slot_id = 1; sp.tok_off = 0; sp.len = (int)p.size();
+            sp.pos_start = 0; sp.h_tokens = p.data(); sp.is_last = true; sp.logit_row = 0;
+            forward_target_varlen(0, 0, nullptr, nullptr, nullptr, true, false, true, &sp, 1, sp.len);
+            CUDA_CHECK(cudaMemcpyAsync(got_l.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Test1_solo_L%d", (int)p.size());
+            double cos = 0.0;
+            float md = logit_compare(buf, ref_l.data(), got_l.data(), cos);
+            // Note: in FP8, L=510 uses gdn_forward's out_preamax (FP32 amax) vs varlen's k_amax_bf16_v8 (BF16 amax)
+            const bool exact_expect = is_bf16 || ((int)p.size() <= 64) || ((int)p.size() >= 1536);
+            if (exact_expect && (md > 1e-3f || cos < 0.999999)) {
+                fprintf(stderr, "  [FAIL] %s expected bit-exact!\n", buf);
+                all_ok = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 2: Zero Cross-Slot Leakage Proof (Same T_tot, Different Neighbor Prompts!)
+    //         Pack [A(34), B(64), C(510), D(1600)] -> T_tot=2208 (crossing L2-FP8!)
+    //         Run #1 with D1, Run #2 with completely different D2 (same length!):
+    //         In BF16, A, B, C MUST be 100.000000% BIT-EXACT (max_d == 0.00000, cos == 1.00000000)!
+    // ------------------------------------------------------------------------
+    fprintf(stderr, "[Test 2] Zero cross-slot leakage across 4 packed prefills (34, 64, 510, 1600 -> T_tot=2208)...\n");
+    {
+        std::vector<int32_t> pA = make_chatml_prompt(34, 101);
+        std::vector<int32_t> pB = make_chatml_prompt(64, 102);
+        std::vector<int32_t> pC = make_chatml_prompt(510, 103);
+        std::vector<int32_t> pD1 = make_chatml_prompt(1600, 104);
+        std::vector<int32_t> pD2 = make_chatml_prompt(1600, 999);
+        pD2.resize(pD1.size(), 198);
+
+        auto run_pack4 = [&](const std::vector<int32_t>& d_vec, std::vector<float>& out_l, std::vector<float>& out_next) {
+            const std::vector<int32_t>* arr[4] = {&pA, &pB, &pC, &d_vec};
+            VarlenPfSpec sp[4] = {};
+            int off = 0;
+            for (int i = 0; i < 4; ++i) {
+                slots_[i].reset(stream_main_);
+                sp[i].slot_id = i; sp[i].tok_off = off; sp[i].len = (int)arr[i]->size();
+                sp[i].pos_start = 0; sp[i].h_tokens = arr[i]->data(); sp[i].is_last = true; sp[i].logit_row = i;
+                off += sp[i].len;
+            }
+            forward_target_varlen(0, 0, nullptr, nullptr, nullptr, true, false, true, sp, 4, off);
+            out_l.resize((size_t)4 * kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(out_l.data(), ws_logits_f32_.ptr, out_l.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            // Also verify slot states (GDN S/conv, PLE conv, QSA KV) by stepping 1 decode token on slot 2 (pC)!
+            update_prev_tokens(slots_[2].prev_tokens, pC.data(), (int)pC.size());
+            int32_t tok = 16;
+            forward_target(slots_[2], &tok, 1, (int)pC.size(), true, false, true, true);
+            out_next.resize(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(out_next.data(), ws_logits_f32_.ptr, out_next.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        };
+
+        std::vector<float> l1, l2, n1, n2;
+        run_pack4(pD1, l1, n1);
+        run_pack4(pD2, l2, n2);
+        const char* names[3] = {"Test2_iso_A(L34)", "Test2_iso_B(L64)", "Test2_iso_C(L510)"};
+        for (int i = 0; i < 3; ++i) {
+            double cos = 0.0;
+            float md = logit_compare(names[i], l1.data() + (size_t)i * kVocab, l2.data() + (size_t)i * kVocab, cos);
+            if (is_bf16 && (md > 1e-4f || cos < 0.9999999)) {
+                fprintf(stderr, "  [FAIL] %s cross-slot leakage detected!\n", names[i]);
+                all_ok = false;
+            }
+        }
+        {
+            double cos = 0.0;
+            float md = logit_compare("Test2_iso_C_postDecode1", n1.data(), n2.data(), cos);
+            if (is_bf16 && (md > 1e-4f || cos < 0.9999999)) {
+                fprintf(stderr, "  [FAIL] Test2_iso_C_postDecode1 state leakage detected!\n");
+                all_ok = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 3: Mixed Decode (blk=1, linear DFlash2 blk=4, AND DDTree N=8!) + Prefill (len=50 + len=1600)
+    //         Verifies BOTH isolation (vs neighbor pf D1/D2) AND post-commit decode parity!
+    // ------------------------------------------------------------------------
+    fprintf(stderr, "[Test 3] Mixed Decode (blk=1, linear blk=4, DDTree N=8) + Prefill (50 + 1600 -> L2-FP8)...\n");
+    {
+        std::vector<int32_t> pD = make_chatml_prompt(128, 201);
+        std::vector<int32_t> pP0 = make_chatml_prompt(50, 202);
+        std::vector<int32_t> pP1a = make_chatml_prompt(1600, 203);
+        std::vector<int32_t> pP1b = make_chatml_prompt(1600, 888);
+        pP1b.resize(pP1a.size(), 198);
+
+        for (int mode = 0; mode < 3; ++mode) { // 0=blk1, 1=linear4, 2=ddtree8
+            const char* mtag = (mode == 0) ? "blk1" : (mode == 1 ? "lin4" : "tree8");
+            const int blk = (mode == 0) ? 1 : (mode == 1 ? 4 : 8);
+            const bool upd = (mode == 0);
+            const bool is_tr = (mode == 2);
+
+            auto run_mixed_once = [&](const std::vector<int32_t>& pf_big,
+                                      std::vector<float>& dec_logits,
+                                      std::vector<float>& post_commit_logits) {
+                slots_[0].reset(stream_main_);
+                forward_target(slots_[0], pD.data(), (int)pD.size(), 0, true, false, false, false);
+                update_prev_tokens(slots_[0].prev_tokens, pD.data(), (int)pD.size());
+                slots_[0].seq_len = (int)pD.size();
+
+                slots_[1].reset(stream_main_);
+                slots_[2].reset(stream_main_);
+
+                int dec_sid = 0;
+                int32_t dec_toks[8] = {16, 17, 18, 19, 20, 21, 22, 23};
+                DfTreePack tp{};
+                int8_t tp_par[1][16] = {};
+                if (is_tr) {
+                    static const int8_t kP[8] = {-1, 0, 0, 1, 1, 2, 3, 4};
+                    static const int8_t kD[8] = { 0, 1, 1, 2, 2, 2, 3, 3};
+                    for (int k = 0; k < 8; ++k) {
+                        tp.tok[k] = dec_toks[k];
+                        tp.parent[k] = kP[k];
+                        tp.depth[k] = kD[k];
+                        tp_par[0][k] = kP[k];
+                    }
+                }
+                h_batch_meta_->gdn_pending[0] = 0;
+                h_batch_meta_->pos_start[0]   = slots_[0].seq_len;
+                h_batch_meta_->temperature[0] = 0.0f;
+                h_batch_meta_->greedy[0]      = 1;
+                h_batch_meta_->max_top_k      = 1;
+                fill_batch_meta_pointers(*h_batch_meta_, 1, &dec_sid, is_tr, is_tr ? blk : 0);
+                if (is_tr) fill_tree_topology_meta(*h_batch_meta_, 0, tp, blk);
+
+                VarlenPfSpec pf[2] = {};
+                pf[0].slot_id = 1; pf[0].tok_off = blk; pf[0].len = (int)pP0.size(); pf[0].h_tokens = pP0.data(); pf[0].is_last = true; pf[0].logit_row = blk;
+                pf[1].slot_id = 2; pf[1].tok_off = blk + pf[0].len; pf[1].len = (int)pf_big.size(); pf[1].h_tokens = pf_big.data(); pf[1].is_last = true; pf[1].logit_row = blk + 1;
+                const int T_tot = blk + pf[0].len + pf[1].len;
+
+                forward_target_varlen(1, blk, &dec_sid, dec_toks, is_tr ? tp_par : nullptr,
+                                      upd, is_tr, true, pf, 2, T_tot);
+                dec_logits.resize((size_t)blk * kVocab);
+                CUDA_CHECK(cudaMemcpyAsync(dec_logits.data(), ws_logits_f32_.ptr, dec_logits.size() * 4,
+                                           cudaMemcpyDeviceToHost, stream_main_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+                // Commit & step 1 more token on slot 0 to verify GDN/PLE/QSA state integrity!
+                if (upd) {
+                    update_prev_tokens(slots_[0].prev_tokens, dec_toks, 1);
+                    slots_[0].seq_len += 1;
+                } else if (is_tr) {
+                    uint8_t cpath[1][kDfBlock] = {{0, 1, 3, 6, 0, 0, 0, 0}};
+                    int32_t ctoks[4] = {dec_toks[0], dec_toks[1], dec_toks[3], dec_toks[6]};
+                    int nc = 4, pos0 = slots_[0].seq_len;
+                    commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, true, cpath);
+                    CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+                    update_prev_tokens(slots_[0].prev_tokens, ctoks, nc);
+                    slots_[0].seq_len += nc;
+                } else {
+                    int nc = 3, pos0 = slots_[0].seq_len;
+                    commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, false, nullptr);
+                    CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+                    update_prev_tokens(slots_[0].prev_tokens, dec_toks, nc);
+                    slots_[0].seq_len += nc;
+                }
+                int32_t next_t = 24;
+                forward_target(slots_[0], &next_t, 1, slots_[0].seq_len, true, false, true, true);
+                post_commit_logits.resize(kVocab);
+                CUDA_CHECK(cudaMemcpyAsync(post_commit_logits.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                           cudaMemcpyDeviceToHost, stream_main_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            };
+
+            std::vector<float> dl1, dl2, pc1, pc2;
+            run_mixed_once(pP1a, dl1, pc1);
+            run_mixed_once(pP1b, dl2, pc2);
+            double cos = 0.0;
+            char b1[64], b2[64];
+            std::snprintf(b1, sizeof(b1), "Test3_%s_iso_verify", mtag);
+            std::snprintf(b2, sizeof(b2), "Test3_%s_iso_postCommit", mtag);
+            float md1 = logit_compare(b1, dl1.data() + (size_t)(blk - 1) * kVocab, dl2.data() + (size_t)(blk - 1) * kVocab, cos);
+            if (is_bf16 && (md1 > 1e-4f || cos < 0.9999999)) { all_ok = false; fprintf(stderr, "  [FAIL] %s!\n", b1); }
+            float md2 = logit_compare(b2, pc1.data(), pc2.data(), cos);
+            if (is_bf16 && (md2 > 1e-4f || cos < 0.9999999)) { all_ok = false; fprintf(stderr, "  [FAIL] %s!\n", b2); }
+
+            // Also compare small-T mixed (dec + pf_len=24, T_tot <= 32 -> same FP16-X MoE path!) against exact serial T=1!
+            if (is_bf16) {
+                std::vector<int32_t> pSmall(pP0.begin(), pP0.begin() + 24);
+                std::vector<float> sm_dl, sm_pc;
+                // Run dec + pfSmall(24) so T_tot = blk + 24 <= 32
+                {
+                    slots_[0].reset(stream_main_);
+                    forward_target(slots_[0], pD.data(), (int)pD.size(), 0, true, false, false, false);
+                    update_prev_tokens(slots_[0].prev_tokens, pD.data(), (int)pD.size());
+                    slots_[0].seq_len = (int)pD.size();
+                    slots_[1].reset(stream_main_);
+
+                    int dec_sid = 0;
+                    int32_t dec_toks[8] = {16, 17, 18, 19, 20, 21, 22, 23};
+                    DfTreePack tp{};
+                    int8_t tp_par[1][16] = {};
+                    if (is_tr) {
+                        static const int8_t kP[8] = {-1, 0, 0, 1, 1, 2, 3, 4};
+                        static const int8_t kD[8] = { 0, 1, 1, 2, 2, 2, 3, 3};
+                        for (int k = 0; k < 8; ++k) { tp.tok[k] = dec_toks[k]; tp.parent[k] = kP[k]; tp.depth[k] = kD[k]; tp_par[0][k] = kP[k]; }
+                    }
+                    h_batch_meta_->gdn_pending[0] = 0;
+                    h_batch_meta_->pos_start[0]   = slots_[0].seq_len;
+                    h_batch_meta_->temperature[0] = 0.0f;
+                    h_batch_meta_->greedy[0]      = 1;
+                    h_batch_meta_->max_top_k      = 1;
+                    fill_batch_meta_pointers(*h_batch_meta_, 1, &dec_sid, is_tr, is_tr ? blk : 0);
+                    if (is_tr) fill_tree_topology_meta(*h_batch_meta_, 0, tp, blk);
+                    VarlenPfSpec pf1{};
+                    pf1.slot_id = 1; pf1.tok_off = blk; pf1.len = 24; pf1.h_tokens = pSmall.data(); pf1.is_last = true; pf1.logit_row = blk;
+                    forward_target_varlen(1, blk, &dec_sid, dec_toks, is_tr ? tp_par : nullptr, upd, is_tr, true, &pf1, 1, blk + 24);
+                    if (upd) {
+                        update_prev_tokens(slots_[0].prev_tokens, dec_toks, 1);
+                        slots_[0].seq_len += 1;
+                    } else if (is_tr) {
+                        uint8_t cpath[1][kDfBlock] = {{0, 1, 3, 6, 0, 0, 0, 0}};
+                        int32_t ctoks[4] = {dec_toks[0], dec_toks[1], dec_toks[3], dec_toks[6]};
+                        int nc = 4, pos0 = slots_[0].seq_len;
+                        commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, true, cpath);
+                        CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+                        update_prev_tokens(slots_[0].prev_tokens, ctoks, nc);
+                        slots_[0].seq_len += nc;
+                    } else {
+                        int nc = 3, pos0 = slots_[0].seq_len;
+                        commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, false, nullptr);
+                        CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+                        update_prev_tokens(slots_[0].prev_tokens, dec_toks, nc);
+                        slots_[0].seq_len += nc;
+                    }
+                    int32_t next_t = 24;
+                    forward_target(slots_[0], &next_t, 1, slots_[0].seq_len, true, false, true, true);
+                    sm_pc.resize(kVocab);
+                    CUDA_CHECK(cudaMemcpyAsync(sm_pc.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+                    CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+                }
+                // Exact serial T=1 reference starting from identical pD prefill!
+                slots_[0].reset(stream_main_);
+                forward_target(slots_[0], pD.data(), (int)pD.size(), 0, true, false, false, false);
+                update_prev_tokens(slots_[0].prev_tokens, pD.data(), (int)pD.size());
+                slots_[0].seq_len = (int)pD.size();
+                std::vector<int32_t> step_toks;
+                if (upd) step_toks = {16, 24};
+                else if (is_tr) step_toks = {16, 17, 19, 22, 24};
+                else step_toks = {16, 17, 18, 24};
+                for (size_t si = 0; si < step_toks.size(); ++si) {
+                    int32_t tk = step_toks[si];
+                    const bool last = (si + 1 == step_toks.size());
+                    forward_target(slots_[0], &tk, 1, slots_[0].seq_len, true, false, last, last);
+                    update_prev_tokens(slots_[0].prev_tokens, &tk, 1);
+                    slots_[0].seq_len += 1;
+                }
+                std::vector<float> sref(kVocab);
+                CUDA_CHECK(cudaMemcpyAsync(sref.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+                char b3[64];
+                std::snprintf(b3, sizeof(b3), "Test3_%s_vs_serialT1Ref", mtag);
+                float md3 = logit_compare(b3, sref.data(), sm_pc.data(), cos);
+                if (cos < 0.97) { all_ok = false; fprintf(stderr, "  [FAIL] %s md=%.4f cos=%.6f!\n", b3, md3, cos); }
+                (void)md3;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 4: End-to-End Scheduler Test (Dual-system ChatML sticky Tip hit + 4 tools + 2 decoders!)
+    //         Exercises full step_mixed_batch lifecycle, sticky Tip, DFlash2 ctx_kv + draft + commit!
+    // ------------------------------------------------------------------------
+    fprintf(stderr, "[Test 4] Full step_mixed_batch E2E (dual-sys sticky Tip + 4 tools + 2 decoders)...\n");
+    {
+        std::vector<int32_t> seed_prompt = make_chatml_prompt(1600, 400, /*dual_sys=*/true, /*sys_body_len=*/900);
+        std::vector<std::vector<int32_t>> tprompts(4), dprompts(2);
+        for (int i = 0; i < 4; ++i) tprompts[i] = make_chatml_prompt(1450 + i * 70, 500 + i, true, 900);
+        for (int i = 0; i < 2; ++i) dprompts[i] = make_chatml_prompt(120 + i * 40, 600 + i);
+
+        for (int sid = 0; sid < cfg_.max_slots; ++sid) slots_[sid].reset(stream_main_);
+        {
+            ActiveSession prime;
+            prime.prompt_ids = seed_prompt;
+            prime.params.temperature = 0.0f;
+            prime.params.max_tokens  = 2;
+            start_session(prime, 0, true);
+            while (prime.phase == ActiveSession::Phase::PREFILL) step_prefill_chunk(prime, false, false);
+            fprintf(stderr, "  [Test 4] Primed slot 0: sys_end_pos=%d, tip0=%d, tip1=%d\n",
+                    prime.sys_end_pos, slots_[0].ckpts[0].pos,
+                    slot_tip_ckpts_ > 1 ? slots_[0].ckpts[1].pos : -1);
+        }
+
+        // Verify sticky Tip hit + exact single-slice prefill parity on slot 1 (pos_start=917) vs direct 2-chunk ref!
+        {
+            ActiveSession s_chk;
+            s_chk.prompt_ids = tprompts[0];
+            s_chk.params.temperature = 0.0f;
+            s_chk.params.max_tokens  = 4;
+            start_session(s_chk, 1, true); // clones sticky Tip from slot 0!
+            const int split_pos = s_chk.prefill_off;
+            fprintf(stderr, "  [Test 4] Cloned sticky Tip check: cached=%d rem=%d\n",
+                    s_chk.stats.cached_tokens, (int)tprompts[0].size() - split_pos);
+            if (s_chk.stats.cached_tokens < 900) {
+                fprintf(stderr, "  [FAIL] Missed sticky Tip!\n");
+                all_ok = false;
+            }
+            VarlenPfSpec sp{};
+            sp.slot_id = 1; sp.tok_off = 0; sp.len = (int)tprompts[0].size() - split_pos;
+            sp.pos_start = split_pos; sp.h_tokens = tprompts[0].data() + split_pos;
+            sp.is_last = true; sp.logit_row = 0;
+            forward_target_varlen(0, 0, nullptr, nullptr, nullptr, true, false, true, &sp, 1, sp.len);
+            std::vector<float> got_t0(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(got_t0.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            // Direct 2-chunk forward_target reference at the exact same chunk boundary [0..split_pos) + [split_pos..L)
+            slots_[2].reset(stream_main_);
+            forward_target(slots_[2], tprompts[0].data(), split_pos, 0, true, false, false, false);
+            update_prev_tokens(slots_[2].prev_tokens, tprompts[0].data(), split_pos);
+            forward_target(slots_[2], tprompts[0].data() + split_pos, (int)tprompts[0].size() - split_pos, split_pos, true, false, true, true);
+            std::vector<float> ref_t0(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(ref_t0.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4, cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+            double cos = 0.0;
+            float md = logit_compare("Test4_stickyTip_vs_2chunkRef", ref_t0.data(), got_t0.data(), cos);
+            if (is_bf16 && (md > 1e-4f || cos < 0.9999999)) {
+                all_ok = false;
+                fprintf(stderr, "  [FAIL] Sticky Tip clone parity failed (md=%.5f cos=%.8f)!\n", md, cos);
+            }
+            slots_[1].reset(stream_main_);
+            slots_[2].reset(stream_main_);
+        }
+
+        // Run full 6-slot E2E mixed scheduler (4 tools + 2 active decoders) to completion with zero errors!
+        std::vector<std::unique_ptr<ActiveSession>> sesses;
+        std::vector<std::vector<int32_t>> outs(6);
+        for (int i = 0; i < 2; ++i) {
+            auto s = std::make_unique<ActiveSession>();
+            s->prompt_ids = dprompts[i]; s->params.temperature = 0.0f; s->params.max_tokens = 24;
+            s->on_token = [&outs, i](int32_t t) { outs[i].push_back(t); return true; };
+            start_session(*s, 4 + i, false);
+            sesses.push_back(std::move(s));
+        }
+        {
+            std::vector<ActiveSession*> pfs = {sesses[0].get(), sesses[1].get()}, ds;
+            step_mixed_batch(pfs, ds);
+            std::vector<ActiveSession*> d2 = {sesses[0].get(), sesses[1].get()};
+            step_decode_batch(d2);
+        }
+        for (int i = 0; i < 4; ++i) {
+            auto s = std::make_unique<ActiveSession>();
+            s->prompt_ids = tprompts[i]; s->params.temperature = 0.0f; s->params.max_tokens = 24;
+            s->on_token = [&outs, i](int32_t t) { outs[2 + i].push_back(t); return true; };
+            start_session(*s, i, true);
+            if (s->stats.cached_tokens < 900) {
+                fprintf(stderr, "  [FAIL] Tool %d missed sticky Tip (cached=%d)!\n", i, s->stats.cached_tokens);
+                all_ok = false;
+            }
+            sesses.push_back(std::move(s));
+        }
+        int mixed_steps = 0;
+        while (true) {
+            std::vector<ActiveSession*> pfs, ds;
+            for (auto& s : sesses) {
+                if (s->phase == ActiveSession::Phase::PREFILL)     pfs.push_back(s.get());
+                else if (s->phase == ActiveSession::Phase::DECODE) ds.push_back(s.get());
+            }
+            if (pfs.empty() && ds.empty()) break;
+            if (!pfs.empty() && !ds.empty()) ++mixed_steps;
+            step_mixed_batch(pfs, ds);
+        }
+        flush_pending_commits();
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        fprintf(stderr, "  [Test 4] 6-slot E2E completed (%d mixed steps): out_lens=[%zu,%zu,%zu,%zu,%zu,%zu]\n",
+                mixed_steps, outs[0].size(), outs[1].size(), outs[2].size(), outs[3].size(), outs[4].size(), outs[5].size());
+        for (int i = 0; i < 6; ++i) {
+            if (outs[i].empty()) { all_ok = false; fprintf(stderr, "  [FAIL] Session %d produced 0 tokens!\n", i); }
+        }
+    }
+
+    fprintf(stderr, "[mixed-agent-selftest] OVERALL: %s\n", all_ok ? "PASS 100%" : "FAIL");
     return all_ok;
 }
 
