@@ -1297,7 +1297,7 @@ void k_hc4_inj_norm_down_m1(const __nv_bfloat16* hyper,                   // [1,
 // Fused L2-hot down_reduce+SiLU -> SMEM + 256-bit ld_v8_u32 W_up + Sigmoid Mix Reduce (T = 2..32)!
 // Grid = 64 CTAs (32 cols/CTA, 256 threads = 2 stream-groups of 4 warps -> 2x less part L2 traffic + 256-bit v8 BW!).
 template <int K_SPLITS, int M_TILES>
-__global__ __launch_bounds__(256, M_TILES == 1 ? 5 : 4)
+__global__ __launch_bounds__(256, M_TILES == 1 ? 5 : (M_TILES <= 4 ? 4 : 2))
 void k_hc4_up_mix_fp8_mma_v8_fused(const float* part,                         // [K_SPLITS, M, 256]
                                               const float* __restrict__ down_row_scale,  // [256]
                                               const uint8_t* __restrict__ W_fp8,         // [8192, 256]
@@ -1703,7 +1703,7 @@ __global__ void k_hc4_down_reduce_and_injw(const float* __restrict__ part,      
     const int k    = blockIdx.x - M; // 0..3
     const int wid  = tx >> 5;
     const int lane = tx & 31;
-    __shared__ float sm_inj[32][8];
+    __shared__ float sm_inj[64][8];
     const uint4* wv = reinterpret_cast<const uint4*>(W_inj + (size_t)k * kHCDim);
     uint4 w_reg[4];
 #pragma unroll
@@ -1751,7 +1751,7 @@ __global__ void k_hc4_down_silu_and_injw_mma(const uint8_t* __restrict__ W_down,
 
     __shared__ union {
         float red[8][32][M_TILES * 4];
-        float inj[32][8];
+        float inj[M_TILES * 8][8];
     } sm;
 
     if (blockIdx.x >= (kHCRank / 16)) {
@@ -2272,11 +2272,13 @@ static void hc4_mix_impl(cublasHandle_t cublas,
         pdl_register(k_hc4_down_f16_splits_injw<5, 1, 4>);
         pdl_register(k_hc4_down_f16_splits_injw<6, 2, 16>);
         pdl_register(k_hc4_down_f16_splits_injw<6, 4, 16>);
+        pdl_register(k_hc4_down_f16_splits_injw<6, 8, 16>);
         pdl_register(k_hc4_down_f16_splits_injw<4, 1, 16>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<5, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 2>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 4>);
+        pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 8>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<4, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_128<6, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_128<4, 1>);
@@ -2287,7 +2289,7 @@ static void hc4_mix_impl(cublasHandle_t cublas,
         const char* e = std::getenv("PICO_HC4_M1_MMA");
         return e ? (std::atoi(e) != 0) : true; // 1=FP32-accumulated Tensor Core path for T=1 too (1.03ms vs 1.34ms L2-hot!)
     }();
-    const bool want_f16_mirror = (((T >= 2) || (T == 1 && m1_mma)) && T <= 32 && hc.down.dtype == DenseDType::FP8 && scratch_up != nullptr);
+    const bool want_f16_mirror = (((T >= 2) || (T == 1 && m1_mma)) && T <= 64 && hc.down.dtype == DenseDType::FP8 && scratch_up != nullptr);
     __half* xn_f16 = (want_f16_mirror && (has_xn_f16 || !skip_norm)) ? reinterpret_cast<__half*>(scratch_up) : nullptr;
     if (!skip_norm) {
         k_hc4_rmsnorm_plus1<<<T * kHC, 256, 0, stream>>>(hyper, hc.hc_norm, scratch_xn, xn_f16);
@@ -2302,7 +2304,7 @@ static void hc4_mix_impl(cublasHandle_t cublas,
     bool fused_inj    = false;
     bool down_is_f16  = false;
     bool up_done      = false;
-    if (hc.down.dtype == DenseDType::FP8 && T <= 32 && hc.down.N == kHCRank && hc.down.K == kHCDim) {
+    if (hc.down.dtype == DenseDType::FP8 && ((T <= 64 && hc4_dec_mode >= 1) || T <= 32) && hc.down.N == kHCRank && hc.down.K == kHCDim) {
         const bool do_inj = (inject_w_out != nullptr && hc.block_inject != nullptr);
         if (T == 1 && !(m1_mma && hc4_dec_mode >= 1 && xn_f16 != nullptr && fp8_scratch != nullptr && hc.up.dtype == DenseDType::FP8)) {
             if (hc4_dec_mode >= 1) {
@@ -2320,7 +2322,7 @@ static void hc4_mix_impl(cublasHandle_t cublas,
                     hc.down.fp8, hc.down.row_scale, scratch_xn, xn_f16, scratch_down,
                     do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr);
             }
-        } else if (hc4_dec_mode >= 1 && T <= 32 && xn_f16 != nullptr && fp8_scratch != nullptr && hc.up.dtype == DenseDType::FP8) {
+        } else if (hc4_dec_mode >= 1 && T <= 64 && xn_f16 != nullptr && fp8_scratch != nullptr && hc.up.dtype == DenseDType::FP8) {
             // Exact 1.0-GPU-wave down (66 regs -> 98 slots/wave!) + 64x256 fused up_mix!
             float* part = reinterpret_cast<float*>(fp8_scratch);
             static const int hc4_wave1 = []() {
@@ -2385,13 +2387,21 @@ static void hc4_mix_impl(cublasHandle_t cublas,
                 m1(t_dn); m0();
                 k_hc4_up_mix_fp8_mma_v8_fused<6, 2><<<kHidden / 32, 256, 0, stream>>>(
                     part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
-            } else {
+            } else if (T <= 32) {
                 const int n_down_ctas = (kHCRank / 16) * 6 + (do_inj ? 16 : 0);
                 k_hc4_down_f16_splits_injw<6, 4><<<n_down_ctas, 128, 0, stream>>>(
                     hc.down.fp8, xn_f16, part, scratch_xn,
                     do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
                 m1(t_dn); m0();
                 k_hc4_up_mix_fp8_mma_v8_fused<6, 4><<<kHidden / 32, 256, 0, stream>>>(
+                    part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
+            } else {
+                const int n_down_ctas = (kHCRank / 16) * 6 + (do_inj ? 16 : 0);
+                k_hc4_down_f16_splits_injw<6, 8><<<n_down_ctas, 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, scratch_xn,
+                    do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
+                m1(t_dn); m0();
+                k_hc4_up_mix_fp8_mma_v8_fused<6, 8><<<kHidden / 32, 256, 0, stream>>>(
                     part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
             }
             m1(t_up);
@@ -6916,10 +6926,10 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
     const float  abl_a0 = ablate ? ablate->alpha0 : 0.0f;
     const float  abl_a1 = ablate ? ablate->alpha1 : 0.0f;
 
-    // Optimal Blackwell HC4 for Prefill (T >= 64, FP8):
+    // Optimal Blackwell HC4 for Prefill (T > 64, FP8; T <= 64 uses single-pass fused decode/batch path below!):
     // L2-resident sub-chunk tiling keeps scratch_xn (4-8 MiB), scratch_up (4-8 MiB), and W_down_bf16 (4 MiB)
     // 100% hot inside Thor's 24 MiB L2 cache instead of thrashing 128+ MB/call to LPDDR5X DRAM!
-    if (T >= 64 && next_hc.up.dtype == DenseDType::FP8) {
+    if (T > 64 && next_hc.up.dtype == DenseDType::FP8) {
         static const int hc4_mode = []() {
             const char* e = std::getenv("PICO_HC4_PREFILL_MODE");
             return e ? std::atoi(e) : 55; // kTile=768 + t4<NT=2>(attn->mlp) / batched(moe->attn) + up_v4 512t
@@ -7708,11 +7718,11 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
         return;
     }
 
-    // Fast Decode/Verify/Batch HC4 (T <= 32, FP8):
+    // Fast Decode/Verify/Batch HC4 (T <= 64, FP8):
     // 1) 4x-Parallel Fused [ablate] + inject_add + norm (0.22ms vs 0.66ms!)
-    // 2) Piggybacked hc.down + silu(x/4) + parallel 4-CTA next_W_inj (0 extra launches!)
+    // 2) Piggybacked hc.down + silu(x/4) + parallel 16-CTA next_W_inj (0 extra launches!)
     // 3) Split-S hc.up_mix (210 GB/s!)
-    if (T <= 32 && next_hc.down.dtype == DenseDType::FP8) {
+    if (T <= 64 && next_hc.down.dtype == DenseDType::FP8) {
         static int sp_h1 = 0, sp_h4 = 0;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool unc = (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone);

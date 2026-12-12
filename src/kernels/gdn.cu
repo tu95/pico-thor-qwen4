@@ -176,9 +176,10 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
     const int wid  = tx >> 5;
     const int lane = tx & 31;
 
+    constexpr int kSmMT = (M_TILES > 4) ? 4 : M_TILES;
     __shared__ union {
-        float red[8][32][M_TILES * 4];
-        struct { float a[32][8]; float b[32][8]; } ab;
+        float red[8][32][kSmMT * 4];
+        struct { float a[M_TILES * 8][8]; float b[M_TILES * 8][8]; } ab;
     } sm;
 
     if (bid >= 768) {
@@ -281,30 +282,38 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
         }
     }
 
+    const float* sc_p = is_z ? sc_z : sc_qkv;
+    const float sc0 = (wid == 0) ? __ldg(sc_p + row0) : 0.0f;
+    const float sc1 = (wid == 0) ? __ldg(sc_p + row1) : 0.0f;
+    __nv_bfloat16* Yb = is_z ? z_out : qkv_out;
+    const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
+    for (int mt0 = 0; mt0 < M_TILES; mt0 += kSmMT) {
+        if constexpr (M_TILES > kSmMT) {
+            if (mt0 > 0) __syncthreads();
+        }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) sm.red[wid][lane][mt * 4 + r] = d[mt][r];
-    }
-    __syncthreads();
+        for (int lm = 0; lm < kSmMT; ++lm) {
+            const int mt = mt0 + lm;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sm.red[wid][lane][lm * 4 + r] = d[mt][r];
+        }
+        __syncthreads();
 
-    if (wid == 0) {
-        const float* sc_p = is_z ? sc_z : sc_qkv;
-        const float sc0 = __ldg(sc_p + row0);
-        const float sc1 = __ldg(sc_p + row1);
-        __nv_bfloat16* Yb = is_z ? z_out : qkv_out;
-        const int m0 = tid * 2, m1 = m0 + 1;
+        if (wid == 0) {
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int lm = 0; lm < kSmMT; ++lm) {
+                const int mt = mt0 + lm;
+                float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-            for (int w = 0; w < 8; ++w) {
+                for (int w = 0; w < 8; ++w) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) s[r] += sm.red[w][lane][mt * 4 + r];
+                    for (int r = 0; r < 4; ++r) s[r] += sm.red[w][lane][lm * 4 + r];
+                }
+                const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+                if (gm0 < M) { Yb[(size_t)gm0 * N + row0] = f32_to_bf16(s[0] * sc0); Yb[(size_t)gm0 * N + row1] = f32_to_bf16(s[2] * sc1); }
+                if (gm1 < M) { Yb[(size_t)gm1 * N + row0] = f32_to_bf16(s[1] * sc0); Yb[(size_t)gm1 * N + row1] = f32_to_bf16(s[3] * sc1); }
             }
-            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
-            if (gm0 < M) { Yb[(size_t)gm0 * N + row0] = f32_to_bf16(s[0] * sc0); Yb[(size_t)gm0 * N + row1] = f32_to_bf16(s[2] * sc1); }
-            if (gm1 < M) { Yb[(size_t)gm1 * N + row0] = f32_to_bf16(s[1] * sc0); Yb[(size_t)gm1 * N + row1] = f32_to_bf16(s[3] * sc1); }
         }
     }
 }
@@ -11307,6 +11316,7 @@ static inline void gdn_register_pdl() {
             pdl_register(k_gdn_qkv_z_ab_mma<1>, 1);
             pdl_register(k_gdn_qkv_z_ab_mma<2>, 1);
             pdl_register(k_gdn_qkv_z_ab_mma<4>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<8>, 1);
         }
         if (gm & 2) {
             pdl_register(k_gdn_conv1d_silu_l2norm_t1, 1);
@@ -11382,7 +11392,7 @@ void gdn_forward(cublasHandle_t cublas,
     __nv_bfloat16* z_in_ptr   = scratch_z;
     int qkv_stride_eff = kGdnQKVDim;
     int z_stride_eff   = kGdnVDim;
-    if (T <= 32 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
+    if (T <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
         if (T == 1) {
             k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
@@ -11408,8 +11418,16 @@ void gdn_forward(cublasHandle_t cublas,
                 scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
                 save_tr ? trace_out->g_val : nullptr,
                 save_tr ? trace_out->beta  : nullptr, T);
-        } else {
+        } else if (T <= 32) {
             k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
+                save_tr ? trace_out->g_val : nullptr,
+                save_tr ? trace_out->beta  : nullptr, T);
+        } else {
+            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
                 w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
                 w.in_proj_z.fp8, w.in_proj_z.row_scale,
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
@@ -11619,8 +11637,8 @@ void gdn_forward_batch(cublasHandle_t cublas,
     if (T_tot <= 0) return;
     gdn_register_pdl();
 
-    // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot<=32 FP8!)
-    if (T_tot <= 32 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
+    // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot<=64 FP8!)
+    if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
         if (T_tot == 1) {
             k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
@@ -11640,8 +11658,14 @@ void gdn_forward_batch(cublasHandle_t cublas,
                 w.in_proj_z.fp8, w.in_proj_z.row_scale,
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
                 scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else {
+        } else if (T_tot <= 32) {
             k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else {
+            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
                 w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
                 w.in_proj_z.fp8, w.in_proj_z.row_scale,
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
@@ -11773,8 +11797,8 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
     if (do_sp) { cudaEventCreate(&e0); cudaEventCreate(&e1); }
 
     m0();
-    // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot <= 32 FP8!)
-    if (T_tot <= 32 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
+    // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot <= 64 FP8!)
+    if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
         if (T_tot == 1) {
             k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
@@ -11794,8 +11818,14 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
                 w.in_proj_z.fp8, w.in_proj_z.row_scale,
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
                 scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else {
+        } else if (T_tot <= 32) {
             k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
+                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+                w.in_proj_z.fp8, w.in_proj_z.row_scale,
+                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
+        } else {
+            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
                 w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
                 w.in_proj_z.fp8, w.in_proj_z.row_scale,
                 w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,

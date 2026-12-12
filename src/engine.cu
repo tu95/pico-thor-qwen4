@@ -269,6 +269,34 @@ inline int parse_batch_blk_override() {
     return cached;
 }
 
+// Detect exact end of ALL leading ChatML `<|im_start|>system\n...<|im_end|>\n` blocks in [256..32768]
+// (handles Qwen4's prepended reasoning-effort system block + main system/tools prompt!)
+// so Agent sessions sharing a system+tools prompt always keep a sticky Tip checkpoint with df_ring!
+inline int find_chatml_system_end(const std::vector<int32_t>& prompt_ids) {
+    constexpr int32_t kImStartId = 248045; // <|im_start|>
+    constexpr int32_t kSystemId  = 8678;   // "system"
+    constexpr int32_t kNewlineId = 198;    // "\n"
+    const int L = (int)prompt_ids.size();
+    if (L < 270) return 0;
+    const int lim = std::min(L - 4, 32768);
+    int pos = 0;
+    int last_sys_end = 0;
+    while (pos + 2 < lim && prompt_ids[pos] == kImStartId && prompt_ids[pos + 1] == kSystemId) {
+        int end_i = -1;
+        for (int i = pos + 2; i < lim; ++i) {
+            if (prompt_ids[i] == kImEndTokenId) {
+                end_i = i;
+                break;
+            }
+        }
+        if (end_i < 0) break;
+        pos = end_i + 1;
+        if (pos < lim && prompt_ids[pos] == kNewlineId) ++pos;
+        last_sys_end = pos;
+    }
+    return (last_sys_end >= 256) ? last_sys_end : 0;
+}
+
 } // namespace
 
 void build_qwen4_mrope_positions(int prompt_len,
@@ -331,6 +359,7 @@ void SlotState::clear_prefix_cache() {
         ckpts[c].pos = 0;
         ckpts[c].mrope_delta = 0;
         ckpts[c].df_ring_populated = false;
+        ckpts[c].is_sticky_sys = false;
         ckpts[c].df_valid_from = 0;
         ckpts[c].lru_seq = 0;
     }
@@ -351,6 +380,7 @@ void SlotState::reset(cudaStream_t st) {
 }
 
 Engine::~Engine() {
+    join_bg_ple();
     if (stream_main_) cudaStreamSynchronize(stream_main_);
     if (stream_commit_) cudaStreamSynchronize(stream_commit_);
     for (int s = 0; s < kMaxSlots; ++s) {
@@ -389,10 +419,9 @@ Engine::~Engine() {
     if (cublas_main_) cublasDestroy(cublas_main_);
     if (stream_main_) cudaStreamDestroy(stream_main_);
     if (stream_commit_) cudaStreamDestroy(stream_commit_);
-    for (int s = 0; s < kMaxSlots; ++s) {
-        if (h_ple_pinned_[s][0]) cudaFreeHost(h_ple_pinned_[s][0]);
-        if (h_ple_pinned_[s][1]) cudaFreeHost(h_ple_pinned_[s][1]);
-    }
+    if (h_ple_pf_pinned_[0]) cudaFreeHost(h_ple_pf_pinned_[0]);
+    if (h_ple_pf_pinned_[1]) cudaFreeHost(h_ple_pf_pinned_[1]);
+    if (h_ple_sync_pinned_)  cudaFreeHost(h_ple_sync_pinned_);
     if (h_ple_dec_pinned_) cudaFreeHost(h_ple_dec_pinned_);
     if (h_ids_pinned_) cudaFreeHost(h_ids_pinned_);
     if (h_logits_one_) cudaFreeHost(h_logits_one_);
@@ -408,13 +437,17 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         return false;
     }
     // Checkpoint budget per slot (Anchor = 61.5 MiB GDN+PLE+QSA_tail; Tip = 71.5 MiB incl. DFlash2 ring):
-    // - <=4 slots: 2 Tip + 4 Anchor (protect_sticky ON)
-    // - 5..6 slots (6x262K prod): 1 Tip + 3 Anchor (+0.72 GiB vs 1+1, ~5.5 GiB VRAM still free; restores protect_sticky!)
+    // - <=4 slots: 2 Tip + 4 Anchor (sticky sys Tip + protect_sticky Anchor ON)
+    // - 5..6 slots (6x262K prod): 2 Tip + 2 Anchor (+60 MiB vs 1+3; enables sticky system-boundary Tip WITH df_ring!)
     // - 7 slots or <=128K ctx: 1 Tip + 2 Anchor (keeps protect_sticky ON!)
     // - 8x262K: 1 Tip + 1 Anchor (preserves 0.59 GiB VRAM safety margin on 48 GiB HugePages)
-    slot_tip_ckpts_ = (cfg_.max_slots > 4) ? 1 : kSlotTipCkpts;
+    int default_tips = (cfg_.max_slots <= 6) ? kSlotTipCkpts : 1;
+    if (const char* te = std::getenv("PICO_SLOT_TIPS"); te && te[0]) {
+        default_tips = std::min(kSlotTipCkpts, std::max(1, std::atoi(te)));
+    }
+    slot_tip_ckpts_ = default_tips;
     int default_anchors = (cfg_.max_slots <= 4) ? kSlotAnchorCkpts :
-                          (cfg_.max_slots <= 6) ? 3 :
+                          (cfg_.max_slots <= 6) ? 2 :
                           ((cfg_.max_slots == 7 || cfg_.max_context <= 131072) ? 2 : 1);
     if (const char* ae = std::getenv("PICO_SLOT_ANCHORS"); ae && ae[0]) {
         default_anchors = std::min(kSlotAnchorCkpts, std::max(1, std::atoi(ae)));
@@ -650,7 +683,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     constexpr size_t kMoeSmallMaxT = 256; // covers T<=64 decode/verify + T=128 selftest with 2x headroom
     size_t o_in  = add_off(kMoeSmallMaxT * kTopK * kMoeFF * 2);
     size_t o_xf  = add_off((size_t)64 * kHidden * 2);
-    size_t o_of  = add_off(kMoeSmallMaxT * kHidden * 4);
+    size_t o_of  = add_off((size_t)std::max<size_t>(kMoeSmallMaxT, 64 * kTopK) * kHidden * 4); // >= 64*8=512 pair rows!
     size_t o_sg  = add_off((size_t)kMaxChunk * kSharedFF * 2);
     size_t o_su  = add_off((size_t)kMaxChunk * kSharedFF * 2);
     size_t o_sd  = add_off((size_t)kMaxChunk * kHidden * 2);
@@ -824,10 +857,9 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     ws_verify_res_.alloc((size_t)kMaxSlots * sizeof(VerifyResult));
     CUDA_CHECK(cudaHostAlloc(&h_verify_res_, (size_t)kMaxSlots * sizeof(VerifyResult), cudaHostAllocDefault));
 
-    for (int s = 0; s < cfg_.max_slots; ++s) {
-        CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[s][0], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_ple_pinned_[s][1], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
-    }
+    CUDA_CHECK(cudaHostAlloc(&h_ple_pf_pinned_[0], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_ple_pf_pinned_[1], (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_ple_sync_pinned_,  (size_t)kMaxChunk * kPleEmbedDim * 2, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ple_dec_pinned_, (size_t)kMaxSlots * kDfBlock * kPleEmbedDim * 2, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ids_pinned_, (size_t)(kMaxChunk + kMaxSlots * kDfBlock) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_logits_one_, (size_t)kVocab * sizeof(float), cudaHostAllocDefault));
@@ -923,7 +955,7 @@ void Engine::forward_target_gpu_body(SlotState& slot,
         }
 
         const float* blk_out_scale = nullptr;
-        const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
+        const bool defer_blk_sc = (T > 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
         if (!lw.is_qsa) {
             int gi = gdn_idx_of(l);
             float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -1962,12 +1994,12 @@ void Engine::forward_target(SlotState& slot,
             if (!ple_src) {
                 cudaStreamQuery(stream_main_);
                 auto t_ple0 = std::chrono::steady_clock::now();
-                weights_.ple_disk.lookup_bf16(slot.prev_tokens, h_tokens, T, h_ple_pinned_[slot.slot_id][0]);
+                weights_.ple_disk.lookup_bf16(slot.prev_tokens, h_tokens, T, h_ple_sync_pinned_);
                 if (subprof_enabled() && T >= 512) {
                     double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
                     fprintf(stderr, "[chunk  0 ple_l1_ovl T=%d] %.1fms\n", T, p_ms);
                 }
-                ple_src = h_ple_pinned_[slot.slot_id][0];
+                ple_src = h_ple_sync_pinned_;
             }
             CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, ple_src, (size_t)T * kPleEmbedDim * 2,
                                        cudaMemcpyHostToDevice, stream_main_));
@@ -2004,7 +2036,7 @@ void Engine::forward_target(SlotState& slot,
         // Sequence Mixer: GDN (30 layers) or QSA (10 layers)
         const float* blk_out_scale = nullptr;
         const float* blk_tok_scale = nullptr;
-        const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
+        const bool defer_blk_sc = (T > 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
         if (!lw.is_qsa) {
             int gi = gdn_idx_of(l);
             float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -2094,7 +2126,7 @@ void Engine::forward_target(SlotState& slot,
                                nullptr, nullptr, nullptr, nullptr,
                                (moe_pf_src.dn_out != nullptr) ? &moe_pf_src : nullptr,
                                nullptr,
-                               (T >= 64) ? lt_context().d_part_amax : nullptr,
+                               (T > 64) ? lt_context().d_part_amax : nullptr,
                                &attn_mixed_preamax);
             attn_mixed_ready = true;
         } else {
@@ -2308,6 +2340,7 @@ GenerateStats Engine::generate_one(int slot_id,
     auto t_pf0 = std::chrono::steady_clock::now();
     const int df_win_start = std::max(0, L - kDfWindow);
 
+    join_bg_ple();
     std::thread ple_prefetch_th;
     int ple_buf_idx = 0;
     bool cur_ple_ready = false;
@@ -2340,7 +2373,7 @@ GenerateStats Engine::generate_one(int slot_id,
                 int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
                 update_prev_tokens(next_prev, prompt_ids.data() + off, chunk);
                 const int32_t* next_ptr = prompt_ids.data() + next_off;
-                uint16_t* dst_buf = h_ple_pinned_[slot_id][next_buf];
+                uint16_t* dst_buf = h_ple_pf_pinned_[next_buf];
                 ple_prefetch_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
                     weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
                 });
@@ -2351,7 +2384,7 @@ GenerateStats Engine::generate_one(int slot_id,
         if (cur_ple_ready) {
             // Wave-27H (H4): Defer ple_prefetch_th.join() until Layer-1 inside forward_target() so Layer 0
             // (~75-85ms GPU work!) runs 100% in parallel with the tail of Chunk 1's disk prefetch!
-            preloaded = h_ple_pinned_[slot_id][ple_buf_idx];
+            preloaded = h_ple_pf_pinned_[ple_buf_idx];
             cur_ple_ready = false;
             join_cur_ple = [&]() {
                 auto tj0 = std::chrono::steady_clock::now();
@@ -2782,15 +2815,40 @@ int Engine::find_best_checkpoint(const SlotState& slot,
     return best_idx;
 }
 
-int Engine::pick_tip_ckpt_slot(const SlotState& slot) const {
+void Engine::join_bg_ple() {
+    if (ple_bg_th_.joinable()) ple_bg_th_.join();
+    ple_bg_slot_ = -1;
+    ple_bg_off_  = -1;
+    ple_bg_len_  = 0;
+}
+
+int Engine::pick_tip_ckpt_slot(const SlotState& slot, int new_pos, bool is_sticky_sys) const {
+    for (int c = 0; c < slot_tip_ckpts_; ++c) {
+        if (slot.ckpts[c].pos == new_pos && new_pos > 0) return c;
+    }
     for (int c = 0; c < slot_tip_ckpts_; ++c) {
         if (slot.ckpts[c].pos == 0) return c;
     }
-    int best = 0;
-    for (int c = 1; c < slot_tip_ckpts_; ++c) {
-        if (slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
+    if (is_sticky_sys) {
+        for (int c = 0; c < slot_tip_ckpts_; ++c) {
+            if (slot.ckpts[c].is_sticky_sys) return c;
+        }
     }
-    return best;
+    int protect_idx = -1;
+    if (!is_sticky_sys && slot_tip_ckpts_ >= 2) {
+        for (int c = 0; c < slot_tip_ckpts_; ++c) {
+            if (slot.ckpts[c].is_sticky_sys && (new_pos <= 0 || slot.ckpts[c].pos < new_pos)) {
+                protect_idx = c;
+                break;
+            }
+        }
+    }
+    int best = -1;
+    for (int c = 0; c < slot_tip_ckpts_; ++c) {
+        if (c == protect_idx) continue;
+        if (best < 0 || slot.ckpts[c].lru_seq < slot.ckpts[best].lru_seq) best = c;
+    }
+    return (best >= 0) ? best : 0;
 }
 
 int Engine::pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const {
@@ -2821,7 +2879,8 @@ int Engine::pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const {
     return (best >= 0) ? best : slot_tip_ckpts_;
 }
 
-void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from) {
+void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from,
+                             bool is_sticky_sys) {
     if (ckpt_idx < 0 || ckpt_idx >= slot_total_ckpts_ || pos <= 0) return;
     flush_gdn_deferred(slot, stream_main_);
     PrefixCheckpoint& ck = slot.ckpts[ckpt_idx];
@@ -2849,6 +2908,7 @@ void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_d
         ck.df_ring_populated = false;
         ck.df_valid_from = 0;
     }
+    ck.is_sticky_sys = (ckpt_idx < slot_tip_ckpts_) ? is_sticky_sys : false;
     ck.pos = pos;
     ck.prev_tokens[0] = slot.prev_tokens[0];
     ck.prev_tokens[1] = slot.prev_tokens[1];
@@ -2915,6 +2975,7 @@ void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, in
     for (int c = 0; c < slot_total_ckpts_; ++c) {
         dst.ckpts[c].pos = 0;
         dst.ckpts[c].df_ring_populated = false;
+        dst.ckpts[c].is_sticky_sys = false;
         dst.ckpts[c].df_valid_from = 0;
     }
     CUDA_CHECK(cudaMemcpyAsync(dst.gdn_S.ptr, ck.gdn_S.ptr, dst.gdn_S.bytes,
@@ -2950,7 +3011,8 @@ void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, in
                                        cudaMemcpyDeviceToDevice, stream_main_));
         }
     }
-    if (restore_df_ring && ck.has_df_ring && ck.df_ring_populated && dst.df_k_ring.ptr && dst.df_v_ring.ptr) {
+    const bool src_has_df = (ck.has_df_ring && ck.df_ring_populated && dst.df_k_ring.ptr && dst.df_v_ring.ptr);
+    if ((restore_df_ring || (slot_tip_ckpts_ >= 2 && ck.is_sticky_sys)) && src_has_df) {
         CUDA_CHECK(cudaMemcpyAsync(dst.df_k_ring.ptr, ck.df_k_ring.ptr, dst.df_k_ring.bytes,
                                    cudaMemcpyDeviceToDevice, stream_main_));
         CUDA_CHECK(cudaMemcpyAsync(dst.df_v_ring.ptr, ck.df_v_ring.ptr, dst.df_v_ring.bytes,
@@ -2969,7 +3031,10 @@ void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, in
     dst.prev_tokens[0] = ck.prev_tokens[0];
     dst.prev_tokens[1] = ck.prev_tokens[1];
     dst.mrope_delta = ck.mrope_delta;
-    if (pos >= 2048) {
+    if (src_has_df && slot_tip_ckpts_ >= 2 && (restore_df_ring || ck.is_sticky_sys)) {
+        save_checkpoint(dst, pick_tip_ckpt_slot(dst, pos, ck.is_sticky_sys), pos, true, ck.df_valid_from, ck.is_sticky_sys);
+        if (!restore_df_ring) dst.df_ring.ctx_len = 0;
+    } else if (pos >= 2048) {
         save_checkpoint(dst, pick_anchor_ckpt_slot(dst, pos), pos, false, 0);
     }
 }
@@ -3066,8 +3131,11 @@ void Engine::flush_pending_commits() {
 
 void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache) {
     flush_pending_commits();
+    if (ple_bg_slot_ == slot_id) join_bg_ple();
     s.slot_id = slot_id;
     s.prefill_off = 0;
+    s.sys_end_pos = find_chatml_system_end(s.prompt_ids);
+    s.df_ring_valid_from = -1;
     s.rng = s.params.seed ? s.params.seed : 42ull;
     s.stats = GenerateStats{};
     s.stats.prompt_tokens = (int)s.prompt_ids.size();
@@ -3209,7 +3277,9 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
         int df_valid_from = 0;
         if (l2_cache_.restore_match(l2_match, slot, need_df_restore, stream_main_, df_restored, df_valid_from)) {
             if (df_restored) {
-                save_checkpoint(slot, pick_tip_ckpt_slot(slot), l2_match.pos, true, df_valid_from);
+                const bool is_sys = (s.sys_end_pos > 0 && l2_match.pos == s.sys_end_pos);
+                save_checkpoint(slot, pick_tip_ckpt_slot(slot, l2_match.pos, is_sys), l2_match.pos, true, df_valid_from, is_sys);
+                s.df_ring_valid_from = df_valid_from;
             } else if (l2_match.pos >= 2048) {
                 save_checkpoint(slot, pick_anchor_ckpt_slot(slot, l2_match.pos), l2_match.pos, false, 0);
             }
@@ -3221,8 +3291,12 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
             s.stats.cached_tokens = 0;
         }
     } else if (do_clone) {
+        const PrefixCheckpoint& sck = slots_[clone_src_sid].ckpts[clone_src_ck];
         const bool need_df_restore = use_df2 && (((int)s.prompt_ids.size() - clone_pos) < kDfWindow);
         clone_checkpoint_from_slot(slot, slots_[clone_src_sid], clone_src_ck, need_df_restore);
+        if (need_df_restore && sck.has_df_ring && sck.df_ring_populated) {
+            s.df_ring_valid_from = sck.df_valid_from;
+        }
         s.prefill_off = clone_pos;
         s.stats.cached_tokens = clone_pos;
     } else if (ck_idx >= 0) {
@@ -3233,6 +3307,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
             if (slot.ckpts[c].pos > restore_pos) {
                 slot.ckpts[c].pos = 0;
                 slot.ckpts[c].df_ring_populated = false;
+                slot.ckpts[c].is_sticky_sys = false;
             }
         }
         slot.cached_tokens.resize((size_t)restore_pos);
@@ -3240,6 +3315,9 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
             slot.cached_images.pop_back();
         }
         restore_checkpoint(slot, ck_idx, need_df_restore);
+        if (need_df_restore && slot.ckpts[ck_idx].has_df_ring && slot.ckpts[ck_idx].df_ring_populated) {
+            s.df_ring_valid_from = slot.ckpts[ck_idx].df_valid_from;
+        }
         s.prefill_off = restore_pos;
         s.stats.cached_tokens = restore_pos;
     } else {
@@ -3290,6 +3368,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
 }
 
 void Engine::cancel_session(ActiveSession& s) {
+    if (ple_bg_slot_ == s.slot_id) join_bg_ple();
     if (s.ple_th.joinable()) s.ple_th.join();
     s.ple_ready = false;
     s.ple_chunk_len = 0;
@@ -3347,50 +3426,74 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         const int cap = (rem_toks >= 16384) ? 6144 : 4096;
         return std::min(run_max_chunk_step, cap);
     };
-    const int max_c = pick_chunk_cap(s.prefill_off, L - s.prefill_off);
-    const int chunk = std::min(max_c, L - s.prefill_off);
-    const bool is_last = (s.prefill_off + chunk == L);
-    const bool need_aux = use_df2 && (s.prefill_off + chunk > df_win_start);
+    auto has_sys_tip = [&]() -> bool {
+        if (s.sys_end_pos <= 0 || slot_tip_ckpts_ < 2) return true;
+        for (int c = 0; c < slot_tip_ckpts_; ++c) {
+            if (slot.ckpts[c].pos == s.sys_end_pos && (!use_df2 || slot.ckpts[c].df_ring_populated)) return true;
+        }
+        return false;
+    };
+    const bool want_sys_tip = (slot_tip_ckpts_ >= 2 && s.sys_end_pos > 0 && s.sys_end_pos < L && !has_sys_tip());
+    const int df_sys_start  = want_sys_tip ? std::max(0, s.sys_end_pos - kDfWindow) : L;
+
+    auto pick_next_chunk = [&](int off) -> int {
+        const int rem = L - off;
+        const int cap = pick_chunk_cap(off, rem);
+        int c = std::min(cap, rem);
+        // Align chunk boundary to exact ChatML system-prompt end so sticky Tip #1 captures full df_ring!
+        if (want_sys_tip && off < s.sys_end_pos && off + c > s.sys_end_pos) {
+            c = s.sys_end_pos - off;
+        }
+        return c;
+    };
+    const int chunk = pick_next_chunk(s.prefill_off);
+    const int chunk_start = s.prefill_off;
+    const bool is_last = (chunk_start + chunk == L);
+    const bool need_aux_win = use_df2 && (chunk_start + chunk > df_win_start);
+    const bool need_aux_sys = use_df2 && want_sys_tip && (chunk_start < s.sys_end_pos) && (chunk_start + chunk > df_sys_start);
+    const bool need_aux = need_aux_win || need_aux_sys;
 
     const uint16_t* preloaded = nullptr;
-    if (s.ple_ready) {
-        if (s.ple_th.joinable()) s.ple_th.join();
-        if (s.ple_chunk_len >= chunk) {
-            preloaded = h_ple_pinned_[s.slot_id][s.ple_buf];
-        }
-        s.ple_ready = false;
-        s.ple_chunk_len = 0;
+    std::function<void()> join_cur_ple = nullptr;
+    const bool hit_bg_ple = (ple_bg_slot_ == s.slot_id && ple_bg_off_ == chunk_start && ple_bg_len_ == chunk);
+    const int cur_ple_buf = hit_bg_ple ? ple_bg_buf_ : 0;
+    if (hit_bg_ple) {
+        preloaded = h_ple_pf_pinned_[cur_ple_buf];
+        join_cur_ple = [this]() { join_bg_ple(); };
     }
 
-    const int chunk_start = s.prefill_off;
     const bool spawn_next_ple = allow_ple_prefetch && !is_last;
     std::function<void()> deferred_next_ple = nullptr;
     auto start_step_next_ple = [&]() {
+        join_bg_ple();
         const int next_off   = chunk_start + chunk;
-        const int next_max_c = pick_chunk_cap(next_off, L - next_off);
-        const int next_chunk = std::min(next_max_c, L - next_off);
-        const int next_buf   = 1 - s.ple_buf;
+        const int next_chunk = pick_next_chunk(next_off);
+        const int next_buf   = 1 - cur_ple_buf;
         int32_t next_prev[2] = {slot.prev_tokens[0], slot.prev_tokens[1]};
         update_prev_tokens(next_prev, s.prompt_ids.data() + chunk_start, chunk);
-        const int32_t* next_ptr = s.prompt_ids.data() + next_off;
-        uint16_t* dst_buf = h_ple_pinned_[s.slot_id][next_buf];
-        s.ple_th = std::thread([this, next_prev, next_ptr, next_chunk, dst_buf]() {
-            weights_.ple_disk.lookup_bf16(next_prev, next_ptr, next_chunk, dst_buf);
+        std::vector<int32_t> next_ids(s.prompt_ids.begin() + next_off, s.prompt_ids.begin() + next_off + next_chunk);
+        uint16_t* dst_buf = h_ple_pf_pinned_[next_buf];
+        ple_bg_slot_ = s.slot_id;
+        ple_bg_off_  = next_off;
+        ple_bg_len_  = next_chunk;
+        ple_bg_buf_  = next_buf;
+        ple_bg_th_ = std::thread([this, next_prev, ids = std::move(next_ids), dst_buf]() {
+            weights_.ple_disk.lookup_bf16(next_prev, ids.data(), (int)ids.size(), dst_buf);
         });
-        s.ple_buf = next_buf;
-        s.ple_chunk_len = next_chunk;
-        s.ple_ready = true;
     };
     if (spawn_next_ple) {
-        if (preloaded) {
-            start_step_next_ple();
-        } else {
-            s.ple_buf = 0;
-            deferred_next_ple = start_step_next_ple;
-        }
+        // Spawn after Layer-1 H2D enqueue (when previous ev_ple_h2d_ is already complete and cur_ple_buf is enqueued!)
+        deferred_next_ple = start_step_next_ple;
     }
 
-    const int sub_beg = need_aux ? std::max(0, df_win_start - chunk_start) : 0;
+    int aux_abs_beg = chunk_start;
+    if (need_aux) {
+        int want_beg = L;
+        if (need_aux_win) want_beg = std::min(want_beg, df_win_start);
+        if (need_aux_sys) want_beg = std::min(want_beg, df_sys_start);
+        aux_abs_beg = std::max(chunk_start, want_beg);
+    }
+    const int sub_beg = need_aux ? (aux_abs_beg - chunk_start) : 0;
     forward_target(slot, s.prompt_ids.data() + chunk_start, chunk, chunk_start,
                    /*update_state=*/true,
                    /*capture_aux=*/need_aux,
@@ -3399,23 +3502,25 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
                    preloaded,
                    &s,
                    deferred_next_ple,
-                   nullptr,
+                   join_cur_ple,
                    sub_beg);
     update_prev_tokens(slot.prev_tokens, s.prompt_ids.data() + chunk_start, chunk);
 
-    // If other slots are decoding on the same tick, join the overlapped prefetch (already done!)
-    // before step_decode_batch touches ple_disk so ple_disk stays 100% single-threaded!
-    if (spawn_next_ple && other_decoding && s.ple_th.joinable()) {
-        s.ple_th.join();
-    }
-
     if (need_aux) {
-        int sub_n   = chunk - sub_beg;
+        const int sub_n = chunk - sub_beg;
+        const int abs_beg = chunk_start + sub_beg;
+        const int abs_end = chunk_start + chunk;
         dflash2_materialize_ctx_kv(
             cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
             ws_aux_concat_.as<__nv_bfloat16>(),
             ws_fp8_dequant_.as<__nv_bfloat16>(),
-            chunk_start + sub_beg, sub_n, stream_main_);
+            abs_beg, sub_n, stream_main_);
+        if (s.df_ring_valid_from < 0 || abs_beg > chunk_start) {
+            s.df_ring_valid_from = abs_beg;
+        }
+        s.df_ring_valid_from = std::max(s.df_ring_valid_from, abs_end - kDfWindow);
+    } else if (use_df2) {
+        s.df_ring_valid_from = -1;
     }
 
     slot.cached_tokens.insert(slot.cached_tokens.end(),
@@ -3430,6 +3535,14 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     slot.seq_len = s.prefill_off;
 
     if (!is_last) {
+        // Save sticky ChatML system-boundary Tip (WITH df_ring!) so short tool calls / aside / curator
+        // branching right after the system prompt hit 100% of the system prompt even when L - sys_end < 2048!
+        if (want_sys_tip && s.prefill_off == s.sys_end_pos) {
+            const bool save_df = use_df2 && (s.df_ring_valid_from >= 0);
+            save_checkpoint(slot, pick_tip_ckpt_slot(slot, s.prefill_off, /*is_sticky_sys=*/true),
+                            s.prefill_off, save_df, save_df ? s.df_ring_valid_from : 0, /*is_sticky_sys=*/true);
+            return;
+        }
         // Save lightweight GPU Anchor checkpoint (0.45ms D2D) at exact pre-tail boundary,
         // once inside early system+tools sticky window [8K..32K], or every 16K tokens!
         const int rem = L - s.prefill_off;
@@ -3454,9 +3567,11 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
     }
 
     // Save exact end-of-prompt Tip checkpoint (with DFlash2 ring, 0.55ms D2D) BEFORE decode mutates state!
-    save_checkpoint(slot, pick_tip_ckpt_slot(slot), L, use_df2, df_win_start);
+    const int tip_df_from = (s.df_ring_valid_from >= 0) ? s.df_ring_valid_from : df_win_start;
+    save_checkpoint(slot, pick_tip_ckpt_slot(slot, L, /*is_sticky_sys=*/false), L, use_df2, tip_df_from, /*is_sticky_sys=*/false);
 
     // Final chunk -> sample first token (syncs stream_main_), release transient vision buffers, transition to DECODE/DONE
+    if (ple_bg_slot_ == s.slot_id) join_bg_ple();
     if (s.ple_th.joinable()) s.ple_th.join();
     int32_t first_tok = sample_one_from_logits(ws_logits_f32_.as<float>(), s.params, s.rng, &s);
     s.release_vision_prefill_buffers();
@@ -3521,7 +3636,11 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             //   K=3..4: DEC1=19.4ms, VER4+DF4=35.0ms (1.80x), VER8+DF8~60ms  -> blk1 < 1.65, blk8 >= 6.50
             //   K=5..6: DEC1~22.5ms, VER4+DF4~51ms   (2.25x), VER8+DF8~71ms  -> blk1 < 2.25, blk8 >= 4.60
             //   K=7..8: DEC1=26.0ms, VER4+DF4=66.8ms (2.57x), VER8+DF8~86ms  -> blk1 < 2.60, blk8 >= 4.30
-            const float low_cut  = (K <= 4) ? 1.65f : (K <= 6 ? 2.25f : 2.60f);
+            static const float cut_k6 = []() {
+                const char* e = std::getenv("PICO_BLK1_CUT_K6");
+                return (e && e[0]) ? (float)std::atof(e) : 3.10f;
+            }();
+            const float low_cut  = (K <= 4) ? 1.85f : (K <= 6 ? cut_k6 : 3.30f);
             const float high_cut = (K <= 4) ? 6.50f : (K <= 6 ? 4.60f : 4.30f);
             if (mean_al < low_cut) {
                 if (probe_due) {
@@ -5091,13 +5210,13 @@ bool Engine::run_kernel_selftests() {
             }
             fprintf(stderr, "  [PASS] moe_tcgen05_nvfp4 (T=128) exact vs mma_f16 ref (rel_l2=%g, max_err=%g)!\n", rel_l2, max_e);
 
-            // Also verify zero-SMEM uint4 MMA MoE at T=1, T=8, T=16, and T=32 (M_TILES=1,2,4 single-pass weight reuse!)
+            // Also verify zero-SMEM uint4 MMA MoE at T=1, T=8, T=16, T=32, T=50, T=64 (M_TILES=1,2,4 single-pass weight reuse!)
             GpuBuf d_xf, d_of2;
             d_xf.alloc((size_t)64 * kHidden * 2);
-            d_of2.alloc((size_t)32 * kTopK * kHidden * 4);
+            d_of2.alloc((size_t)64 * kTopK * kHidden * 4);
             mws.x_f16   = d_xf.as<__half>();
             mws.out_f32 = d_of2.as<float>();
-            for (int t_case : {1, 8, 16, 32}) {
+            for (int t_case : {1, 8, 16, 32, 50, 64}) {
                 // Skewed routing so expert 0 gets cnt == t_case tokens (exercises M_TILES=2 & M_TILES=4!)
                 std::vector<int32_t> h_tid_s((size_t)t_case * kTopK);
                 for (int t = 0; t < t_case; ++t) {
@@ -5278,10 +5397,10 @@ bool Engine::run_kernel_selftests() {
             }
             fprintf(stderr, "  [PASS] topk_rows_f32_f4 (7x248320, K=16, w/ ties) bit-exact vs CPU sort!\n");
         }
-        // Test fused FP8 Gate+Up+SiLU (M=1, 8, 24) exact vs CPU ref!
+        // Test fused FP8 Gate+Up+SiLU (M=1, 8, 24, 50, 64) exact vs CPU ref!
         {
             const int N = 512, K = 2048;
-            for (int M : {1, 8, 24}) {
+            for (int M : {1, 8, 24, 50, 64}) {
                 uint64_t rng = 55555ull + M;
                 std::vector<uint8_t> h_wg((size_t)N * K), h_wu((size_t)N * K);
                 std::vector<float> h_sg(N, 0.05f), h_su(N, 0.04f);
@@ -5818,12 +5937,12 @@ bool Engine::run_kernel_selftests() {
             d_wd.alloc(h_wd.size()); d_sd.alloc(h_sd.size() * 4);
             d_wu.alloc(h_wu.size()); d_su.alloc(h_su.size() * 4);
             d_winj.alloc(h_winj.size() * 2);
-            d_hyp.alloc(32ull * kHCDim * 2);
-            d_mix.alloc(32ull * kHidden * 2);
-            d_inj.alloc(32ull * kHC * 4);
-            d_xn.alloc(32ull * kHCDim * 2);
-            d_dn.alloc(32ull * kHCRank * 2);
-            d_up.alloc(32ull * kHCDim * 2);
+            d_hyp.alloc(64ull * kHCDim * 2);
+            d_mix.alloc(64ull * kHidden * 2);
+            d_inj.alloc(64ull * kHC * 4);
+            d_xn.alloc(64ull * kHCDim * 2);
+            d_dn.alloc(64ull * kHCRank * 2);
+            d_up.alloc(64ull * kHCDim * 2);
             d_fp8.alloc(4ull << 20);
             CUDA_CHECK(cudaMemcpy(d_norm.ptr, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_wd.ptr,   h_wd.data(),   d_wd.bytes,   cudaMemcpyHostToDevice));
@@ -5838,7 +5957,7 @@ bool Engine::run_kernel_selftests() {
             hc.up   = {kHCDim, kHCRank, DenseDType::FP8, nullptr, d_wu.as<uint8_t>(), d_su.as<float>()};
             hc.block_inject = d_winj.as<__nv_bfloat16>();
 
-            const int test_ts[] = {1, 4, 8, 16, 32};
+            const int test_ts[] = {1, 4, 8, 16, 32, 50, 64};
             for (int T : test_ts) {
                 std::vector<__nv_bfloat16> h_hyp((size_t)T * kHCDim);
                 for (auto& v : h_hyp) v = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 2.0f);
@@ -6362,7 +6481,7 @@ void Engine::run_profile(int prefill_len) {
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
         auto t_ple0 = std::chrono::steady_clock::now();
-        weights_.ple_disk.lookup_bf16(slot.prev_tokens, toks.data(), T, h_ple_pinned_[0][0]);
+        weights_.ple_disk.lookup_bf16(slot.prev_tokens, toks.data(), T, h_ple_sync_pinned_);
         auto t_ple1 = std::chrono::steady_clock::now();
         double ple_disk_ms = std::chrono::duration<double, std::milli>(t_ple1 - t_ple0).count();
 
@@ -6382,7 +6501,7 @@ void Engine::run_profile(int prefill_len) {
 
         mark0();
         CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, h_ids_pinned_, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_main_));
-        CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_pinned_[0][0], (size_t)T * kPleEmbedDim * 2, cudaMemcpyHostToDevice, stream_main_));
+        CUDA_CHECK(cudaMemcpyAsync(ws_ple_emb_.ptr, h_ple_sync_pinned_, (size_t)T * kPleEmbedDim * 2, cudaMemcpyHostToDevice, stream_main_));
         embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(), ws_hyper_.as<__nv_bfloat16>(), T, true, stream_main_);
         mark1(ms_embed);
 
@@ -6412,7 +6531,7 @@ void Engine::run_profile(int prefill_len) {
 
             const float* blk_out_scale = nullptr;
             const float* blk_tok_scale = nullptr;
-            const bool defer_blk_sc = (T >= 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
+            const bool defer_blk_sc = (T > 64 && lw.mlp_hc.up.dtype == DenseDType::FP8);
             if (!lw.is_qsa) {
                 int gi = gdn_idx_of(l);
                 float* S_ptr = slot.gdn_S.as<float>() + (size_t)gi * kGdnVHeads * 128 * 128;
@@ -6476,7 +6595,7 @@ void Engine::run_profile(int prefill_len) {
                                    nullptr, nullptr, nullptr, nullptr,
                                    (moe_pf_src_p.dn_out != nullptr) ? &moe_pf_src_p : nullptr,
                                    nullptr,
-                                   (T >= 64) ? lt_context().d_part_amax : nullptr,
+                                   (T > 64) ? lt_context().d_part_amax : nullptr,
                                    &attn_mixed_preamax);
                 attn_mixed_ready = true;
             } else {

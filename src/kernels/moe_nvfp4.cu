@@ -731,8 +731,8 @@ __global__ void k_moe_stage1_mega_mma(const __nv_bfloat16* __restrict__ W_r,    
     const int lane = tx & 31;
 
     __shared__ union {
-        struct { float g[8][32][M_TILES * 4]; float u[8][32][M_TILES * 4]; } gu;
-        float sg[32][8];
+        float red[8][32][M_TILES * 4];
+        float sg[M_TILES * 8][8];
     } sm;
 
     // PDL: prefetch static read-only weights (~512 KiB) while predecessor (hc4_up_mix) finishes!
@@ -814,7 +814,7 @@ __global__ void k_moe_stage1_mega_mma(const __nv_bfloat16* __restrict__ W_r,    
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) sm.gu.g[wid][lane][mt * 4 + r] = d[mt][r];
+            for (int r = 0; r < 4; ++r) sm.red[wid][lane][mt * 4 + r] = d[mt][r];
         }
         __syncthreads();
         if (wid == 0) {
@@ -825,7 +825,7 @@ __global__ void k_moe_stage1_mega_mma(const __nv_bfloat16* __restrict__ W_r,    
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
 #pragma unroll
-                    for (int r = 0; r < 4; ++r) s[r] += sm.gu.g[w][lane][mt * 4 + r];
+                    for (int r = 0; r < 4; ++r) s[r] += sm.red[w][lane][mt * 4 + r];
                 }
                 const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
                 if (gm0 < M) { router_out[(size_t)gm0 * kExperts + row0] = s[0]; router_out[(size_t)gm0 * kExperts + row1] = s[2]; }
@@ -942,10 +942,28 @@ __global__ void k_moe_stage1_mega_mma(const __nv_bfloat16* __restrict__ W_r,    
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            sm.gu.g[wid][lane][mt * 4 + r] = dg[mt][r];
-            sm.gu.u[wid][lane][mt * 4 + r] = du[mt][r];
+        for (int r = 0; r < 4; ++r) sm.red[wid][lane][mt * 4 + r] = dg[mt][r];
+    }
+    __syncthreads();
+
+    float sg_tot[M_TILES][4];
+    if (wid == 0) {
+#pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            sg_tot[mt][0] = 0.0f; sg_tot[mt][1] = 0.0f; sg_tot[mt][2] = 0.0f; sg_tot[mt][3] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) sg_tot[mt][r] += sm.red[w][lane][mt * 4 + r];
+            }
         }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) sm.red[wid][lane][mt * 4 + r] = du[mt][r];
     }
     __syncthreads();
 
@@ -955,23 +973,20 @@ __global__ void k_moe_stage1_mega_mma(const __nv_bfloat16* __restrict__ W_r,    
         const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
-            float sg[4] = {0,0,0,0}, su[4] = {0,0,0,0};
+            float su[4] = {0,0,0,0};
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    sg[r] += sm.gu.g[w][lane][mt * 4 + r];
-                    su[r] += sm.gu.u[w][lane][mt * 4 + r];
-                }
+                for (int r = 0; r < 4; ++r) su[r] += sm.red[w][lane][mt * 4 + r];
             }
             const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
             if (gm0 < M) {
-                sh_inter_out[(size_t)gm0 * kSharedFF + row0] = f32_to_bf16(silu_f32(sg[0] * scg0) * (su[0] * scu0));
-                sh_inter_out[(size_t)gm0 * kSharedFF + row1] = f32_to_bf16(silu_f32(sg[2] * scg1) * (su[2] * scu1));
+                sh_inter_out[(size_t)gm0 * kSharedFF + row0] = f32_to_bf16(silu_f32(sg_tot[mt][0] * scg0) * (su[0] * scu0));
+                sh_inter_out[(size_t)gm0 * kSharedFF + row1] = f32_to_bf16(silu_f32(sg_tot[mt][2] * scg1) * (su[2] * scu1));
             }
             if (gm1 < M) {
-                sh_inter_out[(size_t)gm1 * kSharedFF + row0] = f32_to_bf16(silu_f32(sg[1] * scg0) * (su[1] * scu0));
-                sh_inter_out[(size_t)gm1 * kSharedFF + row1] = f32_to_bf16(silu_f32(sg[3] * scg1) * (su[3] * scu1));
+                sh_inter_out[(size_t)gm1 * kSharedFF + row0] = f32_to_bf16(silu_f32(sg_tot[mt][1] * scg0) * (su[1] * scu0));
+                sh_inter_out[(size_t)gm1 * kSharedFF + row1] = f32_to_bf16(silu_f32(sg_tot[mt][3] * scg1) * (su[3] * scu1));
             }
         }
     }
@@ -3242,9 +3257,15 @@ static inline void launch_moe_nosmem_gu_dn(const MoeWeights& w, MoeWorkspace& ws
             }
             m1(t_dn);
         };
-        if (T <= 8)       launch_pair.template operator()<1>();
-        else if (T <= 16) launch_pair.template operator()<2>();
-        else              launch_pair.template operator()<4>();
+        static const int force_mt = []() {
+            const char* e = std::getenv("PICO_MOE_FORCE_MT");
+            return e ? std::atoi(e) : 0;
+        }();
+        // With 256 experts top-8, avg cnt/expert at T=16..64 is only 1.1..2.3 (>99% have cnt <= 8!).
+        // MT=1 uses 2-stage ping-pong Gate/Up + fused single-X load + 4x parallel Down v8 loads + 2x higher occupancy!
+        if (force_mt == 1 || (force_mt == 0 && T <= 32))      launch_pair.template operator()<1>();
+        else if (force_mt == 2 || (force_mt == 0 && T <= 64)) launch_pair.template operator()<2>();
+        else                                                   launch_pair.template operator()<4>();
         return;
     }
     if (T <= 8) {
@@ -8249,12 +8270,15 @@ void moe_forward(cublasHandle_t cublas,
         pdl_register(k_moe_stage1_mega_mma<1, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<2, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<4, true>, 3);
+        pdl_register(k_moe_stage1_mega_mma<8, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<1, false>, 3);
         pdl_register(k_moe_stage1_mega_mma<2, false>, 3);
         pdl_register(k_moe_stage1_mega_mma<4, false>, 3);
+        pdl_register(k_moe_stage1_mega_mma<8, false>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<1>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<2>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<4>, 3);
+        pdl_register(k_moe_stage1b_sort_shdn_mma<8>, 3);
         pdl_register(k_moe_gather_combine_f32_shared, 3);
         return true;
     }();
@@ -8387,7 +8411,7 @@ void moe_forward(cublasHandle_t cublas,
         return;
     }
 
-    if (T >= 2 && T <= 32 && sh_fp8) {
+    if (T >= 2 && T <= 64 && sh_fp8) {
         static int sp_m4 = 0;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool do_sp = subprof_enabled() && (T == 4) && (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) && (++sp_m4 == 20);
@@ -8415,8 +8439,14 @@ void moe_forward(cublasHandle_t cublas,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
                     x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
-            } else {
+            } else if (T <= 32) {
                 k_moe_stage1_mega_mma<4, true><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else {
+                k_moe_stage1_mega_mma<8, true><<<49, 256, 0, stream>>>(
                     w.router_gate, w.shared_expert_gate,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
@@ -8435,8 +8465,14 @@ void moe_forward(cublasHandle_t cublas,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
                     x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
-            } else {
+            } else if (T <= 32) {
                 k_moe_stage1_mega_mma<4, false><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else {
+                k_moe_stage1_mega_mma<8, false><<<49, 256, 0, stream>>>(
                     w.router_gate, w.shared_expert_gate,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
@@ -8463,8 +8499,14 @@ void moe_forward(cublasHandle_t cublas,
                     ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
                     ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,
                     w.shared_down.fp8, w.shared_down.row_scale, ws.sh_gate, ws.sh_down, T);
-            } else {
+            } else if (T <= 32) {
                 k_moe_stage1b_sort_shdn_mma<4><<<65, 256, 0, stream>>>(
+                    ws.router_logits, ws.topk_ids, ws.topk_weights,
+                    ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
+                    ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,
+                    w.shared_down.fp8, w.shared_down.row_scale, ws.sh_gate, ws.sh_down, T);
+            } else {
+                k_moe_stage1b_sort_shdn_mma<8><<<65, 256, 0, stream>>>(
                     ws.router_logits, ws.topk_ids, ws.topk_weights,
                     ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
                     ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,

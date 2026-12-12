@@ -115,6 +115,7 @@ struct PrefixCheckpoint {
     int32_t  mrope_delta = 0;     // M-RoPE decode offset at this checkpoint (0 for pure text)
     bool     has_df_ring = false; // true for Tip slots (allocated with df_k_ring/df_v_ring)
     bool     df_ring_populated = false;
+    bool     is_sticky_sys = false; // true for protected ChatML system-boundary Tip
     int      df_valid_from = 0;   // earliest valid position in df_ring when df_ring_populated
     uint64_t lru_seq = 0;
 
@@ -214,7 +215,9 @@ public:
         int     tree_N     = 0;     // DDTree node count (4, 6, 8, 10, 12, or 16)
         DfTreePack h_tree  = {};
 
-        // Background PLE prefetch for solo long prefill
+        // Background PLE prefetch metadata & system-boundary Tip tracking
+        int  sys_end_pos = 0;         // exact ChatML system-prompt end boundary (0 if none)
+        int  df_ring_valid_from = -1; // earliest contiguous token in slot.df_ring (-1 if invalid)
         std::thread ple_th;
         int  ple_buf = 0;
         int  ple_chunk_len = 0;
@@ -407,11 +410,13 @@ private:
                               const std::vector<int32_t>& prompt_ids,
                               const std::vector<VisionImageInput>* images = nullptr) const;
     int  slot_max_ckpt_pos(const SlotState& slot) const;
-    void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from);
+    void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from,
+                         bool is_sticky_sys = false);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
     void clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring);
-    int  pick_tip_ckpt_slot(const SlotState& slot) const;
+    int  pick_tip_ckpt_slot(const SlotState& slot, int new_pos = 0, bool is_sticky_sys = false) const;
     int  pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const;
+    void join_bg_ple();
 
     int32_t sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
                                    ActiveSession* sess = nullptr);
@@ -524,8 +529,15 @@ private:
     GpuBuf ws_df2_slab_;
     DFlash2Workspace df2_ws_;
 
-    // Per-slot double-buffered pinned host staging buffers for collision-free concurrent async PLE prefetch!
-    uint16_t* h_ple_pinned_[kMaxSlots][2] = {};      // max_slots * 2 * [4096, 2048] BF16 (<= 128 MiB)
+    // Shared double-buffered pinned host staging for async PLE prefetch (2*80 MiB) + 1 sync buffer (80 MiB)
+    // Replaces max_slots*2*80 MiB (960 MiB on 6 slots) -> saves 720 MiB pinned OS RAM on Thor!
+    uint16_t*   h_ple_pf_pinned_[2] = {};            // 2 * [kMaxChunk, 2048] BF16 (160 MiB)
+    uint16_t*   h_ple_sync_pinned_  = nullptr;       // 1 * [kMaxChunk, 2048] BF16 (80 MiB)
+    std::thread ple_bg_th_;
+    int         ple_bg_slot_ = -1;
+    int         ple_bg_off_  = -1;
+    int         ple_bg_len_  = 0;
+    int         ple_bg_buf_  = 0;
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB

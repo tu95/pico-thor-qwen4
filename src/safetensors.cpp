@@ -700,38 +700,51 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     compute_ngram_rows(prev_tokens, input_ids, T, rows.data());
     const bool use_cache = (cache_sets_ > 0);
 
-    // Fast small-T path (decode/verify T <= 16): low thread-launch overhead, 2-way cache + 4 KiB page backfill
+    // Fast small-T path (decode/verify T <= 16): single-thread cache-hit fast path first (zero OpenMP overhead,
+    // zero thread contention with concurrent background prefill PLE prefetch!), then parallel pread for misses only.
     if (T <= 16) {
-        [[maybe_unused]] const int n_threads = std::min(32, total_reads);
-        #pragma omp parallel num_threads(n_threads)
+        int miss_jobs[256];
+        int n_miss = 0;
+        if (use_cache) {
+            uint8_t local_fp8[128];
+            for (int job = 0; job < total_reads; ++job) {
+                if (cache_probe(rows[job], local_fp8)) {
+                    uint16_t* dst = out_bf16 + (size_t)job * 128;
+                    for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+                } else {
+                    miss_jobs[n_miss++] = job;
+                }
+            }
+            if (n_miss == 0) return;
+        } else {
+            for (int job = 0; job < total_reads; ++job) miss_jobs[n_miss++] = job;
+        }
+
+        [[maybe_unused]] const int n_threads = std::min(32, n_miss);
+        #pragma omp parallel num_threads(n_threads) if (n_miss >= 4)
         {
             alignas(4096) uint8_t bounce[8192];
-            uint8_t local_fp8[128];
-
-            #pragma omp for schedule(dynamic, 2)
-            for (int job = 0; job < total_reads; ++job) {
+            #pragma omp for schedule(dynamic, 1)
+            for (int mi = 0; mi < n_miss; ++mi) {
+                const int job = miss_jobs[mi];
                 const int64_t global_row = rows[job];
+                const int64_t shard_id   = global_row / shard_rows_;
+                const int64_t local_row  = global_row % shard_rows_;
+                const ShardLoc& loc      = shards_[shard_id];
+                const uint64_t byte_off  = loc.file_offset + (uint64_t)local_row * 128ull;
+                const int fd             = fds_[loc.fd_idx];
+                const uint64_t aligned_off = byte_off & ~4095ull;
+                const uint64_t in_off      = byte_off - aligned_off;
+                const size_t read_len      = ((in_off + 128ull) > 4096ull) ? 8192ull : 4096ull;
+                ssize_t r = ::pread(fd, bounce, read_len, (off_t)aligned_off);
                 const uint8_t* src_fp8 = nullptr;
-                if (use_cache && cache_probe(global_row, local_fp8)) {
-                    src_fp8 = local_fp8;
+                if (r < (ssize_t)(in_off + 128ull)) {
+                    std::memset(bounce, 0, 128);
+                    src_fp8 = bounce;
                 } else {
-                    const int64_t shard_id   = global_row / shard_rows_;
-                    const int64_t local_row  = global_row % shard_rows_;
-                    const ShardLoc& loc      = shards_[shard_id];
-                    const uint64_t byte_off  = loc.file_offset + (uint64_t)local_row * 128ull;
-                    const int fd             = fds_[loc.fd_idx];
-                    const uint64_t aligned_off = byte_off & ~4095ull;
-                    const uint64_t in_off      = byte_off - aligned_off;
-                    const size_t read_len      = ((in_off + 128ull) > 4096ull) ? 8192ull : 4096ull;
-                    ssize_t r = ::pread(fd, bounce, read_len, (off_t)aligned_off);
-                    if (r < (ssize_t)(in_off + 128ull)) {
-                        std::memset(bounce, 0, 128);
-                        src_fp8 = bounce;
-                    } else {
-                        src_fp8 = bounce + in_off;
-                        if (use_cache) {
-                            backfill_page_to_cache(shard_id, aligned_off, (size_t)r, bounce, global_row);
-                        }
+                    src_fp8 = bounce + in_off;
+                    if (use_cache) {
+                        backfill_page_to_cache(shard_id, aligned_off, (size_t)r, bounce, global_row);
                     }
                 }
                 uint16_t* dst = out_bf16 + (size_t)job * 128;

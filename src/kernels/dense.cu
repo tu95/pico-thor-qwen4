@@ -1794,43 +1794,52 @@ __global__ void k_fp8_mma_f16_splitk_inline(const uint8_t* __restrict__ W,
         }
     }
 
-    __shared__ float sm_red[K_WARPS][32][M_TILES * 4];
+    constexpr int kSmMT = (M_TILES > 4) ? 4 : M_TILES;
+    __shared__ float sm_red[K_WARPS][32][kSmMT * 4];
+    const float sc0 = (wid == 0 && row0 < N) ? __ldg(row_scale + row0) : 0.0f;
+    const float sc1 = (wid == 0 && row1 < N) ? __ldg(row_scale + row1) : 0.0f;
+    auto store_val = [&](int r, int m, float val) {
+        if (r >= N || m >= M) return;
+        if constexpr (SILU_DIV4) val = silu_f32(val * 0.25f);
+        if constexpr (OUT_F32) {
+            float* Yf = static_cast<float*>(Y_void);
+            if constexpr (ACCUM) Yf[(size_t)m * N + r] += val;
+            else                 Yf[(size_t)m * N + r] = val;
+        } else {
+            __nv_bfloat16* Yb = static_cast<__nv_bfloat16*>(Y_void);
+            if constexpr (ACCUM) val += bf16_to_f32(Yb[(size_t)m * N + r]);
+            Yb[(size_t)m * N + r] = f32_to_bf16(val);
+        }
+    };
+    const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
+    for (int mt0 = 0; mt0 < M_TILES; mt0 += kSmMT) {
+        if constexpr (M_TILES > kSmMT) {
+            if (mt0 > 0) __syncthreads();
+        }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) sm_red[wid][lane][mt * 4 + r] = d[mt][r];
-    }
-    __syncthreads();
+        for (int lm = 0; lm < kSmMT; ++lm) {
+            const int mt = mt0 + lm;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sm_red[wid][lane][lm * 4 + r] = d[mt][r];
+        }
+        __syncthreads();
 
-    if (wid == 0) {
-        const float sc0 = (row0 < N) ? __ldg(row_scale + row0) : 0.0f;
-        const float sc1 = (row1 < N) ? __ldg(row_scale + row1) : 0.0f;
-        auto store_val = [&](int r, int m, float val) {
-            if (r >= N || m >= M) return;
-            if constexpr (SILU_DIV4) val = silu_f32(val * 0.25f);
-            if constexpr (OUT_F32) {
-                float* Yf = static_cast<float*>(Y_void);
-                if constexpr (ACCUM) Yf[(size_t)m * N + r] += val;
-                else                 Yf[(size_t)m * N + r] = val;
-            } else {
-                __nv_bfloat16* Yb = static_cast<__nv_bfloat16*>(Y_void);
-                if constexpr (ACCUM) val += bf16_to_f32(Yb[(size_t)m * N + r]);
-                Yb[(size_t)m * N + r] = f32_to_bf16(val);
+        if (wid == 0) {
+#pragma unroll
+            for (int lm = 0; lm < kSmMT; ++lm) {
+                const int mt = mt0 + lm;
+                float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int w = 0; w < K_WARPS; ++w) {
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) s[r] += sm_red[w][lane][lm * 4 + r];
+                }
+                store_val(row0, mt * 8 + m0, s[0] * sc0);
+                store_val(row0, mt * 8 + m1, s[1] * sc0);
+                store_val(row1, mt * 8 + m0, s[2] * sc1);
+                store_val(row1, mt * 8 + m1, s[3] * sc1);
             }
-        };
-        const int m0 = tid * 2, m1 = m0 + 1;
-#pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int w = 0; w < K_WARPS; ++w) {
-#pragma unroll
-                for (int r = 0; r < 4; ++r) s[r] += sm_red[w][lane][mt * 4 + r];
-            }
-            store_val(row0, mt * 8 + m0, s[0] * sc0);
-            store_val(row0, mt * 8 + m1, s[1] * sc0);
-            store_val(row1, mt * 8 + m0, s[2] * sc1);
-            store_val(row1, mt * 8 + m1, s[3] * sc1);
         }
     }
 }
@@ -2016,35 +2025,44 @@ __global__ void k_fp8_multi_mma_splitk8(FusedProjDesc desc, const __nv_bfloat16*
         }
     }
 
-    __shared__ float sm_red[8][32][M_TILES * 4];
+    constexpr int kSmMT = (M_TILES > 4) ? 4 : M_TILES;
+    __shared__ float sm_red[8][32][kSmMT * 4];
+    const float sc0 = (wid == 0 && row0 < N) ? __ldg(desc.sc[p] + row0) : 0.0f;
+    const float sc1 = (wid == 0 && row1 < N) ? __ldg(desc.sc[p] + row1) : 0.0f;
+    __nv_bfloat16* Yb = desc.Y[p];
+    const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
+    for (int mt0 = 0; mt0 < M_TILES; mt0 += kSmMT) {
+        if constexpr (M_TILES > kSmMT) {
+            if (mt0 > 0) __syncthreads();
+        }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) sm_red[wid][lane][mt * 4 + r] = d[mt][r];
-    }
-    __syncthreads();
+        for (int lm = 0; lm < kSmMT; ++lm) {
+            const int mt = mt0 + lm;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sm_red[wid][lane][lm * 4 + r] = d[mt][r];
+        }
+        __syncthreads();
 
-    if (wid == 0) {
-        const float sc0 = (row0 < N) ? __ldg(desc.sc[p] + row0) : 0.0f;
-        const float sc1 = (row1 < N) ? __ldg(desc.sc[p] + row1) : 0.0f;
-        __nv_bfloat16* Yb = desc.Y[p];
-        const int m0 = tid * 2, m1 = m0 + 1;
+        if (wid == 0) {
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int lm = 0; lm < kSmMT; ++lm) {
+                const int mt = mt0 + lm;
+                float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-            for (int w = 0; w < 8; ++w) {
+                for (int w = 0; w < 8; ++w) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) s[r] += sm_red[w][lane][mt * 4 + r];
-            }
-            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
-            if (row0 < N) {
-                if (gm0 < M) Yb[(size_t)gm0 * N + row0] = f32_to_bf16(s[0] * sc0);
-                if (gm1 < M) Yb[(size_t)gm1 * N + row0] = f32_to_bf16(s[1] * sc0);
-            }
-            if (row1 < N) {
-                if (gm0 < M) Yb[(size_t)gm0 * N + row1] = f32_to_bf16(s[2] * sc1);
-                if (gm1 < M) Yb[(size_t)gm1 * N + row1] = f32_to_bf16(s[3] * sc1);
+                    for (int r = 0; r < 4; ++r) s[r] += sm_red[w][lane][lm * 4 + r];
+                }
+                const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+                if (row0 < N) {
+                    if (gm0 < M) Yb[(size_t)gm0 * N + row0] = f32_to_bf16(s[0] * sc0);
+                    if (gm1 < M) Yb[(size_t)gm1 * N + row0] = f32_to_bf16(s[1] * sc0);
+                }
+                if (row1 < N) {
+                    if (gm0 < M) Yb[(size_t)gm0 * N + row1] = f32_to_bf16(s[2] * sc1);
+                    if (gm1 < M) Yb[(size_t)gm1 * N + row1] = f32_to_bf16(s[3] * sc1);
+                }
             }
         }
     }
@@ -2223,43 +2241,52 @@ __global__ void k_fp8_mma_f16_splitk_silu_gate_up(const uint8_t* __restrict__ Wg
         }
     }
 
-    __shared__ float sm_g[K_WARPS][32][M_TILES * 4];
-    __shared__ float sm_u[K_WARPS][32][M_TILES * 4];
+    constexpr int kSmMT = (M_TILES > 2) ? 2 : M_TILES;
+    __shared__ float sm_g[K_WARPS][32][kSmMT * 4];
+    __shared__ float sm_u[K_WARPS][32][kSmMT * 4];
+    const float sg0 = (wid == 0 && row0 < N) ? __ldg(scg + row0) : 0.0f;
+    const float sg1 = (wid == 0 && row1 < N) ? __ldg(scg + row1) : 0.0f;
+    const float su0 = (wid == 0 && row0 < N) ? __ldg(scu + row0) : 0.0f;
+    const float su1 = (wid == 0 && row1 < N) ? __ldg(scu + row1) : 0.0f;
+    const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            sm_g[wid][lane][mt * 4 + r] = dg[mt][r];
-            sm_u[wid][lane][mt * 4 + r] = du[mt][r];
+    for (int mt0 = 0; mt0 < M_TILES; mt0 += kSmMT) {
+        if constexpr (M_TILES > kSmMT) {
+            if (mt0 > 0) __syncthreads();
         }
-    }
-    __syncthreads();
+#pragma unroll
+        for (int lm = 0; lm < kSmMT; ++lm) {
+            const int mt = mt0 + lm;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                sm_g[wid][lane][lm * 4 + r] = dg[mt][r];
+                sm_u[wid][lane][lm * 4 + r] = du[mt][r];
+            }
+        }
+        __syncthreads();
 
-    if (wid == 0) {
-        const float sg0 = (row0 < N) ? __ldg(scg + row0) : 0.0f;
-        const float sg1 = (row1 < N) ? __ldg(scg + row1) : 0.0f;
-        const float su0 = (row0 < N) ? __ldg(scu + row0) : 0.0f;
-        const float su1 = (row1 < N) ? __ldg(scu + row1) : 0.0f;
-        const int m0 = tid * 2, m1 = m0 + 1;
+        if (wid == 0) {
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+            for (int lm = 0; lm < kSmMT; ++lm) {
+                const int mt = mt0 + lm;
+                float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
 #pragma unroll
-            for (int w = 0; w < K_WARPS; ++w) {
+                for (int w = 0; w < K_WARPS; ++w) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    ag[r] += sm_g[w][lane][mt * 4 + r];
-                    au[r] += sm_u[w][lane][mt * 4 + r];
+                    for (int r = 0; r < 4; ++r) {
+                        ag[r] += sm_g[w][lane][lm * 4 + r];
+                        au[r] += sm_u[w][lane][lm * 4 + r];
+                    }
                 }
-            }
-            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
-            if (row0 < N) {
-                if (gm0 < M) Y[(size_t)gm0 * N + row0] = f32_to_bf16(silu_f32(ag[0] * sg0) * (au[0] * su0));
-                if (gm1 < M) Y[(size_t)gm1 * N + row0] = f32_to_bf16(silu_f32(ag[1] * sg0) * (au[1] * su0));
-            }
-            if (row1 < N) {
-                if (gm0 < M) Y[(size_t)gm0 * N + row1] = f32_to_bf16(silu_f32(ag[2] * sg1) * (au[2] * su1));
-                if (gm1 < M) Y[(size_t)gm1 * N + row1] = f32_to_bf16(silu_f32(ag[3] * sg1) * (au[3] * su1));
+                const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+                if (row0 < N) {
+                    if (gm0 < M) Y[(size_t)gm0 * N + row0] = f32_to_bf16(silu_f32(ag[0] * sg0) * (au[0] * su0));
+                    if (gm1 < M) Y[(size_t)gm1 * N + row0] = f32_to_bf16(silu_f32(ag[1] * sg0) * (au[1] * su0));
+                }
+                if (row1 < N) {
+                    if (gm0 < M) Y[(size_t)gm0 * N + row1] = f32_to_bf16(silu_f32(ag[2] * sg1) * (au[2] * su1));
+                    if (gm1 < M) Y[(size_t)gm1 * N + row1] = f32_to_bf16(silu_f32(ag[3] * sg1) * (au[3] * su1));
+                }
             }
         }
     }
@@ -2310,13 +2337,16 @@ void dispatch_fp8_smallm(const uint8_t* W, const float* sc, const __nv_bfloat16*
         pdl_register(k_fp8_mma_f16_splitk_inline<1, 8, false, false, false>, 4);
         pdl_register(k_fp8_mma_f16_splitk_inline<2, 8, false, false, false>, 4);
         pdl_register(k_fp8_mma_f16_splitk_inline<4, 8, false, false, false>, 4);
+        pdl_register(k_fp8_mma_f16_splitk_inline<8, 8, false, false, false>, 4);
         pdl_register(k_fp8_mma_f16_splitk_inline<1, 8, false, true, false>, 4);
         pdl_register(k_fp8_mma_f16_splitk_inline<2, 8, false, true, false>, 4);
         pdl_register(k_fp8_mma_f16_splitk_inline<4, 8, false, true, false>, 4);
+        pdl_register(k_fp8_mma_f16_splitk_inline<8, 8, false, true, false>, 4);
         pdl_register(k_fp8_multi_m1, 4);
         pdl_register(k_fp8_multi_mma_splitk8<1>, 4);
         pdl_register(k_fp8_multi_mma_splitk8<2>, 4);
         pdl_register(k_fp8_multi_mma_splitk8<4>, 4);
+        pdl_register(k_fp8_multi_mma_splitk8<8>, 4);
         return true;
     }();
     (void)dense_pdl_reg;
@@ -2354,9 +2384,8 @@ void dispatch_fp8_smallm(const uint8_t* W, const float* sc, const __nv_bfloat16*
         }
     }
 
-    // M = 2..32: Single-kernel 48-reg Inline BF16->F16 Split-K FP8 Tensor Core MMA!
-    // Cold DRAM verified: 265 GB/s lm_head, 256 GB/s gdn.qkv, 245 GB/s gdn.z, 242 GB/s gdn.out/df.dn!
-    if (M >= 2 && M <= 32 && N >= 64 && (K % 64 == 0)) {
+    // M = 2..64: Single-kernel Inline BF16->F16 Split-K FP8 Tensor Core MMA (eliminates M=33..64 5x DRAM cliff!)
+    if (M >= 2 && M <= 64 && N >= 64 && (K % 64 == 0)) {
         if (K >= 512) {
             dim3 g((N + 15) / 16);
             static const int out_kw = []() {
@@ -2367,16 +2396,18 @@ void dispatch_fp8_smallm(const uint8_t* W, const float* sc, const __nv_bfloat16*
                 k_fp8_mma_f16_splitk_inline<1, 2, ACCUM, OUT_F32, SILU_DIV4><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
             } else if (M <= 8 && N <= 2048 && K >= 2048 && out_kw == 4) {
                 k_fp8_mma_f16_splitk_inline<1, 4, ACCUM, OUT_F32, SILU_DIV4><<<g, 128, 0, st>>>(W, sc, X, Y, M, N, K);
-            } else if (M <= 8)       k_fp8_mma_f16_splitk_inline<1, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
-            else if (M <= 16) k_fp8_mma_f16_splitk_inline<2, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
-            else              k_fp8_mma_f16_splitk_inline<4, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
+            } else if (M <= 8)  k_fp8_mma_f16_splitk_inline<1, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
+            else if (M <= 16)   k_fp8_mma_f16_splitk_inline<2, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
+            else if (M <= 32)   k_fp8_mma_f16_splitk_inline<4, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
+            else                k_fp8_mma_f16_splitk_inline<8, 8, ACCUM, OUT_F32, SILU_DIV4><<<g, 256, 0, st>>>(W, sc, X, Y, M, N, K);
             return;
         }
         if constexpr (!SILU_DIV4) {
             dim3 g((N + 31) / 32);
             if (M <= 8)       k_fp8_mma_f16_inline<1, 2, ACCUM, OUT_F32><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
             else if (M <= 16) k_fp8_mma_f16_inline<2, 2, ACCUM, OUT_F32><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
-            else              k_fp8_mma_f16_inline<4, 2, ACCUM, OUT_F32><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
+            else if (M <= 32) k_fp8_mma_f16_inline<4, 2, ACCUM, OUT_F32><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
+            else              k_fp8_mma_f16_inline<8, 2, ACCUM, OUT_F32><<<g, 64, 0, st>>>(W, sc, X, Y, M, N, K);
             return;
         }
     }
@@ -2961,43 +2992,52 @@ __global__ void k_nvfp4_mma_f16_splitk_silu_gate_up(const uint8_t* __restrict__ 
     run_mat(Wg_c, Wg_s, dg);
     run_mat(Wu_c, Wu_s, du);
 
-    __shared__ float sm_g[K_WARPS][32][M_TILES * 4];
-    __shared__ float sm_u[K_WARPS][32][M_TILES * 4];
+    constexpr int kSmMT = (M_TILES > 2) ? 2 : M_TILES;
+    __shared__ float sm_g[K_WARPS][32][kSmMT * 4];
+    __shared__ float sm_u[K_WARPS][32][kSmMT * 4];
+    const float sg0 = (wid == 0 && row0 < N) ? __ldg(scg + row0) : 0.0f;
+    const float sg1 = (wid == 0 && row1 < N) ? __ldg(scg + row1) : 0.0f;
+    const float su0 = (wid == 0 && row0 < N) ? __ldg(scu + row0) : 0.0f;
+    const float su1 = (wid == 0 && row1 < N) ? __ldg(scu + row1) : 0.0f;
+    const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            sm_g[wid][lane][mt * 4 + r] = dg[mt][r];
-            sm_u[wid][lane][mt * 4 + r] = du[mt][r];
+    for (int mt0 = 0; mt0 < M_TILES; mt0 += kSmMT) {
+        if constexpr (M_TILES > kSmMT) {
+            if (mt0 > 0) __syncthreads();
         }
-    }
-    __syncthreads();
+#pragma unroll
+        for (int lm = 0; lm < kSmMT; ++lm) {
+            const int mt = mt0 + lm;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                sm_g[wid][lane][lm * 4 + r] = dg[mt][r];
+                sm_u[wid][lane][lm * 4 + r] = du[mt][r];
+            }
+        }
+        __syncthreads();
 
-    if (wid == 0) {
-        const float sg0 = (row0 < N) ? __ldg(scg + row0) : 0.0f;
-        const float sg1 = (row1 < N) ? __ldg(scg + row1) : 0.0f;
-        const float su0 = (row0 < N) ? __ldg(scu + row0) : 0.0f;
-        const float su1 = (row1 < N) ? __ldg(scu + row1) : 0.0f;
-        const int m0 = tid * 2, m1 = m0 + 1;
+        if (wid == 0) {
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
+            for (int lm = 0; lm < kSmMT; ++lm) {
+                const int mt = mt0 + lm;
+                float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
 #pragma unroll
-            for (int w = 0; w < K_WARPS; ++w) {
+                for (int w = 0; w < K_WARPS; ++w) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    ag[r] += sm_g[w][lane][mt * 4 + r];
-                    au[r] += sm_u[w][lane][mt * 4 + r];
+                    for (int r = 0; r < 4; ++r) {
+                        ag[r] += sm_g[w][lane][lm * 4 + r];
+                        au[r] += sm_u[w][lane][lm * 4 + r];
+                    }
                 }
-            }
-            const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
-            if (row0 < N) {
-                if (gm0 < M) Y[(size_t)gm0 * N + row0] = f32_to_bf16(silu_f32(ag[0] * sg0) * (au[0] * su0));
-                if (gm1 < M) Y[(size_t)gm1 * N + row0] = f32_to_bf16(silu_f32(ag[1] * sg0) * (au[1] * su0));
-            }
-            if (row1 < N) {
-                if (gm0 < M) Y[(size_t)gm0 * N + row1] = f32_to_bf16(silu_f32(ag[2] * sg1) * (au[2] * su1));
-                if (gm1 < M) Y[(size_t)gm1 * N + row1] = f32_to_bf16(silu_f32(ag[3] * sg1) * (au[3] * su1));
+                const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
+                if (row0 < N) {
+                    if (gm0 < M) Y[(size_t)gm0 * N + row0] = f32_to_bf16(silu_f32(ag[0] * sg0) * (au[0] * su0));
+                    if (gm1 < M) Y[(size_t)gm1 * N + row0] = f32_to_bf16(silu_f32(ag[1] * sg0) * (au[1] * su0));
+                }
+                if (row1 < N) {
+                    if (gm0 < M) Y[(size_t)gm0 * N + row1] = f32_to_bf16(silu_f32(ag[2] * sg1) * (au[2] * su1));
+                    if (gm1 < M) Y[(size_t)gm1 * N + row1] = f32_to_bf16(silu_f32(ag[3] * sg1) * (au[3] * su1));
+                }
             }
         }
     }
@@ -3013,7 +3053,8 @@ void dispatch_nvfp4_smallm(const DenseMat& W, const __nv_bfloat16* X, void* Y, i
     dim3 g((W.N + 15) / 16);
     if (M <= 8)       k_nvfp4_mma_f16_splitk_inline<1, 4, ACCUM, OUT_F32><<<g, 128, 0, st>>>(W.nvfp4_codes, W.nvfp4_scales, W.row_scale, X, Y, M, W.N, W.K);
     else if (M <= 16) k_nvfp4_mma_f16_splitk_inline<2, 4, ACCUM, OUT_F32><<<g, 128, 0, st>>>(W.nvfp4_codes, W.nvfp4_scales, W.row_scale, X, Y, M, W.N, W.K);
-    else              k_nvfp4_mma_f16_splitk_inline<4, 4, ACCUM, OUT_F32><<<g, 128, 0, st>>>(W.nvfp4_codes, W.nvfp4_scales, W.row_scale, X, Y, M, W.N, W.K);
+    else if (M <= 32) k_nvfp4_mma_f16_splitk_inline<4, 4, ACCUM, OUT_F32><<<g, 128, 0, st>>>(W.nvfp4_codes, W.nvfp4_scales, W.row_scale, X, Y, M, W.N, W.K);
+    else              k_nvfp4_mma_f16_splitk_inline<8, 4, ACCUM, OUT_F32><<<g, 128, 0, st>>>(W.nvfp4_codes, W.nvfp4_scales, W.row_scale, X, Y, M, W.N, W.K);
 }
 
 // ============================================================================
@@ -4613,19 +4654,19 @@ bool dense_linear(cublasHandle_t cublas,
         return false;
     }
     if (W.dtype == DenseDType::NVFP4) {
-        if (M <= 32 && (W.K % 64 == 0)) {
+        if (M <= 64 && (W.K % 64 == 0)) {
             if (accumulate) dispatch_nvfp4_smallm<true, false>(W, X, Y, M, stream);
             else            dispatch_nvfp4_smallm<false, false>(W, X, Y, M, stream);
             return false;
         }
-        // Prefill fallback (M > 32, e.g. dflash2_materialize_ctx_kv on prompt tail): dequant to scratch + BF16 cuBLAS
+        // Prefill fallback (M > 64, e.g. dflash2_materialize_ctx_kv on prompt tail): dequant to scratch + BF16 cuBLAS
         size_t total_blk = (size_t)W.N * (W.K >> 4);
         k_dequant_nvfp4_to_bf16<<<(int)((total_blk + 255) / 256), 256, 0, stream>>>(
             W.nvfp4_codes, W.nvfp4_scales, W.row_scale, fp8_dequant_scratch, W.N, W.K);
         bf16_linear(cublas, fp8_dequant_scratch, X, Y, M, W.N, W.K, stream, accumulate);
         return false;
     }
-    if ((M <= 8 && (W.K % 16 == 0)) || (M <= 32 && W.N >= 64 && (W.K % 64 == 0))) {
+    if ((M <= 8 && (W.K % 16 == 0)) || (M <= 64 && W.N >= 64 && (W.K % 64 == 0))) {
         if (accumulate) dispatch_fp8_smallm<true, false>(W.fp8, W.row_scale, X, Y, M, W.N, W.K, fp8_dequant_scratch, stream);
         else            dispatch_fp8_smallm<false, false>(W.fp8, W.row_scale, X, Y, M, W.N, W.K, fp8_dequant_scratch, stream);
         return false;
@@ -4762,7 +4803,7 @@ bool dense_linear_silu_div4_smallm(const DenseMat& W,
                                    int M,
                                    __nv_bfloat16* fp8_scratch,
                                    cudaStream_t stream) {
-    if (W.dtype != DenseDType::FP8 || M <= 0 || M > 32) return false;
+    if (W.dtype != DenseDType::FP8 || M <= 0 || M > 64) return false;
     if (M == 1 && W.N <= 640 && W.K >= 1024 && (W.K % 16 == 0)) {
         dispatch_fp8_smallm<false, false, true>(W.fp8, W.row_scale, X, Y, M, W.N, W.K, fp8_scratch, stream);
         return true;
@@ -4780,7 +4821,7 @@ bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
                                       __nv_bfloat16* Y,
                                       int M,
                                       cudaStream_t stream) {
-    if (W_gate.N != W_up.N || W_gate.K != W_up.K || M <= 0 || M > 32) return false;
+    if (W_gate.N != W_up.N || W_gate.K != W_up.K || M <= 0 || M > 64) return false;
     const int N = W_gate.N, K = W_gate.K;
     if (W_gate.dtype == DenseDType::NVFP4 && W_up.dtype == DenseDType::NVFP4) {
         if (M == 1 && (K % 64 == 0)) {
@@ -4794,7 +4835,8 @@ bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
             dim3 g((N + 15) / 16);
             if (M <= 8)       k_nvfp4_mma_f16_splitk_silu_gate_up<1, 4><<<g, 128, 0, stream>>>(W_gate.nvfp4_codes, W_gate.nvfp4_scales, W_gate.row_scale, W_up.nvfp4_codes, W_up.nvfp4_scales, W_up.row_scale, X, Y, M, N, K);
             else if (M <= 16) k_nvfp4_mma_f16_splitk_silu_gate_up<2, 4><<<g, 128, 0, stream>>>(W_gate.nvfp4_codes, W_gate.nvfp4_scales, W_gate.row_scale, W_up.nvfp4_codes, W_up.nvfp4_scales, W_up.row_scale, X, Y, M, N, K);
-            else              k_nvfp4_mma_f16_splitk_silu_gate_up<4, 4><<<g, 128, 0, stream>>>(W_gate.nvfp4_codes, W_gate.nvfp4_scales, W_gate.row_scale, W_up.nvfp4_codes, W_up.nvfp4_scales, W_up.row_scale, X, Y, M, N, K);
+            else if (M <= 32) k_nvfp4_mma_f16_splitk_silu_gate_up<4, 4><<<g, 128, 0, stream>>>(W_gate.nvfp4_codes, W_gate.nvfp4_scales, W_gate.row_scale, W_up.nvfp4_codes, W_up.nvfp4_scales, W_up.row_scale, X, Y, M, N, K);
+            else              k_nvfp4_mma_f16_splitk_silu_gate_up<8, 4><<<g, 128, 0, stream>>>(W_gate.nvfp4_codes, W_gate.nvfp4_scales, W_gate.row_scale, W_up.nvfp4_codes, W_up.nvfp4_scales, W_up.row_scale, X, Y, M, N, K);
             return true;
         }
         return false;
@@ -4809,7 +4851,8 @@ bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
         dim3 g((N + 15) / 16);
         if (M <= 8)       k_fp8_mma_f16_splitk_silu_gate_up<1, 8><<<g, 256, 0, stream>>>(W_gate.fp8, W_gate.row_scale, W_up.fp8, W_up.row_scale, X, Y, M, N, K);
         else if (M <= 16) k_fp8_mma_f16_splitk_silu_gate_up<2, 8><<<g, 256, 0, stream>>>(W_gate.fp8, W_gate.row_scale, W_up.fp8, W_up.row_scale, X, Y, M, N, K);
-        else              k_fp8_mma_f16_splitk_silu_gate_up<4, 8><<<g, 256, 0, stream>>>(W_gate.fp8, W_gate.row_scale, W_up.fp8, W_up.row_scale, X, Y, M, N, K);
+        else if (M <= 32) k_fp8_mma_f16_splitk_silu_gate_up<4, 8><<<g, 256, 0, stream>>>(W_gate.fp8, W_gate.row_scale, W_up.fp8, W_up.row_scale, X, Y, M, N, K);
+        else              k_fp8_mma_f16_splitk_silu_gate_up<8, 8><<<g, 256, 0, stream>>>(W_gate.fp8, W_gate.row_scale, W_up.fp8, W_up.row_scale, X, Y, M, N, K);
         return true;
     }
     return false;
@@ -4820,7 +4863,7 @@ bool dense_linear_2way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const __nv_bfloat16* X,
                               int M,
                               cudaStream_t stream) {
-    if (M <= 0 || M > 32) return false;
+    if (M <= 0 || M > 64) return false;
     const int K = W0.K;
     if (W0.dtype != DenseDType::FP8 || W1.dtype != DenseDType::FP8) return false;
     if (W1.K != K || K < 512 || (K % 64 != 0)) return false;
@@ -4838,7 +4881,8 @@ bool dense_linear_2way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
     desc.cta_end[1] = desc.cta_end[0] + (W1.N + 15) / 16;
     if (M <= 8)       k_fp8_multi_mma_splitk8<1><<<desc.cta_end[1], 256, 0, stream>>>(desc, X, M, K);
     else if (M <= 16) k_fp8_multi_mma_splitk8<2><<<desc.cta_end[1], 256, 0, stream>>>(desc, X, M, K);
-    else              k_fp8_multi_mma_splitk8<4><<<desc.cta_end[1], 256, 0, stream>>>(desc, X, M, K);
+    else if (M <= 32) k_fp8_multi_mma_splitk8<4><<<desc.cta_end[1], 256, 0, stream>>>(desc, X, M, K);
+    else              k_fp8_multi_mma_splitk8<8><<<desc.cta_end[1], 256, 0, stream>>>(desc, X, M, K);
     return true;
 }
 
@@ -4848,7 +4892,7 @@ bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const __nv_bfloat16* X,
                               int M,
                               cudaStream_t stream) {
-    if (M <= 0 || M > 32) return false;
+    if (M <= 0 || M > 64) return false;
     const int K = W0.K;
     if (W0.dtype == DenseDType::NVFP4 && W1.dtype == DenseDType::NVFP4 && W2.dtype == DenseDType::NVFP4) {
         if (W1.K != K || W2.K != K || K < 1024 || (K % 256 != 0)) return false;
@@ -4869,7 +4913,8 @@ bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
         desc.cta_end[2] = desc.cta_end[1] + (W2.N + 15) / 16;
         if (M <= 8)       k_nvfp4_multi_mma_splitk4<1><<<desc.cta_end[2], 128, 0, stream>>>(desc, X, M, K);
         else if (M <= 16) k_nvfp4_multi_mma_splitk4<2><<<desc.cta_end[2], 128, 0, stream>>>(desc, X, M, K);
-        else              k_nvfp4_multi_mma_splitk4<4><<<desc.cta_end[2], 128, 0, stream>>>(desc, X, M, K);
+        else if (M <= 32) k_nvfp4_multi_mma_splitk4<4><<<desc.cta_end[2], 128, 0, stream>>>(desc, X, M, K);
+        else              k_nvfp4_multi_mma_splitk4<8><<<desc.cta_end[2], 128, 0, stream>>>(desc, X, M, K);
         return true;
     }
     if (W0.dtype != DenseDType::FP8 || W1.dtype != DenseDType::FP8 || W2.dtype != DenseDType::FP8) return false;
@@ -4891,7 +4936,8 @@ bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
     desc.cta_end[2] = desc.cta_end[1] + (W2.N + 15) / 16;
     if (M <= 8)       k_fp8_multi_mma_splitk8<1><<<desc.cta_end[2], 256, 0, stream>>>(desc, X, M, K);
     else if (M <= 16) k_fp8_multi_mma_splitk8<2><<<desc.cta_end[2], 256, 0, stream>>>(desc, X, M, K);
-    else              k_fp8_multi_mma_splitk8<4><<<desc.cta_end[2], 256, 0, stream>>>(desc, X, M, K);
+    else if (M <= 32) k_fp8_multi_mma_splitk8<4><<<desc.cta_end[2], 256, 0, stream>>>(desc, X, M, K);
+    else              k_fp8_multi_mma_splitk8<8><<<desc.cta_end[2], 256, 0, stream>>>(desc, X, M, K);
     return true;
 }
 
@@ -4902,7 +4948,7 @@ bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const __nv_bfloat16* X,
                               int M,
                               cudaStream_t stream) {
-    if (M <= 0 || M > 32) return false;
+    if (M <= 0 || M > 64) return false;
     if (W0.dtype != DenseDType::FP8 || W1.dtype != DenseDType::FP8 ||
         W2.dtype != DenseDType::FP8 || W3.dtype != DenseDType::FP8) return false;
     const int K = W0.K;
@@ -4927,7 +4973,8 @@ bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
     desc.cta_end[3] = desc.cta_end[2] + (W3.N + 15) / 16;
     if (M <= 8)       k_fp8_multi_mma_splitk8<1><<<desc.cta_end[3], 256, 0, stream>>>(desc, X, M, K);
     else if (M <= 16) k_fp8_multi_mma_splitk8<2><<<desc.cta_end[3], 256, 0, stream>>>(desc, X, M, K);
-    else              k_fp8_multi_mma_splitk8<4><<<desc.cta_end[3], 256, 0, stream>>>(desc, X, M, K);
+    else if (M <= 32) k_fp8_multi_mma_splitk8<4><<<desc.cta_end[3], 256, 0, stream>>>(desc, X, M, K);
+    else              k_fp8_multi_mma_splitk8<8><<<desc.cta_end[3], 256, 0, stream>>>(desc, X, M, K);
     return true;
 }
 
@@ -4940,7 +4987,7 @@ void lm_head_f32(cublasHandle_t cublas,
         return;
     }
     if (lm_head.dtype == DenseDType::NVFP4) {
-        if (M <= 32 && (lm_head.K % 64 == 0)) {
+        if (M <= 64 && (lm_head.K % 64 == 0)) {
             dispatch_nvfp4_smallm<false, true>(lm_head, X, logits, M, stream);
             return;
         }
@@ -4967,7 +5014,7 @@ void lm_head_f32(cublasHandle_t cublas,
         }
         return;
     }
-    if (M <= 32) {
+    if (M <= 64) {
         dispatch_fp8_smallm<false, true>(lm_head.fp8, lm_head.row_scale, X, logits, M, lm_head.N, lm_head.K, dequant_scratch, stream);
         return;
     }
